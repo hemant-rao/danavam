@@ -1,0 +1,90 @@
+{
+  "name": "danavam",
+  "version": "1.0.0",
+  "description": "One command connects Claude Code, Aider, Cursor and Continue to any AI provider (NVIDIA NIM free tier, OpenAI, OpenRouter, Anthropic) — with a secure local proxy that lets the AI drive a real browser and your shell.",
+  "main": "proxy/server.js",
+  "bin": {
+    "danavam": "bin/cli.js"
+  },
+  "scripts": {
+    "start": "node proxy/server.js",
+    "test": "node --test test/*.test.js",
+    "test:security": "node --test test/security.test.js",
+    "test:executor": "node --test test/executor.test.js",
+    "test:proxy": "node --test test/proxy.test.js test/integration.test.js",
+    "selftest": "node bin/cli.js selftest",
+    "audit": "npm audit --omit=dev",
+    "prepublishOnly": "npm test && npm audit --omit=dev"
+  },
+  "dependencies": {
+    "chalk": "^5.3.0",
+    "commander": "^12.0.0",
+    "express": "^4.22.3",
+    "inquirer": "^14.3.1",
+    "ora": "^8.0.1",
+    "playwright": "^1.65.1"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "keywords": [
+    "danavam",
+    "ai",
+    "llm",
+    "claude-code",
+    "aider",
+    "cursor",
+    "continue",
+    "nvidia",
+    "nim",
+    "anthropic",
+    "openai",
+    "openrouter",
+    "ollama",
+    "proxy",
+    "api-keys",
+    "configuration",
+    "multi-agent",
+    "team",
+    "automation",
+    "browser-automation",
+    "playwright",
+    "mcp",
+    "agent"
+  ],
+  "license": "MIT",
+  "author": "Hemant Rao",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hemant-rao/danavam.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hemant-rao/danavam/issues"
+  },
+  "homepage": "https://github.com/hemant-rao/danavam#readme",
+  "funding": [
+    {
+      "type": "odiobook",
+      "url": "https://odiobook.com"
+    },
+    {
+      "type": "individual",
+      "url": "https://github.com/sponsors/hemant-rao"
+    }
+  ],
+  "files": [
+    "bin/",
+    "lib/",
+    "proxy/",
+    "scripts/install.ps1",
+    "scripts/install.sh",
+    "scripts/install-one-liner.ps1",
+    "scripts/install-one-liner.sh",
+    "README.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "preferGlobal": true
+}

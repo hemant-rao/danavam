@@ -1,0 +1,180 @@
+/**
+ * Smart Executor behaviour tests
+ * Run with: node --test test/executor.test.js
+ */
+
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const SmartExecutor = require('../proxy/smart-executor');
+
+let sandboxDir;
+let executor;
+
+const EXPECTED_TOOLS = [
+  'browser.navigate',
+  'browser.click',
+  'browser.type',
+  'browser.extract',
+  'browser.screenshot',
+  'browser.wait',
+  'browser.eval',
+  'browser.content',
+  'browser.hover',
+  'browser.select',
+  'browser.tabs',
+  'browser.close',
+  'system.exec',
+  'system.info',
+  'system.read',
+  'system.write',
+  'system.list',
+  'composite.search_and_click',
+  'composite.fill_form',
+  'composite.scrape',
+  'composite.login'
+];
+
+before(() => {
+  sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'danavam-executor-'));
+  executor = new SmartExecutor({ workingDir: sandboxDir });
+});
+
+after(async () => {
+  if (executor) {
+    try { await executor.closeAllSessions(); } catch {}
+  }
+  try { fs.rmSync(sandboxDir, { recursive: true, force: true }); } catch {}
+});
+
+describe('Tool contract', () => {
+  it('advertises exactly the 21 documented tools', () => {
+    const names = executor.getFunctionDefinitions().map(tool => tool.name).sort();
+    assert.deepStrictEqual(names, [...EXPECTED_TOOLS].sort());
+  });
+
+  it('keeps composite tool names intact', () => {
+    const names = executor.getFunctionDefinitions().map(tool => tool.name);
+    assert.ok(names.includes('composite.search_and_click'));
+    assert.ok(names.includes('composite.fill_form'));
+    assert.ok(!names.some(name => name.includes('search.and.click')));
+  });
+
+  it('gives every tool a description and parameters', () => {
+    for (const tool of executor.getFunctionDefinitions()) {
+      assert.ok(tool.description, `${tool.name} is missing a description`);
+      assert.strictEqual(tool.parameters?.type, 'object', `${tool.name} has invalid parameters`);
+    }
+  });
+
+  it('maps common LLM tool names to internal tools', () => {
+    assert.strictEqual(executor._mapToolName('bash'), 'system.exec');
+    assert.strictEqual(executor._mapToolName('shell'), 'system.exec');
+    assert.strictEqual(executor._mapToolName('read'), 'system.read');
+    assert.strictEqual(executor._mapToolName('write_file'), 'system.write');
+    assert.strictEqual(executor._mapToolName('click'), 'browser.click');
+    assert.strictEqual(executor._mapToolName('browser.navigate'), 'browser.navigate');
+  });
+});
+
+describe('Shell execution', () => {
+  it('runs a simple command in the configured working directory', async () => {
+    const marker = `danavam-${Date.now()}`;
+    const result = await executor._safeExec({ command: `echo ${marker}` });
+    assert.match(result.stdout, new RegExp(marker));
+    assert.strictEqual(result.exitCode, 0);
+  });
+
+  it('applies the working directory to shell commands', async () => {
+    const result = await executor._safeExec({ command: 'pwd' });
+    assert.ok(result.stdout.includes(sandboxDir), `Expected ${sandboxDir} in: ${result.stdout}`);
+  });
+
+  it('rejects an empty command', async () => {
+    await assert.rejects(() => executor._safeExec({ command: '' }), /command is required/);
+    await assert.rejects(() => executor._safeExec({ command: 42 }), /command is required/);
+  });
+
+  it('returns output and exit code for a failing command instead of throwing', async () => {
+    const result = await executor._safeExec({ command: `node -e "console.error(String.fromCharCode(98,111,111,109)); process.exit(3)"` });
+    assert.strictEqual(result.exitCode, 3);
+    assert.strictEqual(result.ok, false);
+    assert.match(result.stderr, /boom/);
+  });
+
+  it('does not block the event loop while a command runs', async () => {
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 20);
+    await executor._safeExec({ command: 'node -e "setTimeout(() => {}, 600)"' });
+    clearInterval(timer);
+    assert.ok(ticks >= 5, `event loop was blocked (ticks=${ticks})`);
+  });
+
+  it('describes the system with system.info', async () => {
+    const info = await executor.execute('system.info', {}, { sessionId: 'executor-test' });
+    assert.strictEqual(info.platform, process.platform);
+    assert.strictEqual(info.workingDir, sandboxDir);
+  });
+
+  it('rejects unknown tools with a clear message', async () => {
+    await assert.rejects(() => executor.execute('does.not_exist', {}), /Unknown tool/);
+  });
+});
+
+describe('Unix → PowerShell translation', { skip: process.platform !== 'win32' }, () => {
+  const cases = [
+    ['ls', /^Get-ChildItem/],
+    ['ls -la', /^Get-ChildItem -Force/],
+    ['pwd', /^Get-Location$/],
+    ['cat package.json', /^Get-Content package\.json$/],
+    ['rm -rf ./dist', /^Remove-Item -Recurse -Force \.\/dist$/],
+    ['mkdir -p app/logs', /^New-Item -ItemType Directory -Force -Path app\/logs$/],
+    ['which node', /^\(Get-Command node\)\.Source$/],
+    ['head -n 3 package.json', /^Get-Content package\.json -TotalCount 3$/],
+    ['tail -n 2 package.json', /^Get-Content package\.json -Tail 2$/],
+    ['echo a && echo b', /^echo a; echo b$/],
+    ['grep "name" package.json', /^Select-String -Pattern "name" -Path package\.json$/]
+  ];
+
+  for (const [input, expected] of cases) {
+    it(`translates: ${input}`, () => {
+      assert.match(executor._translateUnixCommand(input), expected);
+    });
+  }
+
+  it('leaves PowerShell and unknown commands untouched', () => {
+    assert.strictEqual(executor._translateUnixCommand('Get-ChildItem'), 'Get-ChildItem');
+    assert.strictEqual(executor._translateUnixCommand('node --version'), 'node --version');
+  });
+});
+
+describe('File tool round-trip', () => {
+  it('writes, lists and reads a file through public execution', async () => {
+    const relative = 'nested/example.txt';
+    const content = 'hello from danavam';
+
+    const write = await executor.execute(
+      'system.write',
+      { path: relative, content },
+      { sessionId: 'executor-test' }
+    );
+    assert.strictEqual(write.success, true);
+
+    const list = await executor.execute(
+      'system.list',
+      { path: 'nested' },
+      { sessionId: 'executor-test' }
+    );
+    assert.ok(list.files.some(entry => entry.name === 'example.txt' && entry.type === 'file'));
+
+    const read = await executor.execute(
+      'system.read',
+      { path: relative },
+      { sessionId: 'executor-test' }
+    );
+    assert.strictEqual(read.content, content);
+  });
+});
