@@ -55,14 +55,15 @@ npm login
 npm publish --access public
 ```
 
-Or with provenance through GitHub Actions: add an `NPM_TOKEN` repository secret, then
+Or with provenance through GitHub Actions: add an `NPM_TOKEN` repository secret, then create a GitHub release. The release creates the tag and triggers `.github/workflows/publish.yml` (`on: release: published`):
 
 ```bash
 git tag v<version>
 git push origin v<version>
+gh release create v<version> --title "Danavam <version>" --notes "First public release."
 ```
 
-`.github/workflows/publish.yml` publishes with `--provenance`. `prepublishOnly` reruns the tests and the production audit either way.
+The workflow publishes with `--provenance`. `prepublishOnly` reruns the tests and the production audit either way.
 
 ## 5. After publishing
 
