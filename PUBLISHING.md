@@ -55,7 +55,7 @@ npm login
 npm publish --access public
 ```
 
-Or with provenance through GitHub Actions: add an `NPM_TOKEN` repository secret, then create a GitHub release. The release creates the tag and triggers `.github/workflows/publish.yml` (`on: release: published`):
+Or with provenance through GitHub Actions: add an `NPM_TOKEN` repository secret, create the tag, then publish a GitHub release for it. The release triggers `.github/workflows/publish.yml` (`on: release: published`):
 
 ```bash
 git tag v<version>
