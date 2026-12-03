@@ -296,3 +296,28 @@ describe('OpenAI → Anthropic response conversion', () => {
     assert.deepStrictEqual(out.content[0].input, {});
   });
 });
+
+describe('Browser hint for clients that bring their own tools', () => {
+  const { clientBrowserHint, withClientBrowserHint } = require('../proxy/server');
+
+  it('steers "open this website" to real-browser tools instead of WebFetch', () => {
+    const hint = clientBrowserHint([{ name: 'WebFetch' }, { name: 'mcp__browse__execute' }, { name: 'mcp__browse__tabs' }]);
+    assert.match(hint, /mcp__browse__\*/);
+    assert.match(hint, /not WebFetch/);
+    assert.match(hint, /close the tab/);
+  });
+
+  it('adds nothing when no browser tools are offered', () => {
+    assert.strictEqual(clientBrowserHint([{ name: 'Bash' }, { name: 'WebFetch' }]), '');
+    const system = [{ type: 'text', text: 'You are Claude Code' }];
+    assert.strictEqual(withClientBrowserHint(system, [{ name: 'Bash' }]), system);
+  });
+
+  it('keeps the client system blocks and appends the hint', () => {
+    const out = withClientBrowserHint([{ type: 'text', text: 'sys' }], [{ type: 'function', function: { name: 'mcp__claude-in-chrome__navigate' } }]);
+    assert.strictEqual(out.length, 2);
+    assert.strictEqual(out[0].text, 'sys');
+    assert.match(out[1].text, /mcp__claude-in-chrome__\*/);
+    assert.match(withClientBrowserHint('sys', [{ name: 'mcp__browse__tabs' }]), /^sys\n\nBrowser:/);
+  });
+});

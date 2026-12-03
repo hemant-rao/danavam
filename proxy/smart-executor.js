@@ -17,16 +17,104 @@
  *   command line: the Claude Code prompt is sent over stdin.
  */
 
-const { exec, spawn } = require('child_process');
+const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const chalk = require('chalk').default || require('chalk');
 const overlay = require('./browser-overlay');
+const chromeAttach = require('./chrome-attach');
+const processControl = require('./process-control');
+const approvals = require('../lib/approvals');
+const { redactText, isKnownSecret } = require('../lib/redact');
+const { readJson, writeJsonAtomic } = require('../lib/atomic-store');
+const experience = require('../lib/experience');
+
+// Console messages and network events kept per browser session (ring buffers).
+const BROWSER_LOG_CAP = 300;
+// Environment variables an embedding program (not the model) may set for a command.
+const COMMAND_ENV_ALLOWED = /^(?:CI|NODE_ENV|FORCE_COLOR|NO_COLOR|BROWSER|PORT|HOST|HOSTNAME|DANAVAM_[A-Z_]+|npm_config_[a-z_]+|PYTHONUNBUFFERED|PYTHONDONTWRITEBYTECODE)$/;
 
 const MAX_OUTPUT_CHARS = 50000;
 const DEFAULT_READ_BYTES = 256 * 1024;
 const SESSION_IDLE_MS = 10 * 60 * 1000;
+const USER_BROWSER_LINGER_MS = 5 * 60 * 1000;
+// Browser tabs are expensive for the user: each one is a visible piece of
+// clutter. A session gets a small working set and reuses tabs instead of
+// opening one per page.
+const DEFAULT_MAX_TABS = 4;
+const MAX_SPARE_TABS = 2;
+const TAB_REGISTRY_LIMIT = 24;
+const MAX_BACKGROUND_PROCESSES = 8;
+const DEFAULT_BACKGROUND_MAX_MS = 30 * 60 * 1000;
+const BACKGROUND_OUTPUT_CAP = 1024 * 1024;
+
+/**
+ * Should the browser run without a window? An explicit config value wins,
+ * then DANAVAM_HEADLESS. By default the browser is VISIBLE wherever there is a
+ * desktop (Windows, macOS, Linux with DISPLAY/WAYLAND_DISPLAY), so the user
+ * can watch Danavam work live. CI and automated test runs stay headless.
+ */
+function resolveHeadless(value, env = process.env, platform = process.platform) {
+  if (typeof value === 'boolean') return value;
+  const fromEnv = String(env.DANAVAM_HEADLESS ?? '').trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(fromEnv)) return true;
+  if (['0', 'false', 'no', 'off'].includes(fromEnv)) return false;
+  if (env.CI || env.NODE_TEST_CONTEXT) return true;
+  const hasDisplay = platform === 'win32' || platform === 'darwin' || Boolean(env.DISPLAY || env.WAYLAND_DISPLAY);
+  return !hasDisplay;
+}
+const BROWSER_MODES = ['auto', 'attach', 'launch'];
+const WINDOW_MODES = ['maximized', 'viewport'];
+// Common screen sizes used by `browser.viewport`. Widths cover the phones,
+// tablets and desktop/laptop screens people actually test on.
+const VIEWPORT_PRESETS = Object.freeze({
+  'mobile-sm': Object.freeze({ width: 320, height: 568 }),
+  mobile: Object.freeze({ width: 390, height: 844 }),
+  'mobile-lg': Object.freeze({ width: 430, height: 932 }),
+  tablet: Object.freeze({ width: 768, height: 1024 }),
+  'tablet-lg': Object.freeze({ width: 820, height: 1180 }),
+  laptop: Object.freeze({ width: 1280, height: 800 }),
+  desktop: Object.freeze({ width: 1366, height: 768 }),
+  'desktop-lg': Object.freeze({ width: 1920, height: 1080 })
+});
+const RESPONSIVE_SCREENS = Object.freeze(['mobile-sm', 'mobile', 'mobile-lg', 'tablet', 'tablet-lg', 'laptop', 'desktop', 'desktop-lg']);
+// Browsers cannot lay out the page narrower than this; it is the smallest
+// screen worth testing (iPhone SE / Galaxy Fold cover display).
+const MIN_VIEWPORT_WIDTH = 280;
+
+/** Browser mode: explicit config wins, then DANAVAM_BROWSER, then 'auto'. */
+function resolveBrowserMode(value, env = process.env) {
+  if (BROWSER_MODES.includes(value)) return value;
+  const fromEnv = String(env.DANAVAM_BROWSER ?? '').trim().toLowerCase();
+  return BROWSER_MODES.includes(fromEnv) ? fromEnv : 'auto';
+}
+
+/**
+ * How should the visible browser window be sized?
+ *   maximized - fill the screen's available work area (default; nothing is
+ *               pushed under the taskbar or off the bottom of the screen)
+ *   viewport  - use the configured fixed viewport (old behaviour)
+ * Headless runs always use the fixed viewport, because a maximized hidden
+ * window would inherit the user's screen size and make tests inconsistent.
+ */
+function resolveWindowMode(value) {
+  return WINDOW_MODES.includes(value) ? value : 'maximized';
+}
+
+/**
+ * Launch arguments and context options for the requested window style.
+ * Chromium is the only engine with a reliable "maximize this window" flag;
+ * Firefox/WebKit keep the fixed viewport.
+ */
+function browserWindowOptions({ headless, browserType, windowMode, viewport }) {
+  const fitWindow = !headless && browserType === 'chromium' && resolveWindowMode(windowMode) === 'maximized';
+  return {
+    fitWindow,
+    launchArgs: fitWindow ? ['--start-maximized'] : [],
+    contextOptions: fitWindow ? { viewport: null } : { viewport }
+  };
+}
 const ALLOWED_URL_SCHEMES = new Set(['http:', 'https:', 'about:', 'data:']);
 
 /*
@@ -122,7 +210,7 @@ function spawnFixed(bin, args, options) {
  * `execFile` waits for stdio to close, which can hang on Windows if the CLI
  * spawns a helper; resolving on `exit` is enough for a capability probe.
  */
-function probeVersion(bin, timeoutMs = 4000) {
+function probeVersion(bin, timeoutMs = 10000) {
   return new Promise(resolve => {
     let settled = false;
     let timer = null;
@@ -137,7 +225,8 @@ function probeVersion(bin, timeoutMs = 4000) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      try { child.kill(); } catch {}
+      // A hung probe may have started helpers: stop the whole tree.
+      if (child.exitCode === null) processControl.killTree(child.pid);
       resolve(value);
     };
 
@@ -157,6 +246,17 @@ function truncate(text, limit = MAX_OUTPUT_CHARS) {
     text: str.slice(0, limit) + `\n…[truncated ${str.length - limit} characters]`,
     truncated: true
   };
+}
+
+// Keep the start and the end of a long tool result. Errors, test summaries
+// and exit messages usually live at the end, while paths/headers are at the
+// start, so a plain head-only truncation loses the most useful part.
+function shortenMiddle(text, limit) {
+  const str = typeof text === 'string' ? text : String(text ?? '');
+  if (str.length <= limit) return str;
+  const head = Math.max(120, Math.floor(limit * 0.55));
+  const tail = Math.max(80, Math.floor(limit * 0.3));
+  return str.slice(0, head) + `\n…[${str.length - head - tail} characters omitted]…\n` + str.slice(-tail);
 }
 
 class SmartExecutor {
@@ -182,13 +282,40 @@ class SmartExecutor {
       enableFallback: userConfig.enableFallback !== false,
       maxRetries: userConfig.maxRetries || 2,
       timeout: userConfig.timeout || 60000,
-      // Browser settings
-      headless: userConfig.headless !== false,
+      // Browser settings: visible by default on a desktop (resolveHeadless)
+      headless: resolveHeadless(userConfig.headless),
       // Visible browsers show a frame, a "Danavam is controlling this tab"
       // badge and an animated pointer (proxy/browser-overlay.js).
       showOverlay: userConfig.showOverlay !== false,
       browserType: userConfig.browserType || 'chromium',
+      // Where browser work happens (proxy/chrome-attach.js):
+      //   'auto'   - a new tab in the Chrome/Edge/Brave the user already has
+      //              open when its remote debugging is on, else Danavam's own window
+      //   'attach' - only the user's open browser (fail with a how-to otherwise)
+      //   'launch' - always Danavam's own separate browser window
+      browserMode: resolveBrowserMode(userConfig.browserMode),
+      // Optional explicit DevTools endpoint on this computer, e.g. ws://127.0.0.1:9222/devtools/browser/<id>
+      cdpUrl: typeof userConfig.cdpUrl === 'string' ? userConfig.cdpUrl : '',
       viewport: userConfig.viewport || { width: 1280, height: 720 },
+      // 'maximized' fits the browser window to the screen; 'viewport' uses the
+      // fixed size above. Headless always uses the fixed viewport.
+      windowMode: resolveWindowMode(userConfig.windowMode),
+      // How many Danavam tabs one session may have open at once. More than
+      // this is almost never useful and floods the user's tab strip.
+      maxTabs: Number.isInteger(userConfig.maxTabs) && userConfig.maxTabs >= 1 && userConfig.maxTabs <= 12
+        ? userConfig.maxTabs
+        : DEFAULT_MAX_TABS,
+      // Tab ids Danavam created in the user's browser. Kept on disk so a
+      // restarted proxy can reclaim (and tidy) them instead of opening more.
+      // Tests that do not pass a path stay in memory only.
+      tabRegistryFile: typeof userConfig.tabRegistryFile === 'string'
+        ? userConfig.tabRegistryFile
+        : (process.env.NODE_TEST_CONTEXT
+          ? null
+          : path.join(
+            path.dirname(userConfig.sessionFile || path.join(os.homedir(), '.danavam', 'executor-session.json')),
+            'browser-tabs.json'
+          )),
       // Security
       allowedCommands: stringArray(userConfig.allowedCommands, ['*']),
       blockedCommands: (() => {
@@ -204,6 +331,16 @@ class SmartExecutor {
       // Ask twice (red alert) before any command that deletes. Only the
       // config file can turn this off; the HTTP config API cannot.
       confirmDeletes: userConfig.confirmDeletes !== false,
+      // Ask before git push, publish, deploy, destructive database work,
+      // credential or security-boundary changes and payments
+      // (lib/approvals.js). Like confirmDeletes, only the config file can
+      // turn this off.
+      requireApprovals: userConfig.requireApprovals !== false,
+      // Background commands (system.exec background=true) are stopped after
+      // this long even if nobody stops them.
+      backgroundMaxMs: Number.isFinite(userConfig.backgroundMaxMs) && userConfig.backgroundMaxMs >= 1000
+        ? Math.min(userConfig.backgroundMaxMs, 24 * 60 * 60 * 1000)
+        : DEFAULT_BACKGROUND_MAX_MS,
       workingDir,
       // Session
       sessionFile: userConfig.sessionFile || path.join(os.homedir(), '.danavam', 'executor-session.json'),
@@ -224,6 +361,27 @@ class SmartExecutor {
     this.capabilities = null;
     this._capabilityPromise = null;
     this.sessions = new Map();
+    // One shared connection to the user's own browser (all sessions open
+    // their tabs through it, so the "Allow" prompt appears once).
+    this._userBrowser = null;
+    this._userBrowserPromise = null;
+    this._userBrowserLinger = null;
+    this._attachHintShown = false;
+    // Tabs handed back by an idle session. A new session reuses one instead
+    // of opening another tab. Entries are { page, connection }.
+    this._spareAttachedPages = [];
+    // Target ids of tabs Danavam created in the user's browser. This survives
+    // a proxy restart (the browser stays open), so old Danavam tabs can be
+    // reused and tidied instead of piling up.
+    this._pageTargetIds = new WeakMap();
+    this._tabStats = { opened: 0, reused: 0, closed: 0, popupsClosed: 0 };
+    // Background commands: id → { handle, sessionId, command, ... }
+    this.backgroundProcesses = new Map();
+    this._backgroundSeq = 0;
+    // Commands running right now, per session: sessionId → Set<handle>
+    this.foregroundProcesses = new Map();
+    // Sessions whose work is finished; they close after a short delay.
+    this.pendingCloses = new Map();
     this.executionHistory = [];
     this.quiet = userConfig.quiet === true;
 
@@ -234,12 +392,31 @@ class SmartExecutor {
       ? userConfig.confirmDelete
       : require('./delete-confirm').confirmDeleteTwice;
     this._confirmQueue = Promise.resolve();
+    // Other risky actions (lib/approvals.js) go to approvalHandler(info),
+    // which resolves true to allow. The orchestrator passes its approval
+    // engine; the default is the same red two-step desktop dialog.
+    this.approvalHandler = typeof userConfig.approvalHandler === 'function'
+      ? userConfig.approvalHandler
+      : (info) => require('./delete-confirm').confirmActionTwice(info);
+    // Optional observer for background commands: (event, info) where event
+    // is 'start' or 'end'. Used to persist process ownership.
+    this.onBackgroundProcess = typeof userConfig.onBackgroundProcess === 'function' ? userConfig.onBackgroundProcess : null;
+    // Variables removed from the environment of every command (autonomous
+    // tasks hide Danavam's own provider keys and tokens from the project's
+    // commands). Variables holding a registered secret are removed too.
+    this.hiddenEnv = Array.isArray(userConfig.hiddenEnv) ? userConfig.hiddenEnv.map(String) : null;
 
     // Conversation context for LLM interactions
     this.conversationContext = {
       messages: [],
       systemPrompt: null,
       totalTokens: 0,
+      // The context limit is per request. A small free model may allow 32K
+      // while a large one allows 262K. null means "use the configured default".
+      maxTokens: null,
+      extraTokens: 0,
+      model: null,
+      provider: null,
       compactCount: 0,
       lastCompactAt: null
     };
@@ -338,6 +515,8 @@ class SmartExecutor {
       'run': 'system.exec',
       'command': 'system.exec',
       'run_command': 'system.exec',
+      'process': 'system.process',
+      'processes': 'system.process',
 
       // File operations
       'read': 'system.read',
@@ -345,6 +524,10 @@ class SmartExecutor {
       'cat': 'system.read',
       'write': 'system.write',
       'write_file': 'system.write',
+      'edit': 'system.edit',
+      'edit_file': 'system.edit',
+      'str_replace': 'system.edit',
+      'replace_in_file': 'system.edit',
       'list': 'system.list',
       'ls': 'system.list',
       'list_dir': 'system.list',
@@ -370,6 +553,12 @@ class SmartExecutor {
       'select': 'browser.select',
       'tabs': 'browser.tabs',
       'close_browser': 'browser.close',
+      'console': 'browser.console',
+      'console_logs': 'browser.console',
+      'network': 'browser.network',
+      'network_requests': 'browser.network',
+      'viewport': 'browser.viewport',
+      'resize': 'browser.viewport',
 
       // Composite
       'search_and_click': 'composite.search_and_click',
@@ -495,8 +684,29 @@ class SmartExecutor {
       throw error;
     }
 
+    // New work in a session that was about to close keeps it open.
+    this.cancelSessionClose(context.sessionId || 'default');
+
     const workingDir = this._effectiveWorkingDir(context.workingDir);
     const startTime = Date.now();
+
+    // Actions that need a human "yes" (credential or CI files, payment
+    // buttons...). Commands are classified inside _safeExec, after the
+    // catastrophic-command guard has had its say.
+    if (mappedToolName !== 'system.exec' && this.userConfig.requireApprovals !== false) {
+      const checked = (mappedToolName === 'system.write' || mappedToolName === 'system.edit') && typeof safeParams.path === 'string'
+        ? { ...safeParams, path: path.normalize(safeParams.path) }
+        : safeParams;
+      const risk = approvals.classifyToolCall(mappedToolName, checked);
+      if (risk) {
+        try {
+          await this._requireApproval(risk, { tool: mappedToolName, cwd: workingDir, context });
+        } catch (error) {
+          this._recordFailure(mappedToolName, safeParams, error, context);
+          throw error;
+        }
+      }
+    }
 
     // System tools always use the shell, whatever the override says.
     const primaryStrategy = category === 'system'
@@ -624,12 +834,27 @@ class SmartExecutor {
   }
 
   async _getBrowserSession(sessionId) {
+    // New work in this session: keep it open.
+    this.cancelSessionClose(sessionId);
     let session = this.sessions.get(sessionId);
 
     // A user may close a visible browser window; start a fresh one.
     if (session && session.browser && !session.browser.isConnected()) {
       this.sessions.delete(sessionId);
       session = null;
+    }
+
+    // Prefer a new tab in the browser the user already has open.
+    if (!session && !this.userConfig.headless && this.userConfig.browserMode !== 'launch') {
+      try {
+        session = await this._openAttachedSession(sessionId);
+      } catch (error) {
+        if (this.userConfig.browserMode === 'attach') throw error;
+        if (!this._attachHintShown) {
+          this._attachHintShown = true;
+          this._log('[SmartExecutor] ℹ️ Using a separate browser window. ' + chromeAttach.hintText());
+        }
+      }
     }
 
     if (!session) {
@@ -640,31 +865,479 @@ class SmartExecutor {
       // has to be disabled when running as root on Linux (containers/CI).
       const runningAsRoot = process.platform === 'linux' &&
         typeof process.getuid === 'function' && process.getuid() === 0;
-      const args = runningAsRoot ? ['--no-sandbox', '--disable-setuid-sandbox'] : [];
+      const sandboxArgs = runningAsRoot ? ['--no-sandbox', '--disable-setuid-sandbox'] : [];
+      const windowOptions = browserWindowOptions({
+        headless: this.userConfig.headless,
+        browserType: this.userConfig.browserType,
+        windowMode: this.userConfig.windowMode,
+        viewport: this.userConfig.viewport
+      });
 
-      const browser = await launcher.launch({ headless: this.userConfig.headless, args });
-      const browserContext = await browser.newContext({ viewport: this.userConfig.viewport });
-      const showOverlay = !this.userConfig.headless && this.userConfig.showOverlay !== false;
+      let headless = this.userConfig.headless;
+      let browser;
+      try {
+        browser = await launcher.launch({ headless, args: [...sandboxArgs, ...windowOptions.launchArgs] });
+      } catch (error) {
+        // A visible browser needs a desktop. Without one (SSH, container),
+        // run headless instead of failing the task.
+        if (headless || !/display|x server|wayland|headed/i.test(String(error.message))) throw error;
+        this._log('[SmartExecutor] ⚠️ No desktop for a visible browser; running headless');
+        headless = true;
+        browser = await launcher.launch({ headless, args: sandboxArgs });
+      }
+      const fitWindow = !headless && windowOptions.fitWindow;
+      const browserContext = await browser.newContext(fitWindow ? { viewport: null } : { viewport: this.userConfig.viewport });
+      const showOverlay = !headless && this.userConfig.showOverlay !== false;
       if (showOverlay) await overlay.installOverlay(browserContext);
+      session = {
+        browser, context: browserContext, page: null, timer: null, overlay: showOverlay,
+        pointer: null, headless, console: [], network: [], windowMode: fitWindow ? 'maximized' : 'viewport'
+      };
+      // Every tab of this context (pop-ups included) reports console
+      // messages, page errors and failed requests (browser.console/network).
+      browserContext.on('page', p => this._instrumentPage(session, p));
       const page = await browserContext.newPage();
-      session = { browser, context: browserContext, page, timer: null, overlay: showOverlay, pointer: null };
+      this._instrumentPage(session, page);
+      session.page = page;
+      await this._rememberWindowSize(session);
+      if (!headless) await page.bringToFront().catch(() => {});
       this.sessions.set(sessionId, session);
+      this._log(`[SmartExecutor] 🌐 Browser opened for session '${sessionId}' (${headless ? 'headless' : fitWindow ? 'visible, filling the screen' : 'visible'})`);
     }
 
     // Close idle browsers so a long-running proxy does not leak processes.
+    // In the user's own browser an idle session hands its tabs back to the
+    // user (they stay open) instead of closing them.
     if (session.timer) clearTimeout(session.timer);
     session.timer = setTimeout(() => {
-      this.closeSession(sessionId).catch(() => {});
+      const idle = session.attached ? this.releaseSession(sessionId) : this.closeSession(sessionId);
+      idle.catch(() => {});
     }, SESSION_IDLE_MS);
     if (session.timer.unref) session.timer.unref();
 
     // The active page may have been closed by a tab action or the user.
     if (!session.page || session.page.isClosed()) {
-      const pages = session.context.pages().filter(p => !p.isClosed());
-      session.page = pages[pages.length - 1] || await session.context.newPage();
+      const pages = this._sessionPages(session);
+      session.page = pages[pages.length - 1] || await this._newSessionPage(session);
     }
 
     return session;
+  }
+
+  /** The shared connection to the user's browser, opened on first use. */
+  async _connectUserBrowser() {
+    if (this._userBrowserLinger) { clearTimeout(this._userBrowserLinger); this._userBrowserLinger = null; }
+    if (this._userBrowser && this._userBrowser.browser.isConnected()) return this._userBrowser;
+    this._userBrowser = null;
+    if (!this._userBrowserPromise) {
+      this._userBrowserPromise = chromeAttach.attachToUserBrowser({
+        cdpUrl: this.userConfig.cdpUrl,
+        log: message => this._log(message)
+      }).then(connection => {
+        this._userBrowser = connection;
+        connection.browser.on('disconnected', () => {
+          if (this._userBrowser === connection) this._userBrowser = null;
+        });
+        this._log(`[SmartExecutor] 🔗 Connected to your ${connection.target.name}; Danavam works in its own tabs there`);
+        return connection;
+      }).finally(() => { this._userBrowserPromise = null; });
+    }
+    return this._userBrowserPromise;
+  }
+
+  async _openAttachedSession(sessionId) {
+    const connection = await this._connectUserBrowser();
+    const showOverlay = this.userConfig.showOverlay !== false;
+    const session = {
+      browser: connection.browser,
+      context: connection.context,
+      connection,
+      page: null,
+      timer: null,
+      overlay: showOverlay,
+      pointer: null,
+      headless: false,
+      attached: true,
+      browserName: connection.target.name,
+      // Only these tabs are Danavam's; the user's other tabs are never touched.
+      owned: new Set(),
+      console: [],
+      network: []
+    };
+
+    // Reuse a tab from an earlier session instead of adding another one to
+    // the user's tab strip. A spare from this process is cheapest; the tab
+    // registry also finds tabs left by a previous proxy run.
+    let reused = false;
+    let page = this._takeSparePage(connection);
+    if (page) {
+      reused = true;
+      this._recordTabEvent({ reused: 1 });
+    } else {
+      try {
+        page = await this._reclaimRegisteredTabs(connection);
+        reused = Boolean(page);
+      } catch {
+        page = null;
+      }
+    }
+
+    if (page) {
+      session.page = page;
+      this._adoptPage(session, page);
+      if (showOverlay) await overlay.installOverlayOnPage(page).catch(() => {});
+      await page.bringToFront().catch(() => {});
+    } else {
+      session.page = await this._newSessionPage(session);
+    }
+
+    await this._rememberWindowSize(session);
+    this.sessions.set(sessionId, session);
+    this._log(`[SmartExecutor] 🌐 ${reused ? 'Reused a Danavam tab' : 'New tab opened'} in your ${connection.target.name} for session '${sessionId}'`);
+    return session;
+  }
+
+  /** How many tabs one session may keep open (config `maxTabs`). */
+  _maxTabs() {
+    return this.userConfig.maxTabs || DEFAULT_MAX_TABS;
+  }
+
+  /** Add one tab action to the session counters (used by the experience log). */
+  _recordTabEvent(delta = {}) {
+    const event = { type: 'tabs' };
+    for (const key of ['opened', 'reused', 'closed', 'popupsClosed']) {
+      const value = Number(delta[key]) || 0;
+      if (value) {
+        this._tabStats[key] += value;
+        event[key] = value;
+      }
+    }
+    if (Object.keys(event).length > 1) experience.record(event);
+  }
+
+  /** A brand-new tab has no page worth keeping. */
+  _isBlankPage(page) {
+    try {
+      const url = page.url();
+      return !url || url === 'about:blank' || /^(?:chrome|edge|brave):\/\/(?:newtab|new-tab)/i.test(url);
+    } catch {
+      return true;
+    }
+  }
+
+  /** Compare two URLs without the hash or a trailing slash. */
+  _samePageUrl(a, b) {
+    const normalize = value => {
+      try {
+        const url = new URL(value);
+        url.hash = '';
+        return url.href.replace(/\/+$/, '');
+      } catch {
+        return String(value || '').replace(/#.*$/, '').replace(/\/+$/, '');
+      }
+    };
+    return normalize(a) === normalize(b);
+  }
+
+  /** The one tab to hand back to the user when a session ends. */
+  _pickKeepPage(session, pages) {
+    const active = session.page && pages.includes(session.page) && !session.page.isClosed()
+      ? session.page
+      : null;
+    if (active && !this._isBlankPage(active)) return active;
+    const content = pages.filter(page => !this._isBlankPage(page));
+    return content[content.length - 1] || active || pages[pages.length - 1] || null;
+  }
+
+  _pruneSparePages() {
+    this._spareAttachedPages = this._spareAttachedPages
+      .filter(entry => {
+        try { return entry && entry.page && !entry.page.isClosed(); } catch { return false; }
+      })
+      .slice(-MAX_SPARE_TABS);
+  }
+
+  _takeSparePage(connection) {
+    this._pruneSparePages();
+    for (let i = this._spareAttachedPages.length - 1; i >= 0; i--) {
+      const entry = this._spareAttachedPages[i];
+      if (entry.connection !== connection) continue;
+      this._spareAttachedPages.splice(i, 1);
+      return entry.page;
+    }
+    return null;
+  }
+
+  _keepSparePage(page, connection) {
+    if (!page || page.isClosed()) return;
+    this._pruneSparePages();
+    this._spareAttachedPages = this._spareAttachedPages.filter(entry => entry.page !== page);
+    this._spareAttachedPages.push({ page, connection });
+    while (this._spareAttachedPages.length > MAX_SPARE_TABS) {
+      const old = this._spareAttachedPages.shift();
+      try { old.page.close(); } catch { /* already closed */ }
+      this._recordTabEvent({ closed: 1 });
+      const id = this._pageTargetIds.get(old.page);
+      if (id && old.connection) this._forgetTabs(old.connection, [id]);
+    }
+  }
+
+  _tabRegistryKey(connection) {
+    return connection?.target?.file || connection?.target?.name || 'browser';
+  }
+
+  _readTabRegistry() {
+    if (!this.userConfig.tabRegistryFile) return { version: 1, tabs: [] };
+    const data = readJson(this.userConfig.tabRegistryFile, null);
+    if (!data || !Array.isArray(data.tabs)) return { version: 1, tabs: [] };
+    return {
+      version: 1,
+      tabs: data.tabs.filter(entry => entry &&
+        typeof entry.key === 'string' && typeof entry.targetId === 'string')
+    };
+  }
+
+  _writeTabRegistry(data) {
+    if (!this.userConfig.tabRegistryFile) return;
+    try {
+      writeJsonAtomic(this.userConfig.tabRegistryFile, {
+        version: 1,
+        tabs: (data.tabs || [])
+          .filter(entry => entry && entry.key && entry.targetId)
+          .slice(-TAB_REGISTRY_LIMIT)
+      });
+    } catch {
+      // A tab registry is a convenience; never fail a task over it.
+    }
+  }
+
+  _rememberTab(connection, targetId) {
+    if (!connection || !targetId) return;
+    const key = this._tabRegistryKey(connection);
+    const data = this._readTabRegistry();
+    data.tabs = data.tabs.filter(entry => !(entry.key === key && entry.targetId === targetId));
+    data.tabs.push({ key, targetId, at: Date.now() });
+    this._writeTabRegistry(data);
+  }
+
+  _forgetTabs(connection, targetIds) {
+    if (!connection || !Array.isArray(targetIds) || targetIds.length === 0) return;
+    const key = this._tabRegistryKey(connection);
+    const drop = new Set(targetIds);
+    const data = this._readTabRegistry();
+    data.tabs = data.tabs.filter(entry => !(entry.key === key && drop.has(entry.targetId)));
+    this._writeTabRegistry(data);
+  }
+
+  async _targetIdForPage(page) {
+    if (!page || page.isClosed()) return null;
+    const cached = this._pageTargetIds.get(page);
+    if (cached) return cached;
+    let cdp = null;
+    try {
+      cdp = await page.context().newCDPSession(page);
+      const { targetInfo } = await cdp.send('Target.getTargetInfo');
+      const targetId = targetInfo?.targetId || null;
+      if (targetId) this._pageTargetIds.set(page, targetId);
+      return targetId;
+    } catch {
+      return null;
+    } finally {
+      if (cdp) await cdp.detach().catch(() => {});
+    }
+  }
+
+  async _liveTargetIds(browser) {
+    let cdp = null;
+    try {
+      cdp = await browser.newBrowserCDPSession();
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      return new Set((targetInfos || []).filter(target => target.type === 'page').map(target => target.targetId));
+    } catch {
+      return null;
+    } finally {
+      if (cdp) await cdp.detach().catch(() => {});
+    }
+  }
+
+  /**
+   * Find a tab Danavam created in an earlier run of the proxy. Reuse the
+   * newest one and close the older ones, so the user's tab strip is tidied
+   * instead of growing every time the proxy restarts.
+   */
+  async _reclaimRegisteredTabs(connection) {
+    if (!this.userConfig.tabRegistryFile) return null;
+    const key = this._tabRegistryKey(connection);
+    const data = this._readTabRegistry();
+    const entries = data.tabs.filter(entry => entry.key === key);
+    if (entries.length === 0) return null;
+
+    const live = await this._liveTargetIds(connection.browser);
+    if (!live) return null;
+
+    // Never touch a tab that another live session is already using.
+    const active = new Set();
+    for (const session of this.sessions.values()) {
+      if (!session.attached) continue;
+      for (const page of this._sessionPages(session)) active.add(page);
+    }
+
+    const pages = connection.context.pages().filter(page => !page.isClosed());
+    const identified = await Promise.all(pages.map(async page => ({
+      page,
+      targetId: await this._targetIdForPage(page)
+    })));
+    const byId = new Map(identified.filter(item => item.targetId).map(item => [item.targetId, item.page]));
+
+    const candidates = entries
+      .slice()
+      .sort((a, b) => (b.at || 0) - (a.at || 0))
+      .map(entry => ({ entry, page: byId.get(entry.targetId) }))
+      .filter(item => item.page && !item.page.isClosed() && live.has(item.entry.targetId) && !active.has(item.page));
+
+    const dead = entries.filter(entry => !live.has(entry.targetId)).map(entry => entry.targetId);
+    if (dead.length) this._forgetTabs(connection, dead);
+    if (candidates.length === 0) return null;
+
+    const keep = candidates[0];
+    const extras = candidates.slice(1);
+    for (const extra of extras) {
+      try { await extra.page.close(); } catch { /* already closed */ }
+    }
+    if (extras.length) {
+      this._forgetTabs(connection, extras.map(item => item.entry.targetId));
+      this._recordTabEvent({ closed: extras.length });
+      this._log(`[SmartExecutor] ♻️ Reused a Danavam tab and closed ${extras.length} older one(s)`);
+    } else {
+      this._log('[SmartExecutor] ♻️ Reused a Danavam tab from an earlier run');
+    }
+
+    // Keep only the tab we are reusing for this browser.
+    data.tabs = data.tabs.filter(entry => entry.key !== key || entry.targetId === keep.entry.targetId);
+    this._writeTabRegistry(data);
+    this._recordTabEvent({ reused: 1 });
+    return keep.page;
+  }
+
+  /**
+   * Remember the real window size (after `--start-maximized` or in the
+   * user's browser) so `browser.viewport({ device: 'window' })` can go back
+   * to it after responsive checks. Never throws.
+   */
+  async _rememberWindowSize(session) {
+    const page = session && session.page;
+    if (!page || page.isClosed()) return null;
+    try {
+      const size = await page.evaluate(() => ({
+        width: Math.round(window.innerWidth),
+        height: Math.round(window.innerHeight),
+        screenWidth: Math.round((screen.availWidth || window.screen?.availWidth || 0)),
+        screenHeight: Math.round((screen.availHeight || window.screen?.availHeight || 0))
+      }));
+      if (size.width > 0 && size.height > 0) session.windowSize = size;
+      return session.windowSize || null;
+    } catch {
+      return session.windowSize || null;
+    }
+  }
+
+  /** Tabs this session may use, oldest first. */
+  _sessionPages(session) {
+    if (!session.attached) return session.context.pages().filter(p => !p.isClosed());
+    return [...session.owned].filter(p => !p.isClosed());
+  }
+
+  /** Open a tab for the session (in the user's browser: a Danavam-owned tab). */
+  async _newSessionPage(session) {
+    const page = await session.context.newPage();
+    if (session.attached) {
+      this._adoptPage(session, page);
+      this._recordTabEvent({ opened: 1 });
+      const targetId = await this._targetIdForPage(page);
+      if (targetId) this._rememberTab(session.connection, targetId);
+    }
+    if (session.overlay && session.attached) await overlay.installOverlayOnPage(page).catch(() => {});
+    if (!session.headless) await page.bringToFront().catch(() => {});
+    return page;
+  }
+
+  /**
+   * Keep the last BROWSER_LOG_CAP console messages, page errors and network
+   * problems of a tab. Only tabs Danavam drives are instrumented; values are
+   * redacted (tokens in URLs or log lines never reach the model or the logs).
+   */
+  _instrumentPage(session, page) {
+    if (!session.instrumented) session.instrumented = new WeakSet();
+    if (!page || session.instrumented.has(page)) return;
+    session.instrumented.add(page);
+    session.console = session.console || [];
+    session.network = session.network || [];
+    const push = (list, item) => {
+      list.push(item);
+      if (list.length > BROWSER_LOG_CAP) list.splice(0, list.length - BROWSER_LOG_CAP);
+    };
+    const pageUrl = () => { try { return redactText(page.url()).slice(0, 500); } catch { return ''; } };
+    page.on('console', msg => {
+      try {
+        const loc = typeof msg.location === 'function' ? msg.location() : null;
+        push(session.console, {
+          type: msg.type(),
+          text: redactText(msg.text()).slice(0, 2000),
+          url: pageUrl(),
+          source: loc && loc.url ? `${redactText(loc.url).slice(0, 300)}:${loc.lineNumber ?? 0}` : null,
+          at: Date.now()
+        });
+      } catch { /* page closed */ }
+    });
+    page.on('pageerror', err => push(session.console, {
+      type: 'pageerror',
+      text: redactText(String(err && (err.stack || err.message) || err)).slice(0, 4000),
+      url: pageUrl(),
+      at: Date.now()
+    }));
+    page.on('requestfailed', req => {
+      try {
+        push(session.network, {
+          kind: 'failed', method: req.method(), url: redactText(req.url()).slice(0, 500),
+          resourceType: req.resourceType(), error: req.failure()?.errorText || 'failed', page: pageUrl(), at: Date.now()
+        });
+      } catch { /* ignore */ }
+    });
+    page.on('response', res => {
+      try {
+        const req = res.request();
+        const status = res.status();
+        const type = req.resourceType();
+        // Errors always; successful responses only for documents and API calls.
+        if (status < 400 && !['document', 'xhr', 'fetch'].includes(type)) return;
+        push(session.network, {
+          kind: 'response', status, ok: status < 400, method: req.method(),
+          url: redactText(res.url()).slice(0, 500), resourceType: type, page: pageUrl(), at: Date.now()
+        });
+      } catch { /* ignore */ }
+    });
+  }
+
+  _adoptPage(session, page, { popup = false } = {}) {
+    if (!page || page.isClosed() || session.owned.has(page)) return false;
+    // A page that opens more windows than this is almost always an ad or a
+    // pop-up loop, not work the user wants. Leave a little room above the
+    // tab limit for a real login/OAuth pop-up.
+    if (popup && this._sessionPages(session).length >= this._maxTabs() + 2) {
+      this._recordTabEvent({ popupsClosed: 1 });
+      this._log(`[SmartExecutor] Closed an extra pop-up tab (limit ${this._maxTabs() + 2})`);
+      page.close().catch(() => {});
+      return false;
+    }
+    this._instrumentPage(session, page);
+    session.owned.add(page);
+    page.once('close', () => session.owned.delete(page));
+    // Pop-ups opened by Danavam's tabs (target=_blank links) are Danavam's too.
+    page.on('popup', popupPage => {
+      const adopted = this._adoptPage(session, popupPage, { popup: true });
+      if (adopted && session.overlay) overlay.installOverlayOnPage(popupPage).catch(() => {});
+    });
+    return true;
   }
 
   async _readElement(el, attribute) {
@@ -706,6 +1379,56 @@ class SmartExecutor {
     };
   }
 
+  /**
+   * Layout measurements for one viewport size (used by browser.viewport).
+   * Reports horizontal overflow plus the elements that cause it, which is
+   * what actually tells a model what to fix.
+   */
+  async _measureViewport(page, size) {
+    try {
+      return await page.evaluate(({ width, height }) => {
+        const de = document.documentElement;
+        const body = document.body;
+        const clientWidth = de.clientWidth || width;
+        const scrollWidth = Math.max(de.scrollWidth || 0, body ? body.scrollWidth || 0 : 0);
+        const scrollHeight = Math.max(de.scrollHeight || 0, body ? body.scrollHeight || 0 : 0);
+        const offenders = [];
+        if (scrollWidth > clientWidth + 1 && body) {
+          const nodes = body.querySelectorAll('*');
+          const limit = Math.min(nodes.length, 2500);
+          for (let i = 0; i < limit; i++) {
+            const el = nodes[i];
+            if (!el || el.closest('danavam-overlay')) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            if (rect.right <= clientWidth + 1) continue;
+            const id = el.id ? '#' + el.id : '';
+            const cls = typeof el.className === 'string' && el.className.trim()
+              ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.')
+              : '';
+            offenders.push({
+              selector: (el.tagName || 'element').toLowerCase() + id + cls,
+              right: Math.round(rect.right),
+              width: Math.round(rect.width),
+              overflowPx: Math.round(rect.right - clientWidth)
+            });
+            if (offenders.length >= 5) break;
+          }
+        }
+        return {
+          width, height, clientWidth, scrollWidth, scrollHeight,
+          horizontalOverflow: scrollWidth > clientWidth + 1,
+          offenders
+        };
+      }, size);
+    } catch {
+      return {
+        width: size.width, height: size.height, clientWidth: null, scrollWidth: null,
+        scrollHeight: null, horizontalOverflow: null, offenders: []
+      };
+    }
+  }
+
   async _executePlaywright(toolName, params, context) {
     try {
       require.resolve('playwright');
@@ -715,6 +1438,28 @@ class SmartExecutor {
 
     const sessionId = context.sessionId || 'default';
     const session = await this._getBrowserSession(sessionId);
+
+    // The Danavam tab icon spins while a tool runs, and settles afterwards.
+    const busyPage = session.page;
+    await overlay.setBusy(session, busyPage, true);
+    try {
+      const result = await this._runPlaywrightTool(toolName, params, context, sessionId, session);
+      if (session.attached && result && typeof result === 'object' && !Array.isArray(result) && !result.browser) {
+        result.browser = `${session.browserName} (your browser, Danavam's own tab)`;
+      }
+      return result;
+    } finally {
+      await overlay.setBusy(session, session.page, false);
+      if (busyPage !== session.page) await overlay.setBusy(session, busyPage, false);
+    }
+  }
+
+  async _runPlaywrightTool(toolName, params, context, sessionId, session) {
+    // The user may close Danavam's tab, or the model may close the last tab:
+    // start a fresh one instead of failing every later browser call.
+    if (!session.page || session.page.isClosed()) {
+      session.page = await this._newSessionPage(session);
+    }
     const page = session.page;
     const timeout = Math.min(Math.max(Number(params.timeout) || 30000, 1000), 120000);
 
@@ -834,40 +1579,184 @@ class SmartExecutor {
 
       case 'browser.tabs':
         switch (params.action) {
+          // In the user's own browser only Danavam's tabs are listed and usable.
           case 'list': {
-            const pages = session.context.pages();
+            const pages = this._sessionPages(session);
             const tabs = await Promise.all(pages.map(async (p, i) => ({
-              index: i, url: p.url(), title: await p.title(), active: p === session.page
+              index: i, url: p.url(), title: await p.title().catch(() => ''), active: p === session.page
             })));
-            return { tabs };
+            return { tabs, limit: this._maxTabs() };
           }
           case 'switch': {
-            const targetPage = session.context.pages()[Number(params.index)];
-            if (!targetPage) throw new Error('Tab index out of range');
+            const targetPage = this._sessionPages(session)[Number(params.index)];
+            if (!targetPage) throw new Error('Tab index out of range (use action=list)');
             await targetPage.bringToFront();
             session.page = targetPage;
             return { success: true, url: targetPage.url() };
           }
           case 'close': {
-            const closePage = session.context.pages()[Number(params.index)];
-            if (!closePage) throw new Error('Tab index out of range');
+            // No index: close the current tab ("close this website").
+            const pages = this._sessionPages(session);
+            const hasIndex = params.index !== undefined && params.index !== null && params.index !== '';
+            const closePage = hasIndex ? pages[Number(params.index)] : session.page;
+            if (!closePage || closePage.isClosed()) throw new Error('Tab index out of range (use action=list)');
+            const closedUrl = closePage.url();
+            const targetId = session.attached ? this._pageTargetIds.get(closePage) : null;
             await closePage.close();
-            if (session.page === closePage) session.page = null;
-            return { success: true };
+            if (targetId) this._forgetTabs(session.connection, [targetId]);
+            this._recordTabEvent({ closed: 1 });
+            if (session.page === closePage) {
+              const rest = this._sessionPages(session);
+              session.page = rest[rest.length - 1] || null;
+              if (session.page) await session.page.bringToFront().catch(() => {});
+            }
+            return { success: true, closed: closedUrl, tabsLeft: this._sessionPages(session).length };
           }
           case 'new': {
-            const newPage = await session.context.newPage();
-            if (params.url) await newPage.goto(this._checkUrl(params.url), { waitUntil: 'load', timeout });
+            const url = params.url ? this._checkUrl(params.url) : '';
+            const pages = this._sessionPages(session);
+            const maxTabs = this._maxTabs();
+
+            // The same page is already open: switch to it, do not duplicate.
+            const same = url ? pages.find(p => this._samePageUrl(p.url(), url)) : null;
+            if (same) {
+              await same.bringToFront().catch(() => {});
+              session.page = same;
+              this._recordTabEvent({ reused: 1 });
+              return {
+                success: true, url: same.url(), reused: true, reason: 'already-open',
+                tabs: pages.length, limit: maxTabs
+              };
+            }
+
+            // A fresh tab, the current tab, or the tab limit: reuse instead of
+            // adding another tab to the user's strip.
+            const atLimit = pages.length >= maxTabs;
+            const blankCurrent = this._isBlankPage(page);
+            if (atLimit || blankCurrent) {
+              if (url && !this._samePageUrl(page.url(), url)) {
+                await page.goto(url, { waitUntil: 'load', timeout });
+              }
+              this._recordTabEvent({ reused: 1 });
+              return {
+                success: true, url: page.url(), reused: true,
+                reason: atLimit ? 'tab-limit' : 'blank-tab',
+                tabs: pages.length, limit: maxTabs,
+                note: atLimit
+                  ? `Tab limit (${maxTabs}) reached; reused the current tab. Close a tab first if you need two pages side by side.`
+                  : undefined
+              };
+            }
+
+            const newPage = await this._newSessionPage(session);
+            if (url) await newPage.goto(url, { waitUntil: 'load', timeout });
             session.page = newPage;
-            return { success: true, url: newPage.url() };
+            return {
+              success: true, url: newPage.url(), reused: false,
+              tabs: this._sessionPages(session).length, limit: maxTabs
+            };
           }
           default:
             throw new Error('action must be one of: list, new, switch, close');
         }
 
-      case 'browser.close':
+      case 'browser.console': {
+        const level = ['all', 'error', 'warning'].includes(params.level) ? params.level : 'all';
+        const all = session.console || [];
+        const isError = m => m.type === 'error' || m.type === 'pageerror';
+        const pick = level === 'error' ? all.filter(isError)
+          : level === 'warning' ? all.filter(m => isError(m) || m.type === 'warning')
+          : all;
+        const messages = pick.slice(-Math.min(Math.max(Number(params.limit) || 100, 1), BROWSER_LOG_CAP));
+        const counts = {
+          total: all.length,
+          errors: all.filter(isError).length,
+          warnings: all.filter(m => m.type === 'warning').length
+        };
+        if (params.clear === true) session.console = [];
+        return { messages, counts };
+      }
+
+      case 'browser.network': {
+        const filter = ['all', 'failed', 'api'].includes(params.filter) ? params.filter : 'failed';
+        const all = session.network || [];
+        const isProblem = r => r.kind === 'failed' || (typeof r.status === 'number' && r.status >= 400);
+        const pick = filter === 'failed' ? all.filter(isProblem)
+          : filter === 'api' ? all.filter(r => ['xhr', 'fetch'].includes(r.resourceType))
+          : all;
+        const requests = pick.slice(-Math.min(Math.max(Number(params.limit) || 100, 1), BROWSER_LOG_CAP));
+        const result = { requests, failed: all.filter(isProblem).length, recorded: all.length };
+        if (params.clear === true) session.network = [];
+        return result;
+      }
+
+      case 'browser.viewport': {
+        const deviceName = String(params.device || '').trim().toLowerCase();
+        const requested = VIEWPORT_PRESETS[deviceName] ||
+          (params.width !== undefined && params.height !== undefined
+            ? { width: Math.round(Number(params.width)), height: Math.round(Number(params.height)) }
+            : null);
+        const valid = size => size &&
+          Number.isInteger(size.width) && Number.isInteger(size.height) &&
+          size.width >= MIN_VIEWPORT_WIDTH && size.width <= 7680 &&
+          size.height >= 240 && size.height <= 4320;
+
+        // The real window size, remembered when the browser opened.
+        const windowSize = () => {
+          if (session.windowSize && valid(session.windowSize)) return session.windowSize;
+          const current = page.viewportSize();
+          return valid(current) ? current : this.userConfig.viewport;
+        };
+
+        // Test every common screen in one call, then put the window back.
+        if (deviceName === 'all' || params.all === true) {
+          const restore = windowSize();
+          const results = [];
+          for (const name of RESPONSIVE_SCREENS) {
+            const size = VIEWPORT_PRESETS[name];
+            await page.setViewportSize(size);
+            await page.waitForTimeout(80).catch(() => {});
+            results.push({ device: name, ...(await this._measureViewport(page, size)) });
+          }
+          await page.setViewportSize(restore).catch(() => {});
+          const failures = results.filter(r => r.horizontalOverflow)
+            .map(r => ({ device: r.device, width: r.width, overflowPx: r.scrollWidth - r.clientWidth, offenders: r.offenders }));
+          return {
+            width: restore.width,
+            height: restore.height,
+            horizontalOverflow: failures.length > 0,
+            tested: results.length,
+            results,
+            failures
+          };
+        }
+
+        // Back to the real (maximized) window after emulating a phone.
+        if (deviceName === 'window' || deviceName === 'reset') {
+          const size = windowSize();
+          await page.setViewportSize(size);
+          return { ...(await this._measureViewport(page, size)), restored: true };
+        }
+
+        if (!valid(requested)) {
+          throw new Error(
+            'Give device (' + Object.keys(VIEWPORT_PRESETS).join('|') + '|all|window) ' +
+            'or width ' + MIN_VIEWPORT_WIDTH + '-7680 and height 240-4320'
+          );
+        }
+        await page.setViewportSize(requested);
+        await page.waitForTimeout(80).catch(() => {});
+        return await this._measureViewport(page, requested);
+      }
+
+      case 'browser.close': {
+        const attached = session.attached;
+        const tabs = this._sessionPages(session).length;
         await this.closeSession(sessionId);
-        return { success: true };
+        return attached
+          ? { success: true, closedTabs: tabs, note: 'Closed Danavam\'s tabs; your browser and your own tabs stay open.' }
+          : { success: true };
+      }
 
       // Composite tools via Playwright
       case 'composite.search_and_click': {
@@ -990,7 +1879,8 @@ class SmartExecutor {
       };
 
       const timer = setTimeout(() => {
-        try { child.kill(); } catch {}
+        // On Windows `child` is the cmd.exe shim; stop claude.exe under it too.
+        processControl.killTree(child.pid);
         finish(reject, new Error(`Claude Code timed out after ${timeout} ms`));
       }, timeout);
 
@@ -1047,10 +1937,13 @@ Execute and return the result as JSON.`;
 
   async _executeShell(toolName, params, context = {}) {
     const root = context.workingDir;
+    const sessionId = context.sessionId || 'default';
     const safeTools = {
-      'system.exec': () => this._safeExec(params, root),
+      'system.exec': () => this._safeExec(params, root, { sessionId, context }),
+      'system.process': () => this._processTool(params, sessionId),
       'system.read': () => this._safeRead(params, root),
       'system.write': () => this._safeWrite(params, root),
+      'system.edit': () => this._safeEdit(params, root),
       'system.list': () => this._safeList(params, root),
       'system.info': () => this._systemInfo(root)
     };
@@ -1067,7 +1960,7 @@ Execute and return the result as JSON.`;
    * A non-zero exit code is a normal result (the model needs the output);
    * validation and security failures reject.
    */
-  async _safeExec(params, root) {
+  async _safeExec(params, root, { sessionId = 'default', context = {} } = {}) {
     if (!params || typeof params.command !== 'string' || !params.command.trim()) {
       throw new Error('command is required');
     }
@@ -1096,14 +1989,35 @@ Execute and return the result as JSON.`;
       : sandboxRoot;
     if (!fs.statSync(cwd).isDirectory()) throw new Error(`cwd is not a directory: ${params.cwd}`);
 
+    let deleteApproved = false;
     if (this.userConfig.confirmDeletes !== false && this._isDeleteCommand(fullCommand)) {
-      const approved = await this._confirmDelete({ command: fullCommand, cwd });
+      const approved = await this._confirmDelete({ command: fullCommand, cwd, agent: context.agent || null, taskId: context.taskId || null });
       if (!approved) {
         throw this._securityError(
           'The user did NOT approve this delete, so it was not run. Do not retry it or try another way to ' +
           `delete these files; tell the user what you wanted to delete and why. Command: ${fullCommand}`
         );
       }
+      deleteApproved = true;
+    }
+
+    // git push, publish, deploy, destructive SQL, credentials, firewall...
+    if (this.userConfig.requireApprovals !== false) {
+      const risk = approvals.classifyToolCall('system.exec', { command: fullCommand }, { candidates: this._guardCandidates(fullCommand) });
+      // An approved delete already covers `git clean` / `git checkout .`.
+      const remaining = risk ? risk.categories.filter(c => !(deleteApproved && c === 'git-history')) : [];
+      if (remaining.length) {
+        const top = remaining[0];
+        await this._requireApproval({ ...risk, category: top, categories: remaining, risk: approvals.CATEGORIES[top].risk, label: approvals.CATEGORIES[top].label },
+          { tool: 'system.exec', cwd, context, command: fullCommand });
+      }
+    }
+
+    // Extra environment from the program embedding the executor (never
+    // from tool parameters): CI=1 for test runners, PORT for dev servers.
+    const env = {};
+    for (const [key, value] of Object.entries(context.env && typeof context.env === 'object' ? context.env : {})) {
+      if (COMMAND_ENV_ALLOWED.test(key) && (typeof value === 'string' || typeof value === 'number')) env[key] = String(value);
     }
 
     const requestedTimeout = Number(params.timeout);
@@ -1111,45 +2025,35 @@ Execute and return the result as JSON.`;
       ? Math.min(Math.max(requestedTimeout, 1000), 600000)
       : this.userConfig.timeout;
 
-    const options = {
-      cwd,
-      timeout,
-      encoding: 'utf-8',
-      maxBuffer: 10 * 1024 * 1024,
-      windowsHide: true
-    };
+    // PowerShell understands common Unix commands that models emit
+    // (ls, cat, pwd, rm...). See _translateUnixCommand.
+    const commandText = process.platform === 'win32'
+      ? this._translateUnixCommand(fullCommand)
+      : fullCommand;
 
-    let commandLine = fullCommand;
-    if (process.platform === 'win32') {
-      // PowerShell understands common Unix commands that models emit
-      // (ls, cat, pwd, rm...). See _translateUnixCommand.
-      const translated = this._translateUnixCommand(fullCommand);
-      // Native programs report failure through $LASTEXITCODE; forward it so
-      // `exitCode` matches what the program returned.
-      const script = `$ProgressPreference='SilentlyContinue'; ` +
-                     `$ErrorActionPreference='Stop'; ` +
-                     `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ` +
-                     `$global:LASTEXITCODE=$null; ` +
-                     translated +
-                     `\nif ($null -ne $global:LASTEXITCODE) { exit $global:LASTEXITCODE }`;
-      const encoded = Buffer.from(script, 'utf16le').toString('base64');
-      commandLine = `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${encoded}`;
+    // Some models send booleans as strings.
+    if (params.background === true || params.background === 'true') {
+      return await this._startBackground(commandText, { cwd, sessionId, command: fullCommand, env, unsetEnv: this._hiddenVariables() });
     }
 
-    // Async exec keeps the proxy responsive while a command runs.
-    const { stdout, stderr, exitCode, timedOut } = await new Promise((resolve) => {
-      exec(commandLine, options, (error, out, err) => {
-        resolve({
-          stdout: String(out ?? ''),
-          stderr: String(err ?? ''),
-          exitCode: error ? (typeof error.code === 'number' ? error.code : 1) : 0,
-          timedOut: Boolean(error && error.killed)
-        });
-      });
-    });
+    // Everything the command starts (child processes, `start`ed windows)
+    // is closed when it finishes or times out (proxy/process-control.js).
+    const handle = await processControl.startCommand(commandText, { cwd, timeout, env, unsetEnv: this._hiddenVariables() });
+    // Tracked so a cancelled task (finishSession) can stop it too.
+    if (!this.foregroundProcesses.has(sessionId)) this.foregroundProcesses.set(sessionId, new Set());
+    this.foregroundProcesses.get(sessionId).add(handle);
+    let outcome;
+    try {
+      outcome = await handle.done;
+    } finally {
+      const running = this.foregroundProcesses.get(sessionId);
+      running?.delete(handle);
+      if (running && running.size === 0) this.foregroundProcesses.delete(sessionId);
+    }
+    const { exitCode, timedOut } = outcome;
 
-    const outText = truncate(stdout);
-    const errText = truncate(this._cleanPowerShellError(stderr), 8000);
+    const outText = truncate(handle.stdout.text());
+    const errText = truncate(this._cleanPowerShellError(handle.stderr.text()), 8000);
     const result = {
       stdout: outText.text,
       stderr: errText.text,
@@ -1158,8 +2062,164 @@ Execute and return the result as JSON.`;
       cwd
     };
     if (outText.truncated) result.truncated = true;
-    if (timedOut) result.timedOut = true;
+    if (handle.state.killed && !timedOut) {
+      result.cancelled = true;
+      result.stderr = (result.stderr ? result.stderr + '\n' : '') + 'Stopped because the task was cancelled.';
+    }
+    if (timedOut) {
+      result.timedOut = true;
+      result.stderr = (result.stderr ? result.stderr + '\n' : '') +
+        `Stopped after ${timeout} ms (the command and everything it started were closed). ` +
+        'For servers or watchers use background: true.';
+    }
     return result;
+  }
+
+  // ─── Background commands ─────────────────────────────────────────
+
+  _hiddenVariables() {
+    if (!this.hiddenEnv) return [];
+    const names = [...this.hiddenEnv];
+    for (const [key, value] of Object.entries(process.env)) if (isKnownSecret(value)) names.push(key);
+    return names;
+  }
+
+  async _startBackground(commandText, { cwd, sessionId, command, env = {}, unsetEnv = [] }) {
+    // Forget commands that ended more than 10 minutes ago, so a long-running
+    // proxy does not keep their output forever.
+    for (const [id, p] of this.backgroundProcesses) {
+      if (p.exitCode !== null && p.endedAt && Date.now() - p.endedAt > 10 * 60 * 1000) this.backgroundProcesses.delete(id);
+    }
+    const running = [...this.backgroundProcesses.values()].filter(p => p.exitCode === null);
+    if (running.length >= MAX_BACKGROUND_PROCESSES) {
+      throw new Error(`Too many background commands are running (${running.length}). ` +
+        'Stop one with system.process {"action":"kill","id":"…"} first.');
+    }
+
+    const handle = await processControl.startCommand(commandText, {
+      cwd,
+      env,
+      unsetEnv,
+      background: true,
+      outputCap: BACKGROUND_OUTPUT_CAP
+    });
+    const id = `bg_${++this._backgroundSeq}`;
+    const entry = {
+      id,
+      handle,
+      sessionId,
+      command,
+      cwd,
+      pid: handle.pid,
+      startedAt: Date.now(),
+      exitCode: null,
+      readOffsets: { stdout: 0, stderr: 0 },
+      lifetimeTimer: null
+    };
+    this.backgroundProcesses.set(id, entry);
+
+    entry.lifetimeTimer = setTimeout(() => {
+      this._log(`[SmartExecutor] ⏱ Background ${id} reached its maximum lifetime; stopping it`);
+      handle.kill();
+    }, this.userConfig.backgroundMaxMs);
+    if (entry.lifetimeTimer.unref) entry.lifetimeTimer.unref();
+
+    handle.done.then(({ exitCode }) => {
+      entry.exitCode = exitCode;
+      entry.endedAt = Date.now();
+      clearTimeout(entry.lifetimeTimer);
+      if (this.onBackgroundProcess) {
+        try { this.onBackgroundProcess('end', { id, pid: handle.pid, sessionId, exitCode }); } catch { /* observer errors never break a command */ }
+      }
+    });
+    if (this.onBackgroundProcess) {
+      try { this.onBackgroundProcess('start', { id, pid: handle.pid, sessionId, command, cwd, startedAt: new Date(entry.startedAt).toISOString() }); } catch { /* ignore */ }
+    }
+
+    // Give fast-failing commands a moment so the model sees the error now.
+    await Promise.race([handle.done, new Promise(r => setTimeout(r, 1500))]);
+    this._log(`[SmartExecutor] ▶ Background ${id} (pid ${handle.pid}): ${command}`);
+    return { ...this._backgroundStatus(entry, { consume: true }), started: true };
+  }
+
+  _backgroundStatus(entry, { consume = false } = {}) {
+    // Only output that is new since the last read is returned.
+    const read = (stream) => {
+      const buffer = entry.handle[stream];
+      const fresh = buffer.since(entry.readOffsets[stream]);
+      if (consume) entry.readOffsets[stream] = buffer.total;
+      return fresh;
+    };
+    const stdout = truncate(read('stdout'), 20000);
+    const stderr = truncate(this._cleanPowerShellError(read('stderr')), 8000);
+    return {
+      id: entry.id,
+      pid: entry.pid,
+      command: entry.command,
+      running: entry.exitCode === null,
+      exitCode: entry.exitCode,
+      runtimeMs: (entry.endedAt || Date.now()) - entry.startedAt,
+      stdout: stdout.text,
+      stderr: stderr.text
+    };
+  }
+
+  /**
+   * system.process: list, read the new output of, or stop background
+   * commands. A session only sees its own background commands.
+   */
+  async _processTool(params = {}, sessionId = 'default') {
+    const action = params.action || 'list';
+    const own = [...this.backgroundProcesses.values()].filter(p => p.sessionId === sessionId);
+
+    if (action === 'list') {
+      return {
+        processes: own.map(p => ({
+          id: p.id, pid: p.pid, command: p.command, running: p.exitCode === null,
+          exitCode: p.exitCode, runtimeMs: (p.endedAt || Date.now()) - p.startedAt
+        }))
+      };
+    }
+
+    const entry = own.find(p => p.id === params.id);
+    if (!entry) {
+      throw new Error(`No background command with id "${params.id}" in this session. ` +
+        'Use system.process {"action":"list"} to see them.');
+    }
+
+    if (action === 'output') {
+      const wait = Math.min(Math.max(Number(params.waitMs) || 0, 0), 30000);
+      if (wait && entry.exitCode === null) {
+        await Promise.race([entry.handle.done, new Promise(r => setTimeout(r, wait))]);
+      }
+      return this._backgroundStatus(entry, { consume: true });
+    }
+
+    if (action === 'kill') {
+      if (entry.exitCode === null) {
+        await entry.handle.kill();
+        await Promise.race([entry.handle.done, new Promise(r => setTimeout(r, 5000))]);
+      }
+      const status = this._backgroundStatus(entry, { consume: true });
+      return { ...status, stopped: true };
+    }
+
+    throw new Error('action must be one of: list, output, kill');
+  }
+
+  /** Stop background commands (all, or one session's). */
+  async stopBackgroundProcesses(sessionId = null) {
+    const targets = [...this.backgroundProcesses.values()]
+      .filter(p => sessionId === null || p.sessionId === sessionId);
+    await Promise.all(targets.map(async p => {
+      clearTimeout(p.lifetimeTimer);
+      if (p.exitCode === null) {
+        await p.handle.kill();
+        await Promise.race([p.handle.done, new Promise(r => setTimeout(r, 5000))]);
+      }
+      this.backgroundProcesses.delete(p.id);
+    }));
+    return targets.length;
   }
 
   _cleanPowerShellError(stderr) {
@@ -1186,6 +2246,35 @@ Execute and return the result as JSON.`;
     };
   }
 
+  /** Split `a && b && c` at top-level && (outside quotes) and chain them. */
+  _translateAndChain(command) {
+    const parts = [];
+    let quote = null;
+    let current = '';
+    for (let i = 0; i < command.length; i++) {
+      const ch = command[i];
+      if (quote) {
+        if (ch === '`' && quote === '"' && i + 1 < command.length) { current += ch + command[++i]; continue; }
+        if (ch === quote) quote = null;
+        current += ch;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        current += ch;
+      } else if (ch === '&' && command[i + 1] === '&') {
+        parts.push(current.trim());
+        current = '';
+        i++;
+      } else {
+        current += ch;
+      }
+    }
+    parts.push(current.trim());
+    if (parts.length === 1 || parts.some(p => !p)) return command;
+    // Each step is translated on its own (ls, cat, ...), then nested.
+    const steps = parts.map(p => this._translateUnixCommand(p));
+    return steps.reduceRight((rest, step) => (rest === null ? step : `${step}; if ($?) { ${rest} }`), null);
+  }
+
   /**
    * Translate common Unix commands to PowerShell 5.1 equivalents on Windows.
    * Models are usually trained on Unix and emit `ls -la`, `cat`, `rm -rf`, etc.
@@ -1193,8 +2282,11 @@ Execute and return the result as JSON.`;
   _translateUnixCommand(command) {
     let cmd = command.trim();
 
-    // PowerShell 5.1 has no && operator
-    cmd = cmd.replace(/\s*&&\s*/g, '; ');
+    // PowerShell 5.1 has no && operator. `a && b` becomes
+    // `a; if ($?) { b }` so b still only runs when a succeeded. && inside
+    // quotes (node -e "x && y") is left alone.
+    const chained = this._translateAndChain(cmd);
+    if (chained !== cmd) return chained;
     cmd = cmd.replace(/2>\s*\/dev\/null/g, '2> $null');
     cmd = cmd.replace(/>\s*\/dev\/null/g, '> $null');
 
@@ -1370,6 +2462,38 @@ Execute and return the result as JSON.`;
     return { success: true, path: fullPath, bytes: Buffer.byteLength(params.content) };
   }
 
+  /**
+   * Replace exact text in a file. The old text must occur exactly once
+   * (or replaceAll), so an edit never lands in the wrong place and the
+   * rest of the file, including the user's own uncommitted changes, is
+   * left byte-for-byte as it was. Line endings follow the file.
+   */
+  _safeEdit(params, root) {
+    if (typeof params.oldText !== 'string' || params.oldText === '') throw new Error('oldText must be a non-empty string');
+    if (typeof params.newText !== 'string') throw new Error('newText must be a string');
+    const fullPath = this._resolveSafePath(params.path, { mustExist: true, root });
+    if (!fs.statSync(fullPath).isFile()) throw new Error(`Not a file: ${params.path}`);
+    const original = fs.readFileSync(fullPath, 'utf8');
+    const crlf = original.includes('\r\n');
+    let oldText = params.oldText;
+    let newText = params.newText;
+    if (crlf && !original.includes(oldText) && !oldText.includes('\r\n')) {
+      oldText = oldText.replace(/\n/g, '\r\n');
+      newText = newText.replace(/\r?\n/g, '\r\n');
+    }
+    let count = 0;
+    for (let at = original.indexOf(oldText); at !== -1; at = original.indexOf(oldText, at + oldText.length)) count++;
+    if (count === 0) {
+      throw new Error(`oldText was not found in ${params.path}. Read the file again and copy the exact text, including indentation.`);
+    }
+    if (count > 1 && params.replaceAll !== true) {
+      throw new Error(`oldText occurs ${count} times in ${params.path}. Include more surrounding lines so it is unique, or set replaceAll.`);
+    }
+    const updated = params.replaceAll === true ? original.split(oldText).join(newText) : original.replace(oldText, () => newText);
+    fs.writeFileSync(fullPath, updated);
+    return { success: true, path: fullPath, replacements: params.replaceAll === true ? count : 1, bytes: Buffer.byteLength(updated) };
+  }
+
   _safeList(params, root) {
     const fullPath = this._resolveSafePath(params.path || '.', { mustExist: true, root });
     if (!fs.statSync(fullPath).isDirectory()) {
@@ -1437,6 +2561,52 @@ Execute and return the result as JSON.`;
     const result = this._confirmQueue.then(run, run);
     this._confirmQueue = result.catch(() => {});
     return result;
+  }
+
+  /**
+   * Ask for approval of a risky action (lib/approvals.js) and throw a
+   * security error unless it is granted. Dialogs share the delete queue, so
+   * only one question is ever on screen.
+   */
+  async _requireApproval(risk, { tool, cwd, context = {}, command = null }) {
+    const info = {
+      category: risk.category,
+      categories: risk.categories,
+      label: risk.label,
+      risk: risk.risk,
+      summary: risk.summary,
+      command: command || risk.summary,
+      tool,
+      cwd,
+      agent: context.agent || null,
+      taskId: context.taskId || null,
+      sessionId: context.sessionId || 'default'
+    };
+    const run = async () => {
+      if (!this.quiet) {
+        console.error(chalk.bgRed.white.bold(' ⚠ APPROVAL ') + chalk.red(` ${risk.label} — waiting for you to confirm: `) + redactText(info.summary));
+      }
+      let answer;
+      try { answer = await this.approvalHandler({ ...info }); } catch { answer = false; }
+      const approved = answer === true || (answer && typeof answer === 'object' && answer.approved === true);
+      if (!this.quiet) {
+        console.error(approved ? chalk.red('   ✔ Approved by the user') : chalk.yellow('   ✖ Not approved — the action was not run'));
+      }
+      return { approved, reason: answer && typeof answer === 'object' ? answer.reason : null };
+    };
+    const pending = this._confirmQueue.then(run, run);
+    this._confirmQueue = pending.catch(() => {});
+    const { approved, reason } = await pending;
+    if (!approved) {
+      const error = this._securityError(
+        `The user did NOT approve this action (${risk.label}), so it was not run. ${reason ? reason + ' ' : ''}` +
+        'Do not retry it or try another way to do it; tell the user what you wanted to do and why. Action: ' + info.summary
+      );
+      error.approvalDenied = true;
+      error.approvalCategory = risk.category;
+      throw error;
+    }
+    return true;
   }
 
   _isDestructive(command) {
@@ -1525,18 +2695,25 @@ Execute and return the result as JSON.`;
   // SESSION & HISTORY MANAGEMENT
   // ─────────────────────────────────────────────────────────────────
 
-  _recordSuccess(toolName, params, result, strategy, context) {
+  _recordSuccess(toolName, params, result, strategy, context = {}) {
+    const ms = Date.now() - (context.startTime || Date.now());
     this.executionHistory.push({
       timestamp: new Date().toISOString(),
       tool: toolName,
       strategy,
       success: true,
-      duration: Date.now() - (context.startTime || Date.now())
+      duration: ms
     });
     this._trimHistory();
+    // Privacy-safe experience log: tool names, durations and outcomes only
+    // (never prompts, page text, file contents or secrets).
+    experience.record({
+      type: 'tool', tool: toolName, strategy, ok: true, ms,
+      session: context.sessionId, task: context.taskId, mode: this.userConfig.browserMode
+    });
   }
 
-  _recordFailure(toolName, params, error, context) {
+  _recordFailure(toolName, params, error, context = {}) {
     this.executionHistory.push({
       timestamp: new Date().toISOString(),
       tool: toolName,
@@ -1545,6 +2722,12 @@ Execute and return the result as JSON.`;
       error: error?.message
     });
     this._trimHistory();
+    experience.record({
+      type: 'tool', tool: toolName, strategy: context.strategy, ok: false,
+      ms: context.startTime ? Date.now() - context.startTime : undefined,
+      session: context.sessionId, task: context.taskId,
+      error: error?.message ? redactText(String(error.message)) : undefined
+    });
   }
 
   _trimHistory() {
@@ -1558,32 +2741,55 @@ Execute and return the result as JSON.`;
   // ─────────────────────────────────────────────────────────────────
 
   /**
-   * Estimate token count for a message (rough approximation: 1 token ≈ 4 chars)
+   * Estimate token count for a message (rough approximation: 1 token ≈ 4
+   * ASCII characters). Non-ASCII text is counted as one token per character,
+   * because Hindi, Chinese, emoji and similar text tokenize much denser.
    */
   _estimateTokens(text) {
     if (!text) return 0;
     const str = typeof text === 'string' ? text : JSON.stringify(text);
-    return Math.ceil(str.length / 4);
+    let ascii = 0;
+    let wide = 0;
+    for (let i = 0; i < str.length; i++) {
+      if (str.charCodeAt(i) < 128) ascii++;
+      else wide++;
+    }
+    return Math.ceil(ascii / 4 + wide);
+  }
+
+  _estimateMessagesTokens(messages) {
+    let total = 0;
+    for (const msg of messages) {
+      total += this._estimateTokens(msg.content);
+      if (msg.tool_calls) {
+        for (const tc of msg.tool_calls) total += this._estimateTokens(tc.function?.arguments);
+      }
+      if (msg.tool_call_id) total += this._estimateTokens(msg.tool_call_id);
+      if (msg.name) total += this._estimateTokens(msg.name);
+    }
+    return total;
   }
 
   /**
    * Calculate total tokens in conversation context
    */
   _calculateContextTokens() {
-    let total = 0;
+    let total = this._estimateMessagesTokens(this.conversationContext.messages);
     if (this.conversationContext.systemPrompt) {
       total += this._estimateTokens(this.conversationContext.systemPrompt);
     }
-    for (const msg of this.conversationContext.messages) {
-      total += this._estimateTokens(msg.content);
-      if (msg.tool_calls) {
-        for (const tc of msg.tool_calls) {
-          total += this._estimateTokens(tc.function?.arguments);
-        }
-      }
-    }
+    // Tool definitions and other request overhead are not messages, but the
+    // provider counts them against the same window.
+    total += Math.max(0, Number(this.conversationContext.extraTokens) || 0);
     this.conversationContext.totalTokens = total;
     return total;
+  }
+
+  /** The limit for the current request (model-aware) or the configured default. */
+  _effectiveMaxTokens() {
+    const requested = Number(this.conversationContext.maxTokens);
+    if (Number.isFinite(requested) && requested >= 2000) return Math.floor(requested);
+    return this.userConfig.contextWindow.maxTokens;
   }
 
   /**
@@ -1605,9 +2811,19 @@ Execute and return the result as JSON.`;
   /**
    * Load a conversation into the context window (fresh request),
    * compacting immediately if it is already over the threshold.
+   *
+   * options.maxTokens  the model's real input budget for this request
+   * options.extraTokens tool schemas and other non-message request overhead
+   * options.model / options.provider  shown in status and notices
    */
-  loadContext(messages = []) {
+  loadContext(messages = [], options = {}) {
     this.conversationContext.messages = messages.map(m => ({ ...m }));
+    this.conversationContext.maxTokens = Number.isFinite(Number(options.maxTokens)) && Number(options.maxTokens) >= 2000
+      ? Math.floor(Number(options.maxTokens))
+      : null;
+    this.conversationContext.extraTokens = Math.max(0, Number(options.extraTokens) || 0);
+    this.conversationContext.model = options.model || null;
+    this.conversationContext.provider = options.provider || null;
     this._warningSent = false;
     this._calculateContextTokens();
 
@@ -1661,7 +2877,8 @@ Execute and return the result as JSON.`;
    * Check if compaction is needed and perform it
    */
   _checkAndCompact() {
-    const { maxTokens, warningThreshold, compactThreshold, notifyUser } = this.userConfig.contextWindow;
+    const { warningThreshold, compactThreshold, notifyUser } = this.userConfig.contextWindow;
+    const maxTokens = this._effectiveMaxTokens();
     const currentTokens = this.conversationContext.totalTokens;
     const usageRatio = currentTokens / maxTokens;
 
@@ -1686,11 +2903,30 @@ Execute and return the result as JSON.`;
   }
 
   /**
+   * Force compaction even below the normal trigger. Used after a provider
+   * says the request is too long: the estimate was low, so make real room.
+   */
+  forceCompact({ targetRatio = 0.55 } = {}) {
+    if (!this.userConfig.contextWindow.enabled) {
+      return { compacted: false, warning: false, status: this.getContextStatus() };
+    }
+    const before = this.conversationContext.compactCount;
+    this._compactContext({ targetRatio });
+    this._warningSent = false;
+    return {
+      compacted: this.conversationContext.compactCount > before,
+      warning: true,
+      status: this.getContextStatus()
+    };
+  }
+
+  /**
    * Smart context compaction - preserves important information
    */
-  _compactContext() {
+  _compactContext(options = {}) {
     const config = this.userConfig.contextWindow;
     const { preserveSystemPrompt, preserveRecentTurns, preserveToolResults, compactStrategy } = config;
+    const maxTokens = this._effectiveMaxTokens();
 
     this._log(chalk.cyan('\n🔄 [Context Window] Auto-compacting...'));
     this._log(chalk.gray(`   Before: ${this.conversationContext.totalTokens} tokens, ${this.conversationContext.messages.length} messages`));
@@ -1708,6 +2944,18 @@ Execute and return the result as JSON.`;
       messages = this._keepRecent(messages, config);
     }
 
+    // Compaction should create real headroom, not sit just under the trigger.
+    // If the recent turns are still too large (a huge tool result, a long
+    // pasted file), shorten old tool output and then drop older steps until
+    // the conversation is back around 55% of the window (or the caller's
+    // target after a provider "too long" error).
+    const requestedRatio = Number(options.targetRatio);
+    const targetRatio = Number.isFinite(requestedRatio)
+      ? Math.min(Math.max(requestedRatio, 0.15), 0.9)
+      : Math.max(0.5, config.compactThreshold - 0.15);
+    const target = Math.max(200, Math.floor(maxTokens * targetRatio) - (this.conversationContext.extraTokens || 0));
+    messages = this._shrinkToBudget(messages, target, config);
+
     // Measure the compacted conversation before adding the notices
     this.conversationContext.messages = messages;
     this._calculateContextTokens();
@@ -1718,7 +2966,7 @@ Execute and return the result as JSON.`;
       role: 'system',
       content: `[CONTEXT COMPACTED] Previous ${originalCount - messages.length} messages summarized. ` +
                `Compacted ${this.conversationContext.compactCount + 1} times. ` +
-               `Tokens: ${beforeTokens} → ${afterTokens} (limit ${config.maxTokens}). ` +
+               `Tokens: ${beforeTokens} → ${afterTokens} (limit ${maxTokens}). ` +
                `Preserved: system prompt=${preserveSystemPrompt}, recent turns=${preserveRecentTurns}, tool results=${preserveToolResults}. ` +
                `Timestamp: ${new Date().toISOString()}`,
       timestamp: new Date().toISOString(),
@@ -1773,6 +3021,70 @@ Execute and return the result as JSON.`;
   }
 
   /**
+   * Bring a compacted conversation down to a target token count. Tool
+   * results are shortened first (start and end are kept); only then are
+   * older steps dropped. System prompts and summaries never get dropped.
+   */
+  _shrinkToBudget(messages, targetTokens, config) {
+    let out = messages.map(m => ({ ...m }));
+    if (this._estimateMessagesTokens(out) <= targetTokens) return out;
+
+    const system = out.filter(m => m.role === 'system');
+    let conversation = out.filter(m => m.role !== 'system');
+
+    const shrinkToolResults = limit => {
+      const recentStart = Math.max(0, conversation.length - 6);
+      for (let i = 0; i < conversation.length; i++) {
+        if (conversation[i].role !== 'tool') continue;
+        const cap = i >= recentStart ? limit * 2 : limit;
+        const text = typeof conversation[i].content === 'string' ? conversation[i].content : '';
+        if (text.length > cap) conversation[i].content = shortenMiddle(text, cap);
+      }
+      out = [...system, ...conversation];
+    };
+
+    // A pasted file or an old answer can be larger than the whole window.
+    // Keep its start and end; the middle is usually the least useful part.
+    const shrinkOtherMessages = limit => {
+      for (let i = 0; i < conversation.length; i++) {
+        if (conversation[i].role === 'tool') continue;
+        const text = typeof conversation[i].content === 'string' ? conversation[i].content : '';
+        const cap = i >= conversation.length - 2 ? limit * 2 : limit;
+        if (text.length > cap) conversation[i].content = shortenMiddle(text, cap);
+      }
+      for (let i = 0; i < system.length; i++) {
+        const text = typeof system[i].content === 'string' ? system[i].content : '';
+        if (text.length > limit * 2) system[i].content = shortenMiddle(text, limit * 2);
+      }
+      out = [...system, ...conversation];
+    };
+
+    for (const limit of [4000, 1200, 400]) {
+      if (this._estimateMessagesTokens(out) <= targetTokens) return out;
+      shrinkToolResults(limit);
+    }
+    for (const limit of [12000, 5000, 1500]) {
+      if (this._estimateMessagesTokens(out) <= targetTokens) return out;
+      shrinkOtherMessages(limit);
+    }
+    if (this._estimateMessagesTokens(out) <= targetTokens) return out;
+
+    // Still too big: keep fewer recent turns, but always leave at least one
+    // user turn so the model knows what it is working on.
+    const keepOptions = [...new Set([Math.max(2, config.preserveRecentTurns - 1), 3, 2, 1])]
+      .filter(n => n >= 1)
+      .sort((a, b) => b - a);
+    let best = out;
+    for (const keep of keepOptions) {
+      const cut = this._findSafeCut(conversation, keep);
+      const candidate = [...system, ...conversation.slice(cut)];
+      if (this._estimateMessagesTokens(candidate) < this._estimateMessagesTokens(best)) best = candidate;
+      if (this._estimateMessagesTokens(best) <= targetTokens) return best;
+    }
+    return best;
+  }
+
+  /**
    * Find a safe index to start keeping messages: keeps at least
    * preserveRecentTurns user turns and never starts on an orphan tool result.
    */
@@ -1814,29 +3126,36 @@ Execute and return the result as JSON.`;
 
     let summary = `Conversation had ${messages.length} messages: `;
     summary += `${userMessages.length} user, ${assistantMessages.length} assistant, ${toolMessages.length} tool results. `;
-    
-    // Extract key topics from user messages
-    const topics = userMessages
-      .map(m => typeof m.content === 'string' ? m.content.substring(0, 100) : '')
-      .filter(t => t.length > 10)
-      .slice(0, 3);
-    
-    if (topics.length > 0) {
-      summary += 'Key topics: ' + topics.join('; ') + '. ';
-    }
 
-    // Note tool usage
+    // What the user asked for. Keep several short topics; the newest request
+    // is the most important one.
+    const topics = userMessages
+      .map(m => typeof m.content === 'string' ? m.content.replace(/\s+/g, ' ').trim().slice(0, 140) : '')
+      .filter(t => t.length > 10)
+      .slice(-4);
+    if (topics.length > 0) summary += 'User requests: ' + topics.join(' | ') + '. ';
+
+    // Files, commands and URLs the model already worked with, plus tools.
     const toolsUsed = new Set();
-    for (const m of assistantMessages) {
-      if (m.tool_calls) {
-        for (const tc of m.tool_calls) toolsUsed.add(tc.function?.name);
+    const actions = [];
+    for (const m of assistantMessages.slice(-30)) {
+      for (const tc of m.tool_calls || []) {
+        const name = tc.function?.name;
+        if (name) toolsUsed.add(name);
+        let args = {};
+        try { args = JSON.parse(tc.function?.arguments || '{}'); } catch { /* ignore */ }
+        const detail = args.command || args.path || args.url || args.selector || args.query;
+        if (detail && actions.length < 6) actions.push(`${name}: ${String(detail).replace(/\s+/g, ' ').slice(0, 90)}`);
       }
     }
-    if (toolsUsed.size > 0) {
-      summary += `Tools used: ${Array.from(toolsUsed).join(', ')}.`;
-    }
+    if (toolsUsed.size > 0) summary += `Tools used: ${Array.from(toolsUsed).join(', ')}. `;
+    if (actions.length > 0) summary += `Recent actions: ${actions.join(' | ')}. `;
 
-    return summary;
+    // The last thing the assistant said often contains the plan or a warning.
+    const lastAssistant = [...assistantMessages].reverse().find(m => typeof m.content === 'string' && m.content.trim());
+    if (lastAssistant) summary += `Last assistant note: "${lastAssistant.content.replace(/\s+/g, ' ').trim().slice(0, 220)}" `;
+
+    return summary.trim();
   }
 
   /**
@@ -1877,17 +3196,21 @@ Execute and return the result as JSON.`;
    * Get context window status
    */
   getContextStatus() {
+    const maxTokens = this._effectiveMaxTokens();
     return {
       enabled: this.userConfig.contextWindow.enabled,
       totalTokens: this.conversationContext.totalTokens,
-      maxTokens: this.userConfig.contextWindow.maxTokens,
-      usagePercent: Math.round((this.conversationContext.totalTokens / this.userConfig.contextWindow.maxTokens) * 100),
+      maxTokens,
+      usagePercent: Math.round((this.conversationContext.totalTokens / maxTokens) * 100),
       messageCount: this.conversationContext.messages.length,
       compactCount: this.conversationContext.compactCount,
       lastCompactAt: this.conversationContext.lastCompactAt,
       warningThreshold: this.userConfig.contextWindow.warningThreshold,
       compactThreshold: this.userConfig.contextWindow.compactThreshold,
-      strategy: this.userConfig.contextWindow.compactStrategy
+      strategy: this.userConfig.contextWindow.compactStrategy,
+      model: this.conversationContext.model,
+      provider: this.conversationContext.provider,
+      extraTokens: this.conversationContext.extraTokens
     };
   }
 
@@ -1906,6 +3229,10 @@ Execute and return the result as JSON.`;
       messages: [],
       systemPrompt: null,
       totalTokens: 0,
+      maxTokens: null,
+      extraTokens: 0,
+      model: null,
+      provider: null,
       compactCount: 0,
       lastCompactAt: null
     };
@@ -2005,6 +3332,33 @@ Execute and return the result as JSON.`;
       next.browserType = config.browserType;
     }
 
+    if ('browserMode' in config) {
+      if (!BROWSER_MODES.includes(config.browserMode)) {
+        throw new Error('browserMode must be auto|attach|launch');
+      }
+      next.browserMode = config.browserMode;
+    }
+
+    if ('windowMode' in config) {
+      if (!WINDOW_MODES.includes(config.windowMode)) {
+        throw new Error('windowMode must be maximized|viewport');
+      }
+      next.windowMode = config.windowMode;
+    }
+
+    if ('maxTabs' in config) {
+      const maxTabs = Number(config.maxTabs);
+      if (!Number.isInteger(maxTabs) || maxTabs < 1 || maxTabs > 12) {
+        throw new Error('maxTabs must be an integer from 1 to 12');
+      }
+      next.maxTabs = maxTabs;
+    }
+
+    if ('cdpUrl' in config) {
+      if (config.cdpUrl === '' || config.cdpUrl === null) next.cdpUrl = '';
+      else next.cdpUrl = chromeAttach.normalizeCdpUrl(config.cdpUrl);
+    }
+
     if ('maxRetries' in config) {
       const value = Number(config.maxRetries);
       if (!Number.isInteger(value) || value < 0 || value > 10) throw new Error('maxRetries must be an integer between 0 and 10');
@@ -2043,12 +3397,39 @@ Execute and return the result as JSON.`;
     return next;
   }
 
+  _refuseBoundaryLoosening(patch) {
+    const loosened = [];
+    if (patch.allowOutsideWorkingDir === true && this.userConfig.allowOutsideWorkingDir !== true) loosened.push('allowOutsideWorkingDir');
+    if (patch.allowedCommands) {
+      const current = this.userConfig.allowedCommands || ['*'];
+      if (!current.includes('*') && patch.allowedCommands.some(entry => entry === '*' || !current.includes(entry))) loosened.push('allowedCommands');
+    }
+    if (patch.blockedCommands) {
+      const removed = (this.userConfig.blockedCommands || []).filter(entry => !patch.blockedCommands.includes(entry));
+      if (removed.length) loosened.push('blockedCommands');
+    }
+    if (loosened.length) {
+      const error = this._securityError(
+        `Security boundaries cannot be loosened over the HTTP API (${loosened.join(', ')}). ` +
+        'Change them in the executor config file instead: danavam executor config'
+      );
+      throw error;
+    }
+  }
+
   getHistory() { return this.executionHistory; }
   getCapabilities() { return this.capabilities; }
   getConfig() { return JSON.parse(JSON.stringify(this.userConfig)); }
 
-  updateConfig(config) {
+  /**
+   * Apply a validated config patch. source 'api' (the proxy's HTTP config
+   * endpoint) may tighten security settings but never loosen them: turning
+   * off the file sandbox, widening the command allow-list or removing
+   * blocked commands needs the config file (`danavam executor config`).
+   */
+  updateConfig(config, { source = 'local' } = {}) {
     const patch = this._validateConfigPatch(config);
+    if (source === 'api') this._refuseBoundaryLoosening(patch);
 
     if (patch.contextWindow) {
       const merged = { ...this.userConfig.contextWindow, ...patch.contextWindow };
@@ -2061,32 +3442,174 @@ Execute and return the result as JSON.`;
     this.userConfig = { ...this.userConfig, ...patch };
   }
 
+  /** Close a session's browser (its background commands keep running). */
   async closeSession(sessionId) {
+    this.cancelSessionClose(sessionId);
     const session = this.sessions.get(sessionId);
     this.sessions.delete(sessionId);
-    if (!session) return;
+    if (!session) return false;
     if (session.timer) clearTimeout(session.timer);
-    if (session.browser) {
+    if (session.attached) {
+      // The user's browser: close only the tabs Danavam opened.
+      const pages = this._sessionPages(session);
+      const targetIds = [];
+      for (const page of pages) {
+        const targetId = this._pageTargetIds.get(page);
+        if (targetId) targetIds.push(targetId);
+        try { await page.close(); } catch { /* already closed */ }
+      }
+      this._spareAttachedPages = this._spareAttachedPages.filter(entry => !pages.includes(entry.page));
+      if (targetIds.length) this._forgetTabs(session.connection, targetIds);
+      this._recordTabEvent({ closed: pages.length });
+      this._log(`[SmartExecutor] 🧹 Danavam's tabs closed for session '${sessionId}' (your browser stays open)`);
+      await this._disconnectUserBrowserIfUnused();
+    } else if (session.browser) {
       try { await session.browser.close(); } catch { /* already closed */ }
+      this._log(`[SmartExecutor] 🧹 Browser closed for session '${sessionId}'`);
     }
+    return true;
+  }
+
+  /**
+   * Hand a session's tabs in the user's browser back to the user. Only one
+   * tab is kept (the page the user is most likely watching); extra tabs are
+   * closed so a long day of tasks cannot leave a dozen tabs behind. The kept
+   * tab is reused by the next session instead of opening another one.
+   */
+  async releaseSession(sessionId) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    if (!session.attached) return this.closeSession(sessionId);
+    this.cancelSessionClose(sessionId);
+    this.sessions.delete(sessionId);
+    if (session.timer) clearTimeout(session.timer);
+
+    const pages = this._sessionPages(session);
+    const keep = this._pickKeepPage(session, pages);
+    const extras = pages.filter(page => page !== keep);
+    const extraIds = [];
+    for (const page of extras) {
+      const targetId = this._pageTargetIds.get(page);
+      if (targetId) extraIds.push(targetId);
+      try { await page.close(); } catch { /* already closed */ }
+    }
+    if (extraIds.length) this._forgetTabs(session.connection, extraIds);
+    this._recordTabEvent({ closed: extras.length });
+
+    if (keep) {
+      await overlay.releasePage(keep);
+      this._keepSparePage(keep, session.connection);
+    }
+    this._log(`[SmartExecutor] ♻️ Session '${sessionId}' handed ${keep ? '1 tab' : 'no tabs'} back to you${extras.length ? ` (closed ${extras.length} extra)` : ''}`);
+    await this._disconnectUserBrowserIfUnused();
+    return true;
+  }
+
+  /**
+   * Drop the connection to the user's browser once no session uses it. It
+   * lingers a few minutes first so the next task does not make the browser
+   * ask "Allow remote debugging?" again. Never closes the browser itself.
+   */
+  async _disconnectUserBrowserIfUnused({ now = false } = {}) {
+    if (this._userBrowserLinger) { clearTimeout(this._userBrowserLinger); this._userBrowserLinger = null; }
+
+    const closeSpares = async () => {
+      const spares = this._spareAttachedPages;
+      this._spareAttachedPages = [];
+      for (const entry of spares) {
+        const targetId = this._pageTargetIds.get(entry.page);
+        try { await entry.page.close(); } catch { /* already closed */ }
+        if (targetId && entry.connection) this._forgetTabs(entry.connection, [targetId]);
+      }
+      if (spares.length) this._recordTabEvent({ closed: spares.length });
+    };
+
+    if (!this._userBrowser) {
+      await closeSpares();
+      return;
+    }
+    for (const other of this.sessions.values()) if (other.attached) return;
+    const connection = this._userBrowser;
+    const drop = async () => {
+      this._userBrowserLinger = null;
+      if (this._userBrowser !== connection) return;
+      for (const other of this.sessions.values()) if (other.attached) return;
+      await closeSpares();
+      this._userBrowser = null;
+      // For a connectOverCDP browser, close() only closes the connection.
+      try { await connection.browser.close(); } catch { /* already gone */ }
+    };
+    if (now) return drop();
+    this._userBrowserLinger = setTimeout(() => { drop().catch(() => {}); }, USER_BROWSER_LINGER_MS);
+    if (this._userBrowserLinger.unref) this._userBrowserLinger.unref();
+  }
+
+  /**
+   * The work of a session is done: close its browser and stop its
+   * background commands. Resolves with what was closed.
+   */
+  async finishSession(sessionId) {
+    this.cancelSessionClose(sessionId);
+    const browser = await this.closeSession(sessionId);
+    const background = await this.stopBackgroundProcesses(sessionId);
+    const commands = await this.stopSessionCommands(sessionId);
+    return { browser, background, commands };
+  }
+
+  /**
+   * Stop the commands a session is running right now (its task was
+   * cancelled). Its browser and background commands are kept.
+   */
+  async stopSessionCommands(sessionId) {
+    const running = [...(this.foregroundProcesses.get(sessionId) || [])];
+    await Promise.all(running.map(handle => handle.kill()));
+    return running.length;
+  }
+
+  /**
+   * Finish a session after `delayMs` (so a visible browser stays on screen
+   * a moment after the answer). New work in the session cancels it.
+   */
+  scheduleSessionClose(sessionId, delayMs = 0) {
+    this.cancelSessionClose(sessionId);
+    const ms = Math.min(Math.max(Number(delayMs) || 0, 0), 5 * 60 * 1000);
+    const timer = setTimeout(() => {
+      this.pendingCloses.delete(sessionId);
+      this.finishSession(sessionId).catch(() => {});
+    }, ms);
+    if (timer.unref) timer.unref();
+    this.pendingCloses.set(sessionId, timer);
+  }
+
+  cancelSessionClose(sessionId) {
+    const timer = this.pendingCloses.get(sessionId);
+    if (!timer) return false;
+    clearTimeout(timer);
+    this.pendingCloses.delete(sessionId);
+    return true;
   }
 
   async closeAllSessions() {
+    for (const id of [...this.pendingCloses.keys()]) this.cancelSessionClose(id);
     const ids = [...this.sessions.keys()];
     await Promise.all(ids.map(id => this.closeSession(id)));
+    await this._disconnectUserBrowserIfUnused({ now: true });
+    await this.stopBackgroundProcesses();
+    const running = [...this.foregroundProcesses.values()].flatMap(set => [...set]);
+    await Promise.all(running.map(handle => handle.kill()));
   }
 }
 
 const str = (description, extra = {}) => ({ type: 'string', description, ...extra });
 const num = (description) => ({ type: 'number', description });
 const bool = (description) => ({ type: 'boolean', description });
-const SELECTOR = str('CSS selector or Playwright selector, e.g. "#email", "button[type=submit]", "text=Sign in"');
+const SELECTOR = str('CSS or Playwright selector. Prefer stable ones: role=button[name="Sign in"], data-testid=login, #email, text=Sign in');
 
 SmartExecutor.TOOL_DEFINITIONS = [
   // ── Browser ──────────────────────────────────────────────────────
   {
     name: 'browser.navigate',
-    description: 'Open a web page (http/https) in the automated browser. Returns the final URL, HTTP status and page title. Call browser.content next to read the page.',
+    description: 'Open a web page (http/https) in the current Danavam tab, so the user sees it: in a Danavam tab of the user\'s own open Chrome/Edge/Brave when connected, otherwise in Danavam\'s browser window. This reuses the current tab; it never opens a new one. Use it whenever the user asks to open, visit, show or go to a website. Returns the final URL, HTTP status and page title. Call browser.content next to read the page.',
     parameters: { type: 'object', properties: {
       url: str('Full URL, e.g. https://example.com'),
       waitUntil: str('When to consider navigation done', { enum: ['load', 'domcontentloaded', 'networkidle', 'commit'] }),
@@ -2172,28 +3695,65 @@ SmartExecutor.TOOL_DEFINITIONS = [
   },
   {
     name: 'browser.tabs',
-    description: 'Manage browser tabs: list them, open a new one, switch to one, or close one.',
+    description: 'Manage Danavam\'s browser tabs: list them, open one, switch to one, or close one. Work in one tab: browser.navigate already reuses the current tab. Use action=new only when you need a second page open at the same time. action=new reuses an existing tab when the URL is already open, when the current tab is blank, or when the tab limit is reached; it never opens more than the limit. action=close without index closes the current tab (use it for "close this website/tab"). Only tabs Danavam opened are listed; the user\'s own tabs are never touched.',
     parameters: { type: 'object', properties: {
       action: str('Tab action', { enum: ['list', 'new', 'switch', 'close'] }),
-      index: num('Tab index for switch/close (from list)'),
+      index: num('Tab index for switch/close (from list). For close, omit it to close the current tab'),
       url: str('URL to open in the new tab (action=new)')
     }, required: ['action'] }
   },
   {
     name: 'browser.close',
-    description: 'Close the automated browser for this session (frees memory). A new one opens automatically on the next browser tool.',
+    description: 'Close every tab Danavam opened in this session (in the user\'s own browser only Danavam\'s tabs close; the browser stays open). A new tab opens automatically on the next browser tool.',
     parameters: { type: 'object', properties: {} }
+  },
+  {
+    name: 'browser.console',
+    description: 'Read the browser console of Danavam\'s tabs: console.error/warn/log messages and uncaught page errors (with source location), plus counts. Use it after loading a page or clicking to find JavaScript errors.',
+    parameters: { type: 'object', properties: {
+      level: str('Which messages', { enum: ['all', 'error', 'warning'] }),
+      limit: num('Maximum messages to return (default 100)'),
+      clear: bool('Forget the returned messages, so the next call shows only new ones')
+    } }
+  },
+  {
+    name: 'browser.network',
+    description: 'Read network activity of Danavam\'s tabs: failed requests and HTTP error responses (default), API calls (xhr/fetch with status), or all recorded documents and API calls. Use it to find broken API calls, 404 assets and server errors.',
+    parameters: { type: 'object', properties: {
+      filter: str('Which requests', { enum: ['failed', 'api', 'all'] }),
+      limit: num('Maximum requests to return (default 100)'),
+      clear: bool('Forget the returned requests, so the next call shows only new ones')
+    } }
+  },
+  {
+    name: 'browser.viewport',
+    description: 'Test responsive layouts at real screen sizes. device names a preset: mobile-sm (320), mobile (390), mobile-lg (430), tablet (768), tablet-lg (820), laptop (1280), desktop (1366) or desktop-lg (1920). device="all" checks every preset in one call and then restores the real window size; device="window" goes back to the real window. Returns the width, scrollWidth, horizontalOverflow and the elements that overflow the right edge. Works inside a maximized window without resizing it.',
+    parameters: { type: 'object', properties: {
+      device: str('Preset size or all/window', { enum: ['mobile-sm', 'mobile', 'mobile-lg', 'tablet', 'tablet-lg', 'laptop', 'desktop', 'desktop-lg', 'all', 'window'] }),
+      width: num('Custom viewport width in CSS pixels (when no device)'),
+      height: num('Custom viewport height in CSS pixels (when no device)')
+    } }
   },
   // ── System ───────────────────────────────────────────────────────
   {
     name: 'system.exec',
-    description: 'Run a shell command in the working directory and return stdout, stderr and exitCode. On Windows it runs in PowerShell (common Unix commands such as ls, cat, pwd, rm, mkdir, grep are translated). Dangerous commands (disk format, shutdown, deleting drive roots) are always blocked.',
+    description: 'Run a shell command in the working directory and return stdout, stderr and exitCode. On Windows it runs in PowerShell (common Unix commands such as ls, cat, pwd, rm, mkdir, grep are translated). When the command finishes, every program and window it started is closed. For servers, watchers or anything that must keep running, set background=true and manage it with system.process. Dangerous commands (disk format, shutdown, deleting drive roots) are always blocked; deletes need the user\'s approval.',
     parameters: { type: 'object', properties: {
       command: str('Command to run, e.g. "node --version" or "git status"'),
       args: { type: 'array', items: { type: 'string' }, description: 'Optional extra arguments appended to the command' },
       cwd: str('Optional sub-directory of the working directory to run in'),
-      timeout: num('Milliseconds before the command is stopped (default 60000)')
+      timeout: num('Milliseconds before the command is stopped (default 60000)'),
+      background: bool('Keep it running in the background and return an id at once (for dev servers, watchers). Read its output or stop it with system.process.')
     }, required: ['command'] }
+  },
+  {
+    name: 'system.process',
+    description: 'Manage background commands started with system.exec background=true: list them, read their new output, or stop them (stops everything they started). They are also stopped automatically when the task ends.',
+    parameters: { type: 'object', properties: {
+      action: str('What to do', { enum: ['list', 'output', 'kill'] }),
+      id: str('Background command id, e.g. "bg_1" (for output/kill)'),
+      waitMs: num('For output: wait up to this many ms (max 30000) for the command to finish first')
+    }, required: ['action'] }
   },
   {
     name: 'system.read',
@@ -2211,6 +3771,16 @@ SmartExecutor.TOOL_DEFINITIONS = [
       content: str('Full file content'),
       append: bool('Append instead of overwriting')
     }, required: ['path', 'content'] }
+  },
+  {
+    name: 'system.edit',
+    description: 'Change part of a text file: replace oldText (which must appear exactly once, unless replaceAll) with newText. Prefer this to system.write for existing files: the rest of the file stays exactly as it was.',
+    parameters: { type: 'object', properties: {
+      path: str('File path relative to the working directory'),
+      oldText: str('Exact text to replace, copied from the file with its indentation; include enough lines to be unique'),
+      newText: str('Replacement text'),
+      replaceAll: bool('Replace every occurrence instead of exactly one')
+    }, required: ['path', 'oldText', 'newText'] }
   },
   {
     name: 'system.list',
@@ -2281,5 +3851,11 @@ SmartExecutor.TOOL_DEFINITIONS = [
 SmartExecutor.TOOL_CATEGORIES = Object.fromEntries(
   SmartExecutor.TOOL_DEFINITIONS.map(def => [def.name, def.name.split('.')[0]])
 );
+
+SmartExecutor.resolveHeadless = resolveHeadless;
+SmartExecutor.resolveBrowserMode = resolveBrowserMode;
+SmartExecutor.resolveWindowMode = resolveWindowMode;
+SmartExecutor.browserWindowOptions = browserWindowOptions;
+SmartExecutor.VIEWPORT_PRESETS = VIEWPORT_PRESETS;
 
 module.exports = SmartExecutor;

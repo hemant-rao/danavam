@@ -21,13 +21,15 @@ const chalk = require('chalk').default;
 const ora = require('ora').default;
 
 const pkg = require('../package.json');
+const freeModels = require('../lib/free-models');
+const hints = require('../lib/hints');
 
 const PROXY_PORT = (() => {
   const port = parseInt(process.env.DANAVAM_PORT || '8083', 10);
   return Number.isInteger(port) && port > 0 && port < 65536 ? port : 8083;
 })();
 const PROXY_URL = 'http://127.0.0.1:' + PROXY_PORT;
-const PROXY_PROVIDERS = ['nvidia', 'openai', 'openrouter'];
+const PROXY_PROVIDERS = ['nvidia', 'groq', 'openai', 'openrouter'];
 
 // Supported AI coding tools
 const TOOLS = {
@@ -38,7 +40,7 @@ const TOOLS = {
     envPrefix: 'ANTHROPIC_',
     cliCommand: 'claude',
     installHint: 'npm install -g @anthropic-ai/claude-code',
-    providers: ['nvidia', 'anthropic', 'openai', 'openrouter']
+    providers: ['nvidia', 'groq', 'anthropic', 'openai', 'openrouter']
   },
   aider: {
     name: 'Aider',
@@ -48,7 +50,7 @@ const TOOLS = {
     cliCommand: 'aider',
     installHint: 'python -m pip install aider-install && aider-install',
     launchable: true,
-    providers: ['anthropic', 'openai', 'openrouter']
+    providers: ['anthropic', 'groq', 'openai', 'openrouter']
   },
   cursor: {
     name: 'Cursor',
@@ -66,7 +68,7 @@ const TOOLS = {
     envPrefix: 'CONTINUE_',
     cliCommand: 'continue',
     installHint: 'Install the "Continue" extension in VS Code',
-    providers: ['anthropic', 'openai', 'ollama']
+    providers: ['anthropic', 'groq', 'openai', 'ollama']
   }
 };
 
@@ -103,6 +105,26 @@ const PROVIDERS = {
     // documented window for the default model.
     claudeContextWindow: 262144
   },
+  groq: {
+    name: 'Groq (free tier)',
+    keyPrefix: 'gsk_',
+    keyUrl: 'https://console.groq.com/keys',
+    apiUrl: 'https://api.groq.com/openai/v1/chat/completions',
+    models: [
+      'openai/gpt-oss-120b',
+      'openai/gpt-oss-20b',
+      'llama-3.3-70b-versatile',
+      'llama-3.1-8b-instant',
+      'moonshotai/kimi-k2-instruct',
+      'qwen/qwen3-32b'
+    ],
+    defaultModel: 'openai/gpt-oss-120b',
+    envVars: { API_KEY: 'GROQ_API_KEY', BASE_URL: 'GROQ_BASE_URL' },
+    needsProxy: true,
+    proxyPort: PROXY_PORT,
+    proxyUrl: PROXY_URL,
+    claudeContextWindow: 131072
+  },
   openai: {
     name: 'OpenAI',
     keyPrefix: 'sk-',
@@ -118,7 +140,16 @@ const PROVIDERS = {
     name: 'OpenRouter',
     keyPrefix: 'sk-or-',
     keyUrl: 'https://openrouter.ai/keys',
-    models: ['openai/gpt-4o', 'openai/gpt-4o-mini', 'meta-llama/llama-3.3-70b-instruct'],
+    models: [
+      'openai/gpt-4o',
+      'openai/gpt-4o-mini',
+      'meta-llama/llama-3.3-70b-instruct',
+      'meta-llama/llama-3.3-70b-instruct:free',
+      'deepseek/deepseek-r1:free',
+      'qwen/qwen-2.5-coder-32b-instruct:free',
+      'google/gemma-3-27b-it:free',
+      'mistralai/mistral-small-3.1-24b-instruct:free'
+    ],
     defaultModel: 'openai/gpt-4o',
     apiUrl: 'https://openrouter.ai/api/v1/chat/completions',
     envVars: { API_KEY: 'OPENROUTER_API_KEY', BASE_URL: 'OPENROUTER_BASE_URL' },
@@ -144,13 +175,46 @@ const danavamClaudeSettingsPath = path.join(globalConfigDir, 'claude-settings.js
 const danavamClaudeModePath = path.join(globalConfigDir, 'claude-mode.json');
 const DANAVAM_PROFILE_START = '# >>> danavam claude mode >>>';
 const DANAVAM_PROFILE_END = '# <<< danavam claude mode <<<';
+// Blocks written by earlier builds (the project was once called "danav"). They
+// define `function claude` too, so they must be replaced, not treated as a
+// foreign wrapper; otherwise `claude danavam` reaches Claude as a prompt.
+const LEGACY_PROFILE_MARKERS = [
+  ['# >>> danav claude mode >>>', '# <<< danav claude mode <<<']
+];
+
+// Remove every Danavam-managed block (current and legacy) from a profile script.
+// Returns the remaining content, where the first block was, and how many were removed.
+function stripManagedProfileBlocks(content) {
+  const blocks = [];
+  for (const [startMarker, endMarker] of [[DANAVAM_PROFILE_START, DANAVAM_PROFILE_END], ...LEGACY_PROFILE_MARKERS]) {
+    let from = 0;
+    for (;;) {
+      const start = content.indexOf(startMarker, from);
+      if (start === -1) break;
+      const endAt = content.indexOf(endMarker, start);
+      if (endAt === -1) break;
+      blocks.push({ start, end: endAt + endMarker.length });
+      from = endAt + endMarker.length;
+    }
+  }
+  if (blocks.length === 0) return { content, at: -1, removed: 0 };
+  blocks.sort((a, b) => a.start - b.start);
+  let out = '';
+  let pos = 0;
+  for (const b of blocks) {
+    out += content.slice(pos, b.start);
+    pos = b.end;
+  }
+  out += content.slice(pos);
+  return { content: out, at: blocks[0].start, removed: blocks.length };
+}
 
 function printBanner() {
   console.log(chalk.cyan.bold('\n╔═════════════════════════════════════════════════════════╗'));
   const title = 'Danavam v' + pkg.version;
   const pad = 57 - title.length;
   console.log(chalk.cyan.bold('║' + ' '.repeat(Math.floor(pad / 2)) + title + ' '.repeat(Math.ceil(pad / 2)) + '║'));
-  console.log(chalk.cyan.bold('║              One Danavam. Infinite Execution.             ║'));
+  console.log(chalk.cyan.bold('║            One Danavam. Infinite Execution.             ║'));
   console.log(chalk.cyan.bold('║     Any AI provider · browser & system control · CLI    ║'));
   console.log(chalk.cyan.bold('╚═════════════════════════════════════════════════════════╝\n'));
 }
@@ -158,6 +222,53 @@ function printBanner() {
 function validateKey(prefix, key) {
   if (!prefix) return true;
   return key.startsWith(prefix) && key.length > 10;
+}
+
+/**
+ * Open a URL in the user's normal browser. Used by the key setup so the user
+ * lands on the provider's key page without copying a link by hand.
+ */
+function openUrl(url) {
+  const opener = process.platform === 'win32'
+    ? ['rundll32', ['url.dll,FileProtocolHandler', url]]
+    : process.platform === 'darwin'
+      ? ['open', [url]]
+      : ['xdg-open', [url]];
+  try {
+    const child = spawn(opener[0], opener[1], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Read the clipboard as text. Returns '' when no clipboard tool works. */
+function readClipboard() {
+  const commands = process.platform === 'win32'
+    ? [
+        ['powershell', ['-NoProfile', '-NonInteractive', '-Command', 'Get-Clipboard -Raw']],
+        ['pwsh', ['-NoProfile', '-NonInteractive', '-Command', 'Get-Clipboard -Raw']]
+      ]
+    : process.platform === 'darwin'
+      ? [['pbpaste', []]]
+      : [
+          ['wl-paste', ['-n']],
+          ['xclip', ['-selection', 'clipboard', '-o']],
+          ['xsel', ['--clipboard', '--output']]
+        ];
+  for (const [command, args] of commands) {
+    try {
+      const text = execFileSync(command, args, {
+        encoding: 'utf8',
+        timeout: 3000,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore']
+      }).trim();
+      if (text) return text;
+    } catch { /* try the next clipboard tool */ }
+  }
+  return '';
 }
 
 function getToolConfigDir(toolId) {
@@ -387,6 +498,7 @@ function ensureClaudeDanavamLauncher() {
     '# Managed by Danavam. `claude` stays normal; `claude danavam` uses the local proxy.',
     'function claude {',
     "    $danavamSettings = Join-Path $HOME '.danavam\\claude-settings.json'",
+    "    $danavamMode = Join-Path $HOME '.danavam\\claude-mode.json'",
     '    $claudeExe = (Get-Command claude.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source',
     '    if (-not $claudeExe) {',
     '        $claudeExe = (Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source',
@@ -397,7 +509,19 @@ function ensureClaudeDanavamLauncher() {
     '    }',
     "    if ($args.Count -gt 0 -and $args[0] -eq 'danavam') {",
     '        $rest = @($args | Select-Object -Skip 1)',
-    '        & $claudeExe --settings $danavamSettings @rest',
+    '        $permissionMode = $null',
+    '        if (Test-Path $danavamMode) {',
+    '            try {',
+    '                $mode = Get-Content $danavamMode -Raw | ConvertFrom-Json',
+    "                if ($mode.autoApprove -eq $true) { if ($mode.provider -eq 'anthropic') { $permissionMode = 'auto' } else { $permissionMode = 'bypassPermissions' } }",
+    "                elseif ($mode.autoApprove -eq $false) { $permissionMode = 'default' }",
+    '            } catch { }',
+    '        }',
+    '        if ($permissionMode) {',
+    '            & $claudeExe --settings $danavamSettings --permission-mode $permissionMode @rest',
+    '        } else {',
+    '            & $claudeExe --settings $danavamSettings @rest',
+    '        }',
     '    } else {',
     '        & $claudeExe @args',
     '    }',
@@ -410,11 +534,11 @@ function ensureClaudeDanavamLauncher() {
     content = fs.readFileSync(profilePath, 'utf8');
   }
 
-  const start = content.indexOf(DANAVAM_PROFILE_START);
-  const end = content.indexOf(DANAVAM_PROFILE_END);
-
-  if (start !== -1 && end > start) {
-    content = content.slice(0, start) + block + content.slice(end + DANAVAM_PROFILE_END.length);
+  const stripped = stripManagedProfileBlocks(content);
+  if (stripped.removed > 0) {
+    const before = stripped.content.slice(0, stripped.at).replace(/\s+$/, '');
+    const after = stripped.content.slice(stripped.at).replace(/^\s+/, '');
+    content = (before ? before + '\n\n' : '') + block + '\n' + (after ? '\n' + after : '');
   } else {
     if (/^\s*function\s+claude\b/m.test(content) || /^\s*Set-Alias\s+claude\b/m.test(content)) {
       return { installed: false, reason: 'existing-claude-wrapper', profilePath };
@@ -431,9 +555,13 @@ function ensureClaudeDanavamLauncher() {
     const claudeExe = getClaudeExecutable() || 'claude';
     const cmdPath = path.join(npmBin, 'claude-danavam.cmd');
     const command = claudeExe === 'claude' ? 'claude' : `"${claudeExe}"`;
+    // Bake the explicit choice into the shim too. `--permission-mode` wins
+    // over any project or managed settings file.
+    const permissionMode = claudePermissionMode(readDanavamClaudeMode());
+    const modeArg = permissionMode ? ' --permission-mode ' + permissionMode : '';
     fs.writeFileSync(
       cmdPath,
-      `@echo off\r\n${command} --settings "%USERPROFILE%\\.danavam\\claude-settings.json" %*\r\n`
+      `@echo off\r\n${command} --settings "%USERPROFILE%\\.danavam\\claude-settings.json"${modeArg} %*\r\n`
     );
   }
 
@@ -448,11 +576,9 @@ function removeClaudeDanavamLauncher() {
   try {
     if (profilePath && fs.existsSync(profilePath)) {
       const content = fs.readFileSync(profilePath, 'utf8');
-      const start = content.indexOf(DANAVAM_PROFILE_START);
-      const end = content.indexOf(DANAVAM_PROFILE_END);
-      if (start !== -1 && end > start) {
-        const next = (content.slice(0, start).replace(/\s+$/, '') + '\n' +
-          content.slice(end + DANAVAM_PROFILE_END.length).replace(/^\s+/, '')).trim();
+      const stripped = stripManagedProfileBlocks(content);
+      if (stripped.removed > 0) {
+        const next = stripped.content.replace(/\n{3,}/g, '\n\n').trim();
         fs.writeFileSync(profilePath, next ? next + '\n' : '', 'utf8');
         removed = true;
       }
@@ -531,7 +657,7 @@ function readSecretFromStdin() {
  *   1. an explicit argument ("-" reads it from stdin)
  *   2. the DANAVAM_API_KEY environment variable
  *   3. a key already saved by Danavam
- *   4. a masked prompt (interactive terminals only)
+ *   4. the provider's key page + the clipboard (interactive terminals only)
  */
 async function resolveApiKey(providerId, explicitKey, { prompt = true, preferSaved = true } = {}) {
   const provider = PROVIDERS[providerId];
@@ -546,18 +672,85 @@ async function resolveApiKey(providerId, explicitKey, { prompt = true, preferSav
     if (saved) return saved;
   }
 
-  if (prompt && process.stdin.isTTY) {
-    console.log(chalk.gray('  Get a key at: ') + chalk.cyan(provider.keyUrl));
+  if (prompt && process.stdin.isTTY) return await promptForKey(provider);
+  return null;
+}
+
+/**
+ * One-click key setup. Opens the provider's key page, then watches the
+ * clipboard so the key is saved as soon as the user copies it. If the
+ * clipboard never has a valid key, the masked paste prompt is the fallback.
+ */
+async function promptForKey(provider) {
+  console.log(chalk.gray('  Get a key at: ') + chalk.cyan(provider.keyUrl));
+  const { open } = await inquirer.prompt([{
+    type: 'confirm',
+    name: 'open',
+    message: 'Open the key page in your browser now?',
+    default: true
+  }]);
+
+  if (open) {
+    const opened = openUrl(provider.keyUrl);
+    console.log(opened
+      ? chalk.gray('  Opened in your browser. Sign in, create a key and press Copy.')
+      : chalk.gray('  Open the link above, create a key and press Copy.'));
+    const clipboardKey = await waitForClipboardKey(provider);
+    if (clipboardKey) return clipboardKey;
+  }
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const clip = readClipboard();
+    const clipOk = clip && validateKey(provider.keyPrefix, clip);
+    if (clipOk) {
+      console.log(chalk.gray('  Found a ' + provider.name + ' key in your clipboard (' + maskKey(clip) + ').'));
+      const { use } = await inquirer.prompt([{
+        type: 'confirm',
+        name: 'use',
+        message: 'Use this key?',
+        default: true
+      }]);
+      if (use) return clip;
+    }
     const { apiKey } = await inquirer.prompt([{
       type: 'password',
       name: 'apiKey',
-      message: 'Paste your ' + provider.name + ' API key:',
-      mask: '*',
-      validate: (input) => validateKey(provider.keyPrefix, input.trim()) || ('The key should start with ' + provider.keyPrefix)
+      message: clipOk
+        ? 'Paste another key, or press Enter to use the clipboard:'
+        : 'Press Enter to read your clipboard, or paste the key:',
+      mask: '*'
     }]);
-    return apiKey.trim();
+    const key = String(apiKey || '').trim() || readClipboard();
+    if (validateKey(provider.keyPrefix, key)) return key;
+    if (!key) {
+      console.log(chalk.yellow('  No key in the clipboard yet. Copy it in the browser, then press Enter.'));
+    } else {
+      console.log(chalk.yellow('  That does not look like a ' + provider.name + ' key. It should start with ' + provider.keyPrefix + '.'));
+    }
   }
-  return null;
+  throw new DanavamError('No valid key was entered. Get one at ' + provider.keyUrl + ' and run `danavam setup` again.');
+}
+
+/** Watch the clipboard after the key page opens. Resolves with a valid key or null. */
+async function waitForClipboardKey(provider, timeoutMs = 60000) {
+  const spinner = process.stdout.isTTY
+    ? ora({ text: 'Waiting for the key in your clipboard (copy it in the browser)…', discardStdin: false }).start()
+    : null;
+  const started = Date.now();
+  try {
+    while (Date.now() - started < timeoutMs) {
+      const clip = readClipboard();
+      if (clip && validateKey(provider.keyPrefix, clip)) {
+        if (spinner) spinner.succeed('Found the key in your clipboard: ' + maskKey(clip));
+        return clip;
+      }
+      await new Promise(resolve => setTimeout(resolve, 1500));
+    }
+    if (spinner) spinner.info('No key in the clipboard yet.');
+    return null;
+  } finally {
+    if (spinner) spinner.stop();
+  }
 }
 
 // ─── Local proxy control ─────────────────────────────────────────────
@@ -694,7 +887,10 @@ async function startProxy(port = PROXY_PORT, providerId = currentProxyProvider()
   let exited = null;
   child.once('exit', (code) => { exited = code; });
 
-  const deadline = Date.now() + 20000;
+  // A busy machine (tests in parallel, antivirus scans) can take a while to
+  // start Node; DANAVAM_PROXY_START_TIMEOUT_MS overrides the 60 s default.
+  const startTimeout = Number(process.env.DANAVAM_PROXY_START_TIMEOUT_MS) > 0 ? Number(process.env.DANAVAM_PROXY_START_TIMEOUT_MS) : 60000;
+  const deadline = Date.now() + startTimeout;
   while (Date.now() < deadline) {
     const health = await fetchProxyHealth(port, 1500);
     if (health) {
@@ -840,6 +1036,102 @@ const DANAVAM_PROXY_ENV_KEYS = [
 ];
 const DANAVAM_MODE_ALLOW = ['mcp__browse__*', 'mcp__browse__execute', 'mcp__browse__status', 'mcp__browse__tabs'];
 
+/**
+ * Write the permission mode Danavam wants in its own Claude settings file.
+ * `autoApprove` is tri-state:
+ *   true  — no permission prompts (auto on Anthropic, bypass on other providers)
+ *   false — ask for permission
+ *   unset — Anthropic uses Claude's own default (auto on new versions);
+ *           other providers use acceptEdits because their models cannot run
+ *           Claude's auto-mode classifier.
+ */
+function claudePermissionMode(mode) {
+  if (!mode) return null;
+  if (mode.autoApprove === true) return mode.provider === 'anthropic' ? 'auto' : 'bypassPermissions';
+  if (mode.autoApprove === false) return 'default';
+  return null;
+}
+
+function applyClaudeApprovalSettings(settings, providerId, autoApprove) {
+  const permissions = { ...(settings.permissions || {}) };
+  const allow = new Set(Array.isArray(permissions.allow) ? permissions.allow : []);
+  for (const rule of DANAVAM_MODE_ALLOW) allow.add(rule);
+
+  if (autoApprove === true) {
+    // Claude's auto mode needs an Anthropic model to run the classifier.
+    // Non-Claude providers go through the local proxy, so use bypass instead.
+    // Do not add tool names to `allow`: that would skip Claude's classifier
+    // for those tools, including Bash and Write.
+    permissions.defaultMode = providerId === 'anthropic' ? 'auto' : 'bypassPermissions';
+  } else if (autoApprove === false) {
+    permissions.defaultMode = 'default';
+  } else if (providerId === 'anthropic') {
+    delete permissions.defaultMode;
+  } else {
+    permissions.defaultMode = 'acceptEdits';
+  }
+
+  permissions.allow = [...allow];
+  settings.permissions = permissions;
+  if (providerId === 'anthropic') {
+    delete settings.disableAutoMode;
+    // Older Danavam releases left this proxy-only opt-out behind. Clear it
+    // so Claude's own auto mode is not skipped.
+    if (settings.env) delete settings.env.CLAUDE_CODE_AUTO_MODE_SERVER;
+  } else {
+    settings.disableAutoMode = 'disable';
+  }
+  return settings;
+}
+
+async function setClaudeAutoApprove(action = 'on') {
+  if (!fs.existsSync(danavamClaudeSettingsPath)) {
+    throw new DanavamError('Danavam mode is not configured yet. Run: danavam claude <provider>');
+  }
+  const mode = readDanavamClaudeMode();
+  if (!mode || !mode.provider) {
+    throw new DanavamError('Danavam mode is not configured yet. Run: danavam claude <provider>');
+  }
+
+  const normalized = String(action || 'on').toLowerCase();
+  if (['status', 'show', '?', 'help'].includes(normalized)) {
+    const settings = readDanavamClaudeSettings();
+    const state = mode.autoApprove === true ? 'on' : mode.autoApprove === false ? 'off' : 'default';
+    const effective = settings.permissions?.defaultMode || '(Claude default)';
+    console.log('Danavam mode auto-approve: ' + chalk.bold(state));
+    console.log(chalk.gray('  provider:       ') + mode.provider);
+    console.log(chalk.gray('  permission mode: ') + effective);
+    console.log(chalk.gray('  change it:      ') + 'danavam claude auto on|off');
+    return;
+  }
+
+  const on = ['on', 'enable', 'enabled', 'yes', 'true', '1'].includes(normalized);
+  const off = ['off', 'disable', 'disabled', 'no', 'false', '0'].includes(normalized);
+  if (!on && !off) throw new DanavamError('Use: danavam claude auto [on|off|status]');
+
+  const settings = readDanavamClaudeSettings();
+  applyClaudeApprovalSettings(settings, mode.provider, on);
+  writeDanavamClaudeSettings(settings);
+  writeDanavamClaudeMode({ ...mode, autoApprove: on, updatedAt: new Date().toISOString() });
+  if (process.env.DANAVAM_SKIP_LAUNCHER !== '1') ensureClaudeDanavamLauncher();
+
+  if (on) {
+    console.log(chalk.green('✅  Automatic approvals are on for Danavam mode.'));
+    if (mode.provider === 'anthropic') {
+      console.log(chalk.gray("    Claude's own auto mode (classifier) starts in a new session."));
+    } else {
+      console.log(chalk.yellow('    Non-Claude models use bypassPermissions: Claude will not ask before tools.'));
+      console.log(chalk.gray('    Use it only in a project you trust. Turn it off with: danavam claude auto off'));
+    }
+  } else {
+    console.log(chalk.green('✅  Automatic approvals are off. Claude will ask again.'));
+  }
+  console.log(chalk.gray('\n    Start a new `claude danavam` session for this change to take effect.'));
+  if (process.platform === 'win32') {
+    console.log(chalk.gray('    In PowerShell, open a new terminal once so the `claude danavam` wrapper reloads.'));
+  }
+}
+
 async function setupToolProvider(toolId, providerId, apiKey, model, autoRun, { quiet = false } = {}) {
   const tool = TOOLS[toolId];
   const provider = PROVIDERS[providerId];
@@ -867,6 +1159,8 @@ async function setupToolProvider(toolId, providerId, apiKey, model, autoRun, { q
   }
 
   if (toolId === 'claude') {
+    const previousMode = readDanavamClaudeMode();
+    const autoApprove = previousMode && typeof previousMode.autoApprove === 'boolean' ? previousMode.autoApprove : undefined;
     const danavamSettings = readDanavamClaudeSettings();
     danavamSettings.env = danavamSettings.env || {};
     for (const key of DANAVAM_PROXY_ENV_KEYS) delete danavamSettings.env[key];
@@ -874,7 +1168,6 @@ async function setupToolProvider(toolId, providerId, apiKey, model, autoRun, { q
     if (providerId === 'anthropic') {
       danavamSettings.env.ANTHROPIC_API_KEY = apiKey;
       if (model) danavamSettings.env.ANTHROPIC_MODEL = model;
-      delete danavamSettings.disableAutoMode;
     } else {
       const useModel = model || provider.defaultModel;
 
@@ -889,27 +1182,25 @@ async function setupToolProvider(toolId, providerId, apiKey, model, autoRun, { q
       // OpenAI-compatible providers. Opt out so Claude Code uses its own
       // classifier instead of showing the "session isn't eligible" notice.
       danavamSettings.env.CLAUDE_CODE_AUTO_MODE_SERVER = '0';
-      // Auto mode needs Anthropic's classifier. With a non-Claude provider it
-      // either 404s or blocks actions, so Danavam sessions start in acceptEdits.
-      danavamSettings.disableAutoMode = 'disable';
-      // The browse MCP server is the supported browser path in Danavam mode.
-      // Allow its tools so a normal request does not stall on a permission
-      // prompt that non-Claude models handle poorly.
-      const permissions = danavamSettings.permissions || {};
-      permissions.defaultMode = permissions.defaultMode || 'acceptEdits';
-      permissions.allow = [...new Set([...(Array.isArray(permissions.allow) ? permissions.allow : []), ...DANAVAM_MODE_ALLOW])];
-      danavamSettings.permissions = permissions;
       if (provider.claudeContextWindow) {
         danavamSettings.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(provider.claudeContextWindow);
       }
     }
 
+    // Preserve an explicit on/off choice. With no choice, Anthropic keeps
+    // Claude's own default (auto on new versions) and other providers use
+    // acceptEdits. This also clears an old acceptEdits left by an earlier
+    // Danavam version when the user switches back to Anthropic.
+    applyClaudeApprovalSettings(danavamSettings, providerId, autoApprove);
+
     writeDanavamClaudeSettings(danavamSettings);
-    writeDanavamClaudeMode({
+    const nextMode = {
       provider: providerId,
       model: danavamSettings.env.ANTHROPIC_MODEL || null,
       updatedAt: new Date().toISOString()
-    });
+    };
+    if (autoApprove !== undefined) nextMode.autoApprove = autoApprove;
+    writeDanavamClaudeMode(nextMode);
 
     if (PROXY_PROVIDERS.includes(providerId)) {
       spinner.text = 'Starting local proxy...';
@@ -931,8 +1222,9 @@ async function setupToolProvider(toolId, providerId, apiKey, model, autoRun, { q
       console.log(chalk.cyan('    claude        ') + chalk.gray('→ normal Claude Code (untouched)'));
       console.log(chalk.cyan('    claude danavam  ') + chalk.gray('→ Claude Code through Danavam'));
       console.log(chalk.gray('    Back to normal any time: ') + chalk.bold('danavam claude off'));
+      console.log(chalk.gray('    Stop permission prompts: ') + chalk.bold('danavam claude auto'));
       if (launcher.installed) {
-        console.log(chalk.yellow('    Open a new terminal (or run ') + chalk.bold('. $PROFILE') + chalk.yellow(') before using `claude danavam`.'));
+        console.log(chalk.yellow('    Open a new terminal (or run ') + chalk.bold('. $PROFILE.CurrentUserAllHosts') + chalk.yellow(') before using `claude danavam`.'));
       } else if (launcher.reason === 'existing-claude-wrapper') {
         console.log(chalk.yellow('    Existing claude wrapper detected; use ') + chalk.bold('danavam launch claude') + chalk.yellow(' for Danavam mode.'));
       } else if (launcher.reason === 'windows-only') {
@@ -981,6 +1273,9 @@ function toolLaunchEnvironment(toolId) {
   } else if (choice.provider === 'openai') {
     env.OPENAI_API_KEY = key;
     args.push('--model', choice.model);
+  } else if (choice.provider === 'groq') {
+    env.GROQ_API_KEY = key;
+    args.push('--model', choice.model.startsWith('groq/') ? choice.model : 'groq/' + choice.model);
   } else if (choice.provider === 'openrouter') {
     env.OPENROUTER_API_KEY = key;
     args.push('--model', choice.model.startsWith('openrouter/') ? choice.model : 'openrouter/' + choice.model);
@@ -1037,8 +1332,12 @@ async function launchTool(toolId, danavamMode = false) {
 
   if (useDanavamMode) {
     const settings = readDanavamClaudeSettings();
+    const mode = readDanavamClaudeMode();
+    // A flag wins over every settings file, including a project's. This makes
+    // an explicit `danavam claude auto` choice reliable.
+    const permissionMode = claudePermissionMode(mode);
+    if (permissionMode) args.push('--permission-mode', permissionMode);
     if (isDanavamProxyUrl(settings.env?.ANTHROPIC_BASE_URL)) {
-      const mode = readDanavamClaudeMode();
       const result = await startProxy(PROXY_PORT, mode?.provider || currentProxyProvider());
       if (!result.success) throw new DanavamError(result.message);
     }
@@ -1263,7 +1562,7 @@ async function runSetup(options = {}) {
       name: 'chosen',
       message: 'Which AI provider?',
       choices: tool.providers.map(id => ({
-        name: PROVIDERS[id].name + (id === 'nvidia' ? chalk.gray('  — free key at build.nvidia.com (recommended)') : '') +
+        name: PROVIDERS[id].name + (id === 'nvidia' ? chalk.gray('  — free key at build.nvidia.com (recommended)') : id === 'groq' ? chalk.gray('  — free key at console.groq.com') : '') +
           (getAnyApiKey(id) ? chalk.green('  [key saved]') : ''),
         value: id
       })),
@@ -1332,7 +1631,7 @@ async function runSetup(options = {}) {
     if (!started.success) throw new DanavamError(started.message);
     console.log(chalk.green('  ✔ ') + 'Proxy running on ' + PROXY_URL + chalk.gray(' (token-protected, loopback only)'));
   } else {
-    console.log(chalk.gray('  • ' + provider.name + ' does not need the proxy. `danavam ask` works with NVIDIA, OpenAI or OpenRouter keys.'));
+    console.log(chalk.gray('  • ' + provider.name + ' does not need the proxy. `danavam ask` works with NVIDIA, Groq, OpenAI or OpenRouter keys.'));
   }
 
   let autostart = options.autostart;
@@ -1417,16 +1716,15 @@ async function runSelfTestCommand(options = {}) {
   return report;
 }
 
-// ─── danavam ask ───────────────────────────────────────────────────────
+// ─── danavam ask / danavam chat ──────────────────────────────────────────
 
-async function runAsk(promptParts, options) {
-  let prompt = promptParts.join(' ').trim();
-  if (!prompt && !process.stdin.isTTY) prompt = (await readSecretFromStdin()).trim();
-  if (!prompt) throw new DanavamError('Tell Danavam what to do, e.g.  danavam ask "open https://example.com and read the heading"');
+const ASK_TIMEOUT_MS = 15 * 60 * 1000;
 
+/** Checks shared by `ask` and `chat`; starts the proxy. */
+async function prepareAgent(options, commandName) {
   const providerId = options.provider || currentProxyProvider();
   if (!PROXY_PROVIDERS.includes(providerId)) {
-    throw new DanavamError('`danavam ask` needs an NVIDIA, OpenAI or OpenRouter key. Run `danavam setup`.');
+    throw new DanavamError('`danavam ' + commandName + '` needs an NVIDIA, Groq, OpenAI or OpenRouter key. Run `danavam setup`.');
   }
   if (!getApiKey('claude', providerId)) {
     throw new DanavamError('No ' + PROVIDERS[providerId].name + ' key saved. Run `danavam setup` first.');
@@ -1442,57 +1740,521 @@ async function runAsk(promptParts, options) {
 
   const mode = readDanavamClaudeMode();
   const model = options.model || (mode?.provider === providerId ? mode.model : null) || PROVIDERS[providerId].defaultModel;
-  const spinner = options.json ? null : ora({ text: 'Working on it' + (options.tools === false ? '' : ' (the AI may use the browser and shell)') + '...', discardStdin: false }).start();
+  return { providerId, workDir, model };
+}
+
+function agentHeaders(sessionId, workDir, providerId) {
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer ' + getProxyToken(),
+    'x-session-id': sessionId,
+    'x-danavam-workdir': encodeURIComponent(workDir)
+  };
+  if (providerId) headers['x-ai-provider'] = providerId;
+  return headers;
+}
+
+function agentBody(model, messages, options, extra = {}) {
+  return {
+    model,
+    max_tokens: Math.min(Math.max(parseInt(options.maxTokens, 10) || 4096, 64), 32000),
+    max_tool_turns: Math.min(Math.max(parseInt(options.turns, 10) || 12, 1), 25),
+    danavam_tools: options.tools !== false,
+    system: options.system,
+    messages,
+    ...extra
+  };
+}
+
+/**
+ * Run one task through the proxy with live progress (Claude Code style):
+ * every step is printed as it happens. Resolves with
+ * { answer, tools, model, cancelled }; throws DanavamError on failure.
+ */
+async function runAgentTurn({ requestBody, requestHeaders, signal, timeoutMs = ASK_TIMEOUT_MS }) {
+  const { createSSEParser, createRenderer } = require('../lib/progress');
+  const spinner = process.stdout.isTTY ? ora({ text: 'Thinking…', discardStdin: false }).start() : null;
+  const renderer = createRenderer({ chalk, spinner });
+  const cancelled = () => Boolean(signal?.aborted);
+  const timeoutSignal = timeoutMs ? AbortSignal.timeout(timeoutMs) : null;
+  const fetchSignal = signal && timeoutSignal
+    ? AbortSignal.any([signal, timeoutSignal])
+    : (signal || timeoutSignal);
+
+  try {
+    let res;
+    try {
+      res = await fetch(PROXY_URL + '/v1/messages', {
+        method: 'POST',
+        headers: { ...requestHeaders, Accept: 'text/event-stream' },
+        body: JSON.stringify({ ...requestBody, stream: true, danavam_progress: true }),
+        signal: fetchSignal
+      });
+    } catch (err) {
+      if (cancelled()) return { ...renderer.state, cancelled: true };
+      throw new DanavamError('Could not reach the proxy: ' + err.message + '. Try `danavam proxy restart`.');
+    }
+
+    if (!res.ok || !String(res.headers.get('content-type') || '').includes('text/event-stream')) {
+      const data = await res.json().catch(() => ({}));
+      throw new DanavamError(data.error?.message || 'HTTP ' + res.status);
+    }
+
+    const parser = createSSEParser((name, data) => renderer.onEvent(name, data));
+    const decoder = new TextDecoder();
+    try {
+      for await (const chunk of res.body) parser.push(decoder.decode(chunk, { stream: true }));
+      parser.end();
+    } catch (err) {
+      if (cancelled()) return { ...renderer.state, cancelled: true };
+      throw new DanavamError('The connection to the proxy was lost: ' + err.message);
+    }
+
+    const { state } = renderer;
+    if (state.error) throw new DanavamError(state.error);
+    return { ...state, answer: state.answer.trim(), model: res.headers.get('x-danavam-model') || state.model, cancelled: false };
+  } finally {
+    spinner?.stop();
+  }
+}
+
+function printAgentAnswer(result, t0, fallbackModel) {
+  console.log((result.answer ? chalk.white('⏺ ') + result.answer : chalk.gray('(the model returned no text)')) + '\n');
+  const failed = result.tools.filter(t => !t.ok).length;
+  const toolNote = result.tools.length
+    ? ' · ' + result.tools.length + ' tool call' + (result.tools.length === 1 ? '' : 's') + (failed ? chalk.red(' (' + failed + ' failed)') : '')
+    : '';
+  console.log(chalk.green('✔ ') + 'Done in ' + ((Date.now() - t0) / 1000).toFixed(1) + 's' +
+    chalk.gray(' · ' + (result.model || fallbackModel) + toolNote));
+  const limits = freeModels.usageReminders();
+  if (limits.length) console.log(chalk.yellow('⚠ Free limits: ') + limits.join(chalk.gray('  ·  ')));
+}
+
+async function closeAgentSession(sessionId) {
+  try {
+    await fetch(PROXY_URL + '/v1/sessions/close', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getProxyToken() },
+      body: JSON.stringify({ sessionId }),
+      signal: AbortSignal.timeout(15000)
+    });
+  } catch { /* the proxy also closes idle sessions itself */ }
+}
+
+/** Pause, resume or inspect the run that belongs to this chat session. */
+async function controlSession(sessionId, action = 'status') {
+  try {
+    const res = await fetch(PROXY_URL + '/v1/danavam/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getProxyToken() },
+      body: JSON.stringify({ sessionId, action }),
+      signal: AbortSignal.timeout(5000)
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ...data, httpStatus: res.status, ok: res.ok && data.ok !== false };
+  } catch (error) {
+    return { ok: false, state: 'idle', error: { message: error.message } };
+  }
+}
+
+async function runAsk(promptParts, options) {
+  let prompt = promptParts.join(' ').trim();
+  if (!prompt && !process.stdin.isTTY) prompt = (await readSecretFromStdin()).trim();
+  if (!prompt) throw new DanavamError('Tell Danavam what to do, e.g.  danavam ask "open https://example.com and read the heading"');
+
+  const { providerId, workDir, model } = await prepareAgent(options, 'ask');
   const t0 = Date.now();
 
-  let res;
-  try {
-    res = await fetch(PROXY_URL + '/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + getProxyToken(),
-        'x-session-id': 'danavam-ask',
-        'x-danavam-workdir': encodeURIComponent(workDir)
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: Math.min(Math.max(parseInt(options.maxTokens, 10) || 4096, 64), 32000),
-        max_tool_turns: Math.min(Math.max(parseInt(options.turns, 10) || 12, 1), 25),
-        danavam_tools: options.tools !== false,
-        system: options.system,
-        messages: [{ role: 'user', content: prompt }]
-      }),
-      signal: AbortSignal.timeout(15 * 60 * 1000)
-    });
-  } catch (err) {
-    spinner?.fail('Request failed');
-    throw new DanavamError('Could not reach the proxy: ' + err.message + '. Try `danavam proxy restart`.');
-  }
-
-  const data = await res.json().catch(() => ({}));
-  const tools = (res.headers.get('x-danavam-tools') || '').split(',').filter(Boolean);
+  // When the answer is ready, the proxy closes this task's browser and stops
+  // its background commands (after a short pause so a visible browser can be
+  // seen). --keep-open leaves them running (they still close when idle).
+  const closeWhenDone = options.keepOpen ? undefined : Math.min(Math.max(parseInt(options.closeDelay, 10) || 0, 0), 60000);
+  const turnOptions = {
+    ...options,
+    maxTokens: effortMaxTokens(options.effort, options.maxTokens),
+    system: effortSystem(options.effort, options.system)
+  };
+  const requestBody = agentBody(model, [{ role: 'user', content: prompt }], turnOptions, { danavam_close_when_done: closeWhenDone });
+  const requestHeaders = agentHeaders('danavam-ask', workDir, providerId);
 
   if (options.json) {
+    let res;
+    try {
+      res = await fetch(PROXY_URL + '/v1/messages', {
+        method: 'POST',
+        headers: requestHeaders,
+        body: JSON.stringify(requestBody),
+        signal: AbortSignal.timeout(ASK_TIMEOUT_MS)
+      });
+    } catch (err) {
+      throw new DanavamError('Could not reach the proxy: ' + err.message + '. Try `danavam proxy restart`.');
+    }
+    const data = await res.json().catch(() => ({}));
+    const tools = (res.headers.get('x-danavam-tools') || '').split(',').filter(Boolean);
     console.log(JSON.stringify({ status: res.status, model: res.headers.get('x-danavam-model'), tools, response: data }, null, 2));
     if (!res.ok) process.exitCode = 1;
     return;
   }
 
-  if (!res.ok) {
-    spinner.fail('The AI request failed');
-    throw new DanavamError(data.error?.message || 'HTTP ' + res.status);
+  // Ctrl+C cancels the task; the proxy then closes its browser, the command
+  // that is running and any background commands at once.
+  const controller = new AbortController();
+  const onSigint = () => {
+    if (controller.signal.aborted) process.exit(130);
+    controller.abort();
+  };
+  process.on('SIGINT', onSigint);
+  try {
+    const result = await runAgentTurn({ requestBody, requestHeaders, signal: controller.signal });
+    if (result.cancelled) {
+      process.exitCode = 130;
+      console.log(chalk.yellow('\n✖ Cancelled.') + chalk.gray(' The browser and everything the task started were closed.'));
+      return;
+    }
+    printAgentAnswer(result, t0, model);
+    if (requestBody.danavam_tools !== false && closeWhenDone !== undefined && result.tools.length) {
+      console.log(chalk.gray('  The browser and anything the AI left running are being closed. Use --keep-open to keep them.'));
+    }
+  } finally {
+    process.removeListener('SIGINT', onSigint);
+  }
+}
+
+// How hard the model should work. It changes the answer style and the output
+// budget; it does not change the model.
+const CHAT_EFFORTS = {
+  low: {
+    label: 'low',
+    maxTokens: 2048,
+    system: 'Work quickly. Keep the answer short. Use the smallest safe step.'
+  },
+  medium: {
+    label: 'medium',
+    maxTokens: 4096,
+    system: ''
+  },
+  high: {
+    label: 'high',
+    maxTokens: 8192,
+    system: 'Work carefully. Check your work, handle edge cases, and verify the result before you answer.'
+  }
+};
+
+function effortInfo(name) {
+  return CHAT_EFFORTS[String(name || '').toLowerCase()] || CHAT_EFFORTS.medium;
+}
+
+function effortMaxTokens(name, explicit) {
+  const chosen = parseInt(explicit, 10);
+  const level = effortInfo(name);
+  // 4096 is the default, so a non-medium effort may set its own budget.
+  if (!Number.isFinite(chosen) || chosen === 4096) {
+    return level.label === 'medium' ? (chosen || 4096) : level.maxTokens;
+  }
+  return chosen;
+}
+
+function effortSystem(name, base) {
+  const extra = effortInfo(name).system;
+  return [base, extra].filter(Boolean).join('\n\n') || undefined;
+}
+
+/**
+ * `danavam chat`: an interactive session like Claude Code. The conversation,
+ * the browser and background commands carry over between messages. Ctrl+C
+ * stops the current task (the chat goes on); /exit, Ctrl+D or Ctrl+C twice
+ * at the prompt ends the chat and closes everything it opened.
+ *
+ * A fading hint bar sits above the input. It is drawn by Danavam, so it works
+ * with every model and provider. /model, /provider and /effort change the
+ * settings without a restart.
+ */
+async function runChat(options) {
+  const prepared = await prepareAgent(options, 'chat');
+  const workDir = prepared.workDir;
+  let providerId = prepared.providerId;
+  let model = prepared.model;
+  let effort = effortInfo(options.effort).label;
+
+  const readline = require('readline');
+  const sessionId = 'danavam-chat-' + process.pid + '-' + Date.now().toString(36);
+  const history = [];
+  const interactive = Boolean(process.stdin.isTTY);
+  const color = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
+  const hintBar = hints.createHintBar({ enabled: interactive, color });
+
+  console.log(chalk.bold('Danavam chat') + chalk.gray(' · ' + providerId + ' · ' + model + ' · ' + workDir));
+  console.log(chalk.gray('Type a task. /help for commands · Ctrl+P pause/resume · Ctrl+C stops the task · /exit quits'));
+  console.log(chalk.gray('Change model: /model <id> · provider: /provider <id> · effort: /effort low|medium|high\n'));
+
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: interactive, historySize: 200 });
+  let busy = null; // AbortController of the running task
+  let exitArmed = false;
+  let closing = false;
+  let inputClosed = false;
+  let hintOnScreen = false;
+  let hintTimer = null;
+  rl.on('close', () => { inputClosed = true; });
+
+  const hintWidth = () => Math.max(40, (process.stdout.columns || 100) - 2);
+  const hintLine = () => {
+    const plain = hintBar.render({ plain: true });
+    if (plain.length <= hintWidth()) return hintBar.render();
+    return plain.slice(0, hintWidth() - 1) + '…';
+  };
+  const printHint = () => {
+    if (!interactive) return;
+    process.stdout.write(hintLine() + '\n');
+    hintOnScreen = true;
+  };
+  // Redraw the hint line that sits directly above the input. The cursor is
+  // saved and restored, so typing is never disturbed.
+  const repaintHint = () => {
+    if (!interactive || !hintOnScreen || busy || closing || inputClosed) return;
+    if (typeof rl.getCursorPos === 'function' && rl.getCursorPos().rows > 0) return;
+    process.stdout.write('\x1b7\x1b[1A\r\x1b[2K' + hintLine() + '\x1b[1B\r\x1b8');
+  };
+  // The prompt is only shown while input is still open (piped input or
+  // Ctrl+D closes it while a task may still be running).
+  const prompt = () => {
+    if (inputClosed || closing) return;
+    if (interactive) hintBar.next();
+    printHint();
+    rl.prompt();
+  };
+
+  const onKeypress = () => {
+    if (!interactive || busy || closing || !hintOnScreen) return;
+    setImmediate(() => {
+      if (busy || closing || !hintOnScreen) return;
+      if (hintBar.setInput(rl.line)) repaintHint();
+    });
+  };
+  if (interactive) {
+    process.stdin.on('keypress', onKeypress);
+    hintTimer = setInterval(() => {
+      if (busy || closing || !hintOnScreen) return;
+      if (rl.line) return; // animation only when the input is idle
+      if (hintBar.tick()) repaintHint();
+    }, hintBar.intervalMs);
+    if (hintTimer.unref) hintTimer.unref();
   }
 
-  spinner.succeed('Done in ' + ((Date.now() - t0) / 1000).toFixed(1) + 's' + chalk.gray(' · ' + (res.headers.get('x-danavam-model') || model)));
-  if (tools.length) {
-    console.log(chalk.gray('  Tools used: ') + tools.map(t => {
-      const [name, state] = t.split(':');
-      return state === 'ok' ? chalk.cyan(name) : chalk.red(name + ' (failed)');
-    }).join(chalk.gray(' → ')));
+  // Ctrl+P pauses or resumes the run without dropping it. The proxy holds the
+  // same request at a safe point; resuming continues the same messages, so no
+  // model call or tool step is repeated and no extra tokens are spent.
+  const togglePause = async () => {
+    // The run control is created a moment after the request starts. Retry a
+    // 409 briefly so a very early Ctrl+P is not lost.
+    for (let attempt = 0; attempt < 12; attempt++) {
+      if (!busy || closing || inputClosed) return;
+      const result = await controlSession(sessionId, 'toggle');
+      if (result.ok || result.httpStatus !== 409) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  };
+  const onPauseKey = (str, key) => {
+    if (!key || !key.ctrl || key.name !== 'p') return;
+    if (!busy || closing || inputClosed) return;
+    togglePause().catch(() => {});
+    // Readline maps Ctrl+P to "previous history". While a task is running the
+    // input line should stay empty, so clear anything that key inserted.
+    setImmediate(() => {
+      if (!busy || inputClosed) return;
+      try { rl.write(null, { ctrl: true, name: 'u' }); } catch { /* not a terminal */ }
+    });
+  };
+  if (interactive) process.stdin.on('keypress', onPauseKey);
+
+  const finish = async () => {
+    if (closing) return;
+    closing = true;
+    if (hintTimer) clearInterval(hintTimer);
+    if (interactive) {
+      process.stdin.removeListener('keypress', onKeypress);
+      process.stdin.removeListener('keypress', onPauseKey);
+    }
+    if (busy) busy.abort();
+    rl.close();
+    await closeAgentSession(sessionId);
+    console.log(chalk.gray('\nBye. The browser and everything the chat started were closed.'));
+  };
+
+  rl.on('SIGINT', () => {
+    if (busy) {
+      busy.abort();
+      return;
+    }
+    if (exitArmed) {
+      finish().then(() => process.exit(0));
+      return;
+    }
+    exitArmed = true;
+    hintOnScreen = false;
+    console.log(chalk.gray('\n(Press Ctrl+C again, or type /exit, to quit)'));
+    prompt();
+  });
+
+  const help = () => console.log([
+    chalk.bold('Commands'),
+    '  /help            show this list and the current settings',
+    '  /model [id]      show or change the model (works with every provider)',
+    '  /provider [id]   show or change the provider',
+    '  /effort [level]  low, medium or high: how hard the model works',
+    '  /usage           free models, daily limits and what is left today',
+    '  /free            same as /usage',
+    '  /tips            every hint again',
+    '  /close           close the browser and background commands (the chat continues)',
+    '  /clear           start a new conversation and close the browser',
+    '  /exit            quit (also Ctrl+D, or Ctrl+C twice)',
+    '',
+    '  Ctrl+P           pause or resume the running task at the next safe step',
+    chalk.gray('Anything else is a task for the AI. Ctrl+C stops the task that is running.'),
+    chalk.gray('Settings: provider ' + providerId + ' · model ' + model + ' · effort ' + effort),
+    ''
+  ].join('\n'));
+
+  const showSettings = () => {
+    console.log(chalk.gray('Provider: ') + providerId + chalk.gray('  Model: ') + model + chalk.gray('  Effort: ') + effort + '\n');
+  };
+
+  const changeModel = (arg) => {
+    if (!arg) {
+      console.log(chalk.gray('Current model: ') + model);
+      console.log(chalk.gray('Provider:      ') + PROVIDERS[providerId].name);
+      const list = PROVIDERS[providerId].models || [];
+      if (list.length) {
+        console.log(chalk.gray('Known models:'));
+        for (const id of list) console.log('  ' + (id === model ? chalk.green('* ') : '  ') + id);
+      }
+      console.log(chalk.gray('\nChange it with: /model <model-id>   (list more: danavam models --provider ' + providerId + ')\n'));
+      return;
+    }
+    if (!/^[\w./:@-]{2,200}$/.test(arg)) {
+      console.log(chalk.yellow('That model id has characters Danavam does not allow. Use letters, digits and . / : @ - _\n'));
+      return;
+    }
+    model = arg;
+    console.log(chalk.green('Model set to ') + model + chalk.gray(' (' + PROVIDERS[providerId].name + ')\n'));
+  };
+
+  const changeProvider = (arg) => {
+    if (!arg) {
+      console.log(chalk.gray('Current provider: ') + PROVIDERS[providerId].name + '\n');
+      for (const id of PROXY_PROVIDERS) {
+        const key = getAnyApiKey(id);
+        console.log('  ' + (id === providerId ? chalk.green('* ') : '  ') + id.padEnd(12) + chalk.gray(key ? 'key saved' : 'no key (danavam setup --provider ' + id + ')'));
+      }
+      console.log(chalk.gray('\nChange it with: /provider <id>\n'));
+      return;
+    }
+    const id = arg.toLowerCase();
+    if (!PROXY_PROVIDERS.includes(id)) {
+      console.log(chalk.yellow('Unknown provider: ' + id) + chalk.gray(' (use ' + PROXY_PROVIDERS.join(', ') + ')\n'));
+      return;
+    }
+    if (!getAnyApiKey(id)) {
+      console.log(chalk.yellow('No key saved for ' + PROVIDERS[id].name + '.') + chalk.gray(' Run: danavam setup --provider ' + id + '\n'));
+      return;
+    }
+    providerId = id;
+    model = PROVIDERS[id].defaultModel;
+    console.log(chalk.green('Provider set to ') + PROVIDERS[id].name + chalk.gray(' · model ' + model + '\n'));
+  };
+
+  const changeEffort = (arg) => {
+    if (!arg) {
+      console.log(chalk.gray('Effort: ') + effort + '\n');
+      for (const [name, info] of Object.entries(CHAT_EFFORTS)) {
+        console.log('  ' + (name === effort ? chalk.green('* ') : '  ') + name.padEnd(8) + chalk.gray(info.system || 'Balanced answer length.'));
+      }
+      console.log(chalk.gray('\nChange it with: /effort low|medium|high\n'));
+      return;
+    }
+    const name = arg.toLowerCase();
+    if (!CHAT_EFFORTS[name]) {
+      console.log(chalk.yellow('Use /effort low, /effort medium or /effort high.\n'));
+      return;
+    }
+    effort = name;
+    console.log(chalk.green('Effort set to ') + effort + '\n');
+  };
+
+  rl.setPrompt(chalk.cyan('❯ '));
+  prompt();
+
+  for await (const raw of rl) {
+    const line = raw.trim();
+    exitArmed = false;
+    hintOnScreen = false;
+    if (!line) { prompt(); continue; }
+
+    if (line.startsWith('/')) {
+      const parts = line.slice(1).split(/\s+/);
+      const command = parts.shift().toLowerCase();
+      const arg = parts.join(' ').trim();
+      if (command === 'exit' || command === 'quit') break;
+      if (command === 'help') help();
+      else if (command === 'model') changeModel(arg);
+      else if (command === 'provider') changeProvider(arg);
+      else if (command === 'effort') changeEffort(arg);
+      else if (command === 'usage' || command === 'free') console.log(freeModels.formatReport({ chalk }) + '\n');
+      else if (command === 'tips') console.log(hints.formatHintList() + '\n');
+      else if (command === 'settings') showSettings();
+      else if (command === 'close') {
+        await closeAgentSession(sessionId);
+        console.log(chalk.gray('Browser and background commands closed. The conversation continues.\n'));
+      }
+      else if (command === 'clear') {
+        history.length = 0;
+        await closeAgentSession(sessionId);
+        console.log(chalk.gray('New conversation. The browser and background commands were closed.\n'));
+      } else {
+        console.log(chalk.yellow('Unknown command: /' + command) + chalk.gray(' (try /help)\n'));
+      }
+      prompt();
+      continue;
+    }
+
+    history.push({ role: 'user', content: line });
+    busy = new AbortController();
+    const t0 = Date.now();
+    console.log();
+    try {
+      const turnOptions = {
+        ...options,
+        maxTokens: effortMaxTokens(effort, options.maxTokens),
+        system: effortSystem(effort, options.system)
+      };
+      const result = await runAgentTurn({
+        requestBody: agentBody(model, history, turnOptions, options.closeWhenDone ? { danavam_close_when_done: 1500 } : {}),
+        requestHeaders: agentHeaders(sessionId, workDir, providerId),
+        signal: busy.signal,
+        // An interactive chat may stay paused for a long time. The user's
+        // Ctrl+C (busy.signal) is the stop control, not a wall-clock timeout.
+        timeoutMs: null
+      });
+      if (result.cancelled) {
+        history.pop();
+        console.log(chalk.yellow('✖ Stopped.') + chalk.gray(' The running command was stopped; ask again or try something else.\n'));
+      } else {
+        history.push({ role: 'assistant', content: result.answer || '(no answer)' });
+        printAgentAnswer(result, t0, model);
+        console.log();
+      }
+    } catch (err) {
+      history.pop();
+      console.log(chalk.red('✖ ' + (err.message || err)) + '\n');
+    } finally {
+      busy = null;
+    }
+    // Keep the conversation within a sensible size; the proxy also compacts.
+    while (history.length > 40) history.splice(0, 2);
+    if (closing) break;
+    prompt();
   }
-  const text = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
-  console.log('\n' + (text || chalk.gray('(the model returned no text)')) + '\n');
+
+  await finish();
 }
 
 // ─── Main CLI ────────────────────────────────────────────────────────
@@ -1523,7 +2285,7 @@ Docs: https://www.npmjs.com/package/danavam
 program
   .command('setup')
   .description('One-command setup: API key, browser engine, proxy, Claude Code mode and a self-test')
-  .option('-p, --provider <id>', 'nvidia | openai | openrouter | anthropic')
+  .option('-p, --provider <id>', 'nvidia | groq | openai | openrouter | anthropic')
   .option('-k, --key <key>', 'API key ("-" reads it from stdin; or set DANAVAM_API_KEY)')
   .option('-m, --model <id>', 'Model id (default: the provider\'s recommended model)')
   .option('-t, --tool <tool>', 'Tool to configure: claude | aider | cursor | continue', 'claude')
@@ -1551,14 +2313,18 @@ program
   .argument('[prompt...]', 'What you want done (quote it)')
   .option('-d, --dir <path>', 'Folder the AI may read/write and run commands in (default: current folder)')
   .option('-m, --model <id>', 'Model id for this request')
-  .option('-p, --provider <id>', 'nvidia | openai | openrouter')
+  .option('-p, --provider <id>', 'nvidia | groq | openai | openrouter')
   .option('--no-tools', 'Plain chat: do not give the AI browser/shell tools')
   .option('--turns <n>', 'Maximum tool steps (1-25)', '12')
   .option('--max-tokens <n>', 'Maximum answer length in tokens', '4096')
+  .option('--effort <level>', 'How hard the AI works: low | medium | high', 'medium')
   .option('--system <text>', 'Extra instructions for the AI')
-  .option('--json', 'Print the raw JSON response')
+  .option('--keep-open', 'Keep the browser and background commands running after the answer (closed when idle)')
+  .option('--close-delay <ms>', 'How long the browser stays on screen after the answer before it closes', '3000')
+  .option('--json', 'Print the raw JSON response (no live progress)')
   .addHelpText('after', examples([
     'danavam ask "open https://example.com and tell me the main heading"',
+    'danavam ask --keep-open "open https://example.com"   # leave the browser open afterwards',
     'danavam ask "what Node.js and npm versions are installed here?"',
     'danavam ask "create notes/todo.md with three tasks for today"',
     'danavam ask -d ./my-app "read package.json and list the scripts"',
@@ -1566,11 +2332,45 @@ program
     'type prompt.txt | danavam ask             # prompt from a file (Windows)',
     'cat prompt.txt | danavam ask              # prompt from a file (macOS/Linux)'
   ]) + `
+Live: every step is shown as it happens, and the browser is visible so you
+can watch it work (set "headless": true with "danavam executor config" to hide it).
+When the answer is ready the browser and any command the AI left running are
+closed. Ctrl+C cancels the task and closes them at once.
+
 Safety: file tools and commands stay inside --dir; destructive commands
-(format, shutdown, deleting drive roots) are always blocked.
+(format, shutdown, deleting drive roots) are always blocked; deletes need
+your approval twice.
 `)
   .action(async (promptParts, options) => {
     await runAsk(promptParts, options);
+  });
+
+program
+  .command('chat')
+  .description('Interactive session like Claude Code: give tasks one after another; the AI remembers the conversation')
+  .option('-d, --dir <path>', 'Folder the AI may read/write and run commands in (default: current folder)')
+  .option('-m, --model <id>', 'Model id')
+  .option('-p, --provider <id>', 'nvidia | groq | openai | openrouter')
+  .option('--no-tools', 'Plain chat: do not give the AI browser/shell tools')
+  .option('--turns <n>', 'Maximum tool steps per message (1-25)', '12')
+  .option('--max-tokens <n>', 'Maximum answer length in tokens', '4096')
+  .option('--effort <level>', 'How hard the AI works: low | medium | high', 'medium')
+  .option('--system <text>', 'Extra instructions for the AI')
+  .option('--close-when-done', 'Close the browser after each answer (a fresh window/tab opens on the next browser task)')
+  .addHelpText('after', examples([
+    'danavam chat',
+    'danavam chat -d ./my-app',
+    'danavam chat --model meta/llama-3.3-70b-instruct'
+  ]) + `
+In the chat: type a task and press Enter. Each step is shown live and the
+browser stays open between messages, so follow-ups ("now click Pricing")
+work on the same page. Ctrl+C stops the running task; /close closes the
+browser; /clear starts over; /exit (or Ctrl+D) quits and closes the browser
+and everything the chat started. Pass --close-when-done to close the browser
+automatically after every answer.
+`)
+  .action(async (options) => {
+    await runChat(options);
   });
 
 program
@@ -1609,6 +2409,9 @@ for (const [toolId, tool] of Object.entries(TOOLS)) {
         'danavam claude nvidia -m moonshotai/kimi-k3.1-pro     # change model, keep saved key',
         'danavam claude openrouter sk-or-xxxx openai/gpt-4o',
         'danavam claude anthropic                            # your own Anthropic key',
+        'danavam claude auto                                 # stop Claude permission prompts',
+        'danavam claude auto off                             # ask for permission again',
+        'danavam claude auto status                          # show the current choice',
         'danavam claude off                                  # back to normal Claude'
       ]) + '\nProviders: ' + tool.providers.join(', ') + '\n'
       : examples([
@@ -1618,6 +2421,11 @@ for (const [toolId, tool] of Object.entries(TOOLS)) {
     .action(async (providerId, apiKey, model, options) => {
       if (toolId === 'claude' && ['off', 'normal', 'reset'].includes(providerId)) {
         restoreNormalClaude();
+        return;
+      }
+
+      if (toolId === 'claude' && ['auto', 'auto-approve', 'approvals'].includes(providerId)) {
+        await setClaudeAutoApprove(apiKey || 'on');
         return;
       }
 
@@ -1665,7 +2473,7 @@ const proxyCommand = program
   .command('proxy')
   .description('Control the local proxy: start | stop | restart | status | run')
   .argument('[action]', 'start | stop | restart | status | run', 'status')
-  .option('-p, --provider <id>', 'Provider for the proxy (nvidia | openai | openrouter)')
+  .option('-p, --provider <id>', 'Provider for the proxy (nvidia | groq | openai | openrouter)')
   .addHelpText('after', examples([
     'danavam proxy start       # start in the background (port ' + PROXY_PORT + ')',
     'danavam proxy status',
@@ -1795,7 +2603,7 @@ program
 program
   .command('models')
   .description('List the models your API key can use')
-  .option('-p, --provider <id>', 'nvidia | openai | openrouter')
+  .option('-p, --provider <id>', 'nvidia | groq | openai | openrouter')
   .option('-s, --search <text>', 'Only show models containing this text')
   .addHelpText('after', examples(['danavam models', 'danavam models --search kimi', 'danavam models --provider openrouter --search llama']))
   .action(async (options) => {
@@ -1815,6 +2623,41 @@ program
       console.log((mode?.model === id ? chalk.green('* ') : '  ') + id);
     }
     console.log(chalk.gray('\n' + ids.length + ' model(s) for ' + PROVIDERS[providerId].name + '. Switch with: danavam claude ' + providerId + ' -m <model-id>'));
+  });
+
+program
+  .command('free')
+  .alias('usage')
+  .description('Free models, their daily limits, what you have left today, and the waterfall order')
+  .option('--json', 'Print machine-readable JSON')
+  .addHelpText('after', examples([
+    'danavam free                  # free models, limits and what is left today',
+    'danavam usage                 # same command',
+    'danavam free --json           # for scripts'
+  ]) + `
+Limits are safe defaults, not a promise from the provider. Put your own
+numbers in ~/.danavam/limits.json:
+  {
+    "groq": { "requestsPerDay": 500 },
+    "groq:openai/gpt-oss-120b": { "requestsPerDay": 200 }
+  }
+Usage is counted on this computer in ~/.danavam/usage.json and resets at
+local midnight. At 50%, 60%, 70%, 80%, 90% and 95% Danavam warns you, and at
+100% it moves to the next free model automatically.
+`)
+  .action((options) => {
+    if (options.json) {
+      console.log(JSON.stringify(freeModels.report(), null, 2));
+      return;
+    }
+    console.log(freeModels.formatReport({ chalk }) + '\n');
+  });
+
+program
+  .command('tips')
+  .description('Show the chat commands and short help hints again')
+  .action(() => {
+    console.log(hints.formatHintList() + '\n');
   });
 
 program
@@ -2386,7 +3229,7 @@ async function interactiveExecutorConfig() {
       message: 'What would you like to configure?',
       choices: [
         { name: '🎯 Default execution strategy', value: 'strategy' },
-        { name: '🌐 Browser settings (headless, type, viewport)', value: 'browser' },
+        { name: '🌐 Browser settings (headless, type, window size)', value: 'browser' },
         { name: '💻 System settings (allowed/blocked commands)', value: 'system' },
         { name: '🧠 Smart routing preferences (what prefers what)', value: 'routing' },
         { name: '📋 View current config', value: 'view' },
@@ -2444,7 +3287,7 @@ async function interactiveExecutorConfig() {
     console.log(chalk.cyan('\n🌐 Browser Settings (for Playwright)\n'));
     
     const { headless } = await inquirer.prompt([
-      { type: 'confirm', name: 'headless', message: 'Run browser headless?', default: currentConfig.headless !== false }
+      { type: 'confirm', name: 'headless', message: 'Run browser headless (hidden)? Choose No to watch it work live.', default: require('../proxy/smart-executor').resolveHeadless(currentConfig.headless) }
     ]);
     currentConfig.headless = headless;
 
@@ -2474,12 +3317,30 @@ async function interactiveExecutorConfig() {
       }
     ]);
     currentConfig.browserType = browserType;
-    
-    const { viewportWidth, viewportHeight } = await inquirer.prompt([
-      { type: 'input', name: 'viewportWidth', message: 'Viewport width:', default: currentConfig.viewport?.width || 1280 },
-      { type: 'input', name: 'viewportHeight', message: 'Viewport height:', default: currentConfig.viewport?.height || 720 }
-    ]);
-    currentConfig.viewport = { width: parseInt(viewportWidth), height: parseInt(viewportHeight) };
+
+    if (!headless) {
+      const { windowMode } = await inquirer.prompt([
+        {
+          type: 'select',
+          name: 'windowMode',
+          message: 'How should the visible browser window fit your screen?',
+          choices: [
+            { name: 'Fill the screen (maximized — recommended: always fits, nothing off-screen)', value: 'maximized' },
+            { name: 'Fixed viewport size (for exact-size screenshots)', value: 'viewport' }
+          ],
+          default: currentConfig.windowMode || 'maximized'
+        }
+      ]);
+      currentConfig.windowMode = windowMode;
+    }
+
+    if (headless || currentConfig.windowMode === 'viewport') {
+      const { viewportWidth, viewportHeight } = await inquirer.prompt([
+        { type: 'input', name: 'viewportWidth', message: 'Viewport width:', default: currentConfig.viewport?.width || 1280 },
+        { type: 'input', name: 'viewportHeight', message: 'Viewport height:', default: currentConfig.viewport?.height || 720 }
+      ]);
+      currentConfig.viewport = { width: parseInt(viewportWidth), height: parseInt(viewportHeight) };
+    }
   }
   
   if (action === 'system') {
@@ -2937,9 +3798,135 @@ async function showExecutorCapabilities() {
   if (caps.playwright && caps.claudeCode) {
     console.log('  • ' + chalk.green('Perfect! Both engines available - full hybrid mode enabled'));
   }
-  
+
   await executor.closeAllSessions();
 }
+
+// ─── danavam browser ───────────────────────────────────────────────────
+// Where browser work happens: a Danavam tab in the user's own open browser,
+// or Danavam's separate window.
+
+const BROWSER_MODE_HELP = {
+  auto: 'a new tab in your open Chrome/Edge/Brave when it allows it, else a separate window',
+  attach: 'only your open browser (asks you to turn it on otherwise)',
+  launch: 'always a separate Danavam browser window'
+};
+
+async function showBrowserStatus() {
+  const chromeAttach = require('../proxy/chrome-attach');
+  const SmartExecutor = require('../proxy/smart-executor');
+  const config = loadExecutorConfig();
+  const mode = SmartExecutor.resolveBrowserMode(config.browserMode);
+  const windowMode = SmartExecutor.resolveWindowMode(config.windowMode);
+  console.log(chalk.bold('\n🌐 Danavam browser\n'));
+  console.log('  Mode: ' + chalk.cyan(mode) + chalk.gray('  (' + BROWSER_MODE_HELP[mode] + ')'));
+  console.log('  Window: ' + chalk.cyan(windowMode) + chalk.gray(windowMode === 'maximized'
+    ? '  (fills the screen\'s work area)'
+    : `  (fixed ${config.viewport?.width || 1280}×${config.viewport?.height || 720})`));
+  if (config.cdpUrl) console.log('  Endpoint: ' + chalk.cyan(config.cdpUrl));
+  const found = chromeAttach.findDebuggableBrowsers();
+  let ready = 0;
+  for (const target of found) {
+    const open = await chromeAttach.isPortOpen(target.port);
+    if (open) ready++;
+    console.log('  ' + (open ? chalk.green('✓ ') : chalk.yellow('○ ')) + target.name +
+      chalk.gray(open ? '  remote debugging on (port ' + target.port + ')' : '  not running (old port file)'));
+  }
+  if (ready === 0 && !config.cdpUrl) {
+    console.log(chalk.yellow('\n  No open browser lets Danavam in yet, so tasks use a separate window.'));
+    console.log(chalk.gray('  Run ') + chalk.bold('danavam browser connect') + chalk.gray(' to work in a tab of the browser you already use.'));
+  } else if (mode === 'launch') {
+    console.log(chalk.gray('\n  Mode is "launch", so Danavam still uses its own window. ') + chalk.bold('danavam browser mode auto') + chalk.gray(' switches.'));
+  } else {
+    console.log(chalk.green('\n  Ready: Danavam opens its own tab in your browser.'));
+    console.log(chalk.gray('  Its tab shows the Danavam icon (spinning while it works), an orange frame and a "Danavam is controlling this tab" badge.'));
+  }
+  console.log('');
+}
+
+async function connectUserBrowser({ wait = 120 } = {}) {
+  const chromeAttach = require('../proxy/chrome-attach');
+  const already = chromeAttach.findDebuggableBrowsers();
+  let live = null;
+  for (const target of already) if (await chromeAttach.isPortOpen(target.port)) { live = target; break; }
+
+  if (!live) {
+    const opened = chromeAttach.openRemoteDebuggingSettings();
+    console.log(chalk.bold('\n🔗 Let Danavam work in the browser you already have open\n'));
+    if (opened.opened) console.log(chalk.gray('  Opened ') + chalk.cyan(opened.url) + chalk.gray(' in your browser.'));
+    else console.log('  Open ' + chalk.cyan(opened.url) + ' in Chrome, Edge or Brave.');
+    console.log('  1. Turn on ' + chalk.bold('"Allow remote debugging for this browser instance"') + '.');
+    console.log('  2. When Danavam connects, the browser asks ' + chalk.bold('"Allow remote debugging?"') + ' — click ' + chalk.bold('Allow') + '.');
+    console.log(chalk.gray('  Only Danavam\'s own tabs are ever driven; your other tabs are never read or closed.\n'));
+
+    const spinner = ora('Waiting for remote debugging to be turned on...').start();
+    const deadline = Date.now() + wait * 1000;
+    while (!live && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      for (const target of chromeAttach.findDebuggableBrowsers()) {
+        if (await chromeAttach.isPortOpen(target.port)) { live = target; break; }
+      }
+    }
+    if (!live) {
+      spinner.fail('Remote debugging is still off. Turn it on at ' + chromeAttach.SETTINGS_URL + ' and run this again.');
+      process.exitCode = 1;
+      return;
+    }
+    spinner.succeed(live.name + ' has remote debugging on');
+  }
+
+  // Connect once so the browser's "Allow" prompt is answered now, not mid-task.
+  const spinner = ora('Connecting to ' + live.name + ' — click Allow in the browser if it asks...').start();
+  try {
+    const { browser, target } = await chromeAttach.attachToUserBrowser({ timeoutMs: wait * 1000 });
+    await browser.close(); // only closes the connection
+    spinner.succeed('Danavam can work in your ' + target.name + '. Tasks now open a Danavam tab there.');
+    const config = loadExecutorConfig();
+    if (config.browserMode === 'launch') {
+      config.browserMode = 'auto';
+      saveExecutorConfig(config);
+      console.log(chalk.gray('  Browser mode switched from "launch" to "auto".'));
+    }
+    console.log(chalk.gray('  A running proxy picks this up on its next browser task (or run `danavam proxy restart`).\n'));
+  } catch (error) {
+    spinner.fail(String(error.message || error).split('. To let Danavam')[0]);
+    process.exitCode = 1;
+  }
+}
+
+program
+  .command('browser')
+  .description('🌐 Work in a tab of your own open Chrome/Edge/Brave (or a separate window)')
+  .argument('[action]', 'status | connect | mode', 'status')
+  .argument('[value]', 'For mode: auto | attach | launch')
+  .option('--wait <seconds>', 'How long `connect` waits for you', '120')
+  .addHelpText('after', examples([
+    'danavam browser                 # where browser tasks run now',
+    'danavam browser connect         # turn on "use my open Chrome" (one-time, click Allow)',
+    'danavam browser mode auto       # your browser when possible, else a separate window',
+    'danavam browser mode launch     # always a separate Danavam window'
+  ]))
+  .action(async (action, value, options) => {
+    if (action === 'status') return showBrowserStatus();
+    if (action === 'connect') {
+      const wait = Math.min(Math.max(parseInt(options.wait, 10) || 120, 5), 600);
+      return connectUserBrowser({ wait });
+    }
+    if (action === 'mode') {
+      if (!value) {
+        console.log('Browser mode: ' + chalk.cyan(require('../proxy/smart-executor').resolveBrowserMode(loadExecutorConfig().browserMode)));
+        return;
+      }
+      if (!BROWSER_MODE_HELP[value]) throw new DanavamError('Mode must be auto, attach or launch');
+      const config = loadExecutorConfig();
+      config.browserMode = value;
+      saveExecutorConfig(config);
+      console.log(chalk.green('✓ Browser mode: ' + value) + chalk.gray('  (' + BROWSER_MODE_HELP[value] + ')'));
+      console.log(chalk.gray('  Restart the proxy to apply: danavam proxy restart'));
+      return;
+    }
+    throw new DanavamError('Unknown action: ' + action + ' (use status, connect or mode)');
+  });
 
 program
   .command('executor')
@@ -2951,7 +3938,7 @@ program
   .option('-p, --params <json>', 'Parameters as JSON for test')
   .option('--ctx-action <action>', 'Context action: status, config, compact, clear, test')
   .addHelpText('after', examples([
-    'danavam executor tools                       # list the 21 built-in tools',
+    'danavam executor tools                       # list the 26 built-in tools',
     'danavam executor tools -c browser            # only browser tools',
     'danavam executor capabilities                # what this machine can do',
     'danavam executor test system.info',
@@ -3547,6 +4534,7 @@ in ~/.danavam/sessions/.
         console.log(chalk.green('  ' + key.padEnd(10)) + chalk.bold(team.name) + chalk.gray(' — ' + team.desc));
         console.log(chalk.gray('              ' + team.agents.map(a => a.title).join(' → ')));
       }
+      console.log(chalk.green('  engineering ') + chalk.bold('Autonomous engineering team') + chalk.gray(' — 12 agents with tools: plan, implement, test, browser-check, review (same as `danavam task run`)'));
       const customTeams = listTeams();
       if (customTeams.length > 0) {
         console.log(chalk.cyan.bold('\nYour teams\n'));
@@ -3561,6 +4549,13 @@ in ~/.danavam/sessions/.
 
     if (action === 'run') {
       if (!name) throw new DanavamError('Usage: danavam team run <name> --task "your task"');
+      // The engineering team is the autonomous task pipeline: 12 agents with
+      // real tools, checkpoints, approvals and verification.
+      if (name === 'engineering') {
+        if (!options.task) throw new DanavamError('Add the task: danavam team run engineering --task "what to build or fix"');
+        await require('../lib/task-cli').runFromTeam(options.task, { provider: options.provider || null, model: options.model || null });
+        return;
+      }
       if (!options.task) throw new DanavamError('Add the task: danavam team run ' + name + ' --task "what the team should do"');
       if (options.provider && !PROVIDERS[options.provider]?.apiUrl) {
         throw new DanavamError('Teams can use: ' + Object.keys(PROVIDERS).filter(id => PROVIDERS[id].apiUrl).join(', '));
@@ -3667,6 +4662,10 @@ async function validateKeyWithAPI(providerId, apiKey, model) {
       headers: { Authorization: 'Bearer ' + apiKey },
       signal: AbortSignal.timeout(20000)
     }),
+    groq: () => fetch('https://api.groq.com/openai/v1/models', {
+      headers: { Authorization: 'Bearer ' + apiKey },
+      signal: AbortSignal.timeout(20000)
+    }),
     // NVIDIA's model list is public, so only a (tiny) completion proves the key.
     nvidia: () => fetch(provider.apiUrl, {
       method: 'POST',
@@ -3693,6 +4692,10 @@ async function validateKeyWithAPI(providerId, apiKey, model) {
   if (res.status === 400 || res.status === 422) return { ok: true, note: 'key OK' };
   return { ok: false, reason: 'http', message: 'HTTP ' + res.status };
 }
+
+// ─── Autonomous tasks, QA, Command Center, schedules (lib/task-cli.js) ─
+
+require('../lib/task-cli').register(program, { examples, DanavamError });
 
 // ─── Entry point ─────────────────────────────────────────────────────
 

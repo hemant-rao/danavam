@@ -1,10 +1,25 @@
 # Publishing checklist
 
+## 0. Create the GitHub repository (once)
+
+The public repository is `https://github.com/hemant-rao/danavam`.
+
+```bash
+gh repo create hemant-rao/danavam --public --source=. --remote=origin
+git push -u origin main
+```
+
+Before the npm release, users can install the same build from GitHub:
+
+```bash
+npm install -g github:hemant-rao/danavam
+```
+
 ## 1. Before the first release
 
 - `package.json` → `repository`, `bugs`, `homepage` point to `github.com/hemant-rao/danavam`. Push the code there before publishing, or the npm page links to a missing repo.
 - The one-liner installers download from `hemant-rao/danavam` (override with `DANAVAM_REPO`).
-- Check that the name is free: `npm view danavam version` should print a 404 (it did on 2026-12-02).
+- Before the first publish, `npm view danavam version` should print a 404. After the first publish it prints the released version.
 
 ## 2. Release checks
 
@@ -14,7 +29,7 @@ npm test                 # all suites must pass
 npm run selftest         # live test on this machine (browser, shell, proxy)
 node bin/cli.js selftest --live   # optional: real provider round-trip with your key
 npm audit --omit=dev     # 0 vulnerabilities
-npm pack --dry-run       # 15 files: bin/, lib/, proxy/, scripts/install*, docs, LICENSE
+npm pack --dry-run       # 52 files: bin/, lib/ (with lib/center-ui/), proxy/, scripts/install*, docs, AGENTS.md, LICENSE
 ```
 
 The tarball must not contain tests, keys, `~/.danavam` files or backups.
@@ -53,4 +68,4 @@ git push origin v<version>
 
 - Confirm the npm page shows the README, license and repository.
 - On a clean machine: `npm install -g danavam`, `danavam setup`, `danavam ask "open https://example.com and tell me the heading"`, `claude danavam`.
-- Users upgrading from 1.0.0: `npm update -g danavam`, then `danavam proxy restart` and `danavam autostart disable` (or `enable`) to replace the old startup `.bat`.
+- This is the first public release (`1.0.0`). There is no earlier public version to upgrade from.

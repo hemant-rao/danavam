@@ -68,6 +68,12 @@ describe('CLI basics', () => {
     assert.match(out, /danavam setup/);
   });
 
+  it('accepts Groq as a provider and checks its key prefix', () => {
+    const { code, out } = danavam(['setup', '--provider', 'groq', '--key', 'not-a-groq-key', '--no-browser', '--no-test', '--no-autostart']);
+    assert.strictEqual(code, 1);
+    assert.match(out, /gsk_/);
+  });
+
   it('shows help instead of prompting when nothing is configured and there is no terminal', () => {
     const { code, out } = danavam([]);
     assert.strictEqual(code, 0);
@@ -196,5 +202,150 @@ describe('Executor hardening', () => {
     assert.ok(spawnCall, 'claude spawn call not found');
     assert.doesNotMatch(spawnCall[1], /prompt|task|params/i);
     assert.match(source, /child\.stdin\.(end|write)\(/);
+  });
+});
+
+describe('Claude auto-approve', () => {
+  it('writes Claude permission settings and remembers the choice', () => {
+    const autoHome = fs.mkdtempSync(path.join(os.tmpdir(), 'danavam-auto-test-'));
+    const configDir = path.join(autoHome, '.danavam');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(path.join(configDir, 'claude-settings.json'), JSON.stringify({
+      env: { ANTHROPIC_API_KEY: 'sk-ant-test', CUSTOM: 'keep-me' },
+      permissions: { allow: ['CustomTool'] }
+    }, null, 2));
+    fs.writeFileSync(path.join(configDir, 'claude-mode.json'), JSON.stringify({ provider: 'anthropic', model: 'claude-sonnet-5-5' }, null, 2));
+    const envFor = { HOME: autoHome, USERPROFILE: autoHome };
+    try {
+      const status = danavam(['claude', 'auto', 'status'], envFor);
+      assert.strictEqual(status.code, 0, status.out);
+      assert.match(status.out, /auto-approve: default|auto-approve:.*default/i);
+
+      const on = danavam(['claude', 'auto', 'on'], envFor);
+      assert.strictEqual(on.code, 0, on.out);
+      assert.match(on.out, /Automatic approvals are on/);
+      let settings = JSON.parse(fs.readFileSync(path.join(configDir, 'claude-settings.json'), 'utf8'));
+      assert.strictEqual(settings.permissions.defaultMode, 'auto');
+      assert.ok(!('disableAutoMode' in settings), 'Anthropic auto mode must not be disabled');
+      assert.ok(!settings.permissions.allow.includes('Bash'), 'auto mode must still run Claude\'s classifier');
+      assert.ok(settings.permissions.allow.includes('CustomTool'), 'other allow rules must survive');
+      assert.strictEqual(settings.env.CUSTOM, 'keep-me');
+      let mode = JSON.parse(fs.readFileSync(path.join(configDir, 'claude-mode.json'), 'utf8'));
+      assert.strictEqual(mode.autoApprove, true);
+
+      const off = danavam(['claude', 'auto', 'off'], envFor);
+      assert.strictEqual(off.code, 0, off.out);
+      settings = JSON.parse(fs.readFileSync(path.join(configDir, 'claude-settings.json'), 'utf8'));
+      assert.strictEqual(settings.permissions.defaultMode, 'default');
+      assert.ok(settings.permissions.allow.includes('CustomTool'), 'other allow rules must survive');
+      assert.ok(settings.permissions.allow.includes('mcp__browse__execute'), 'browse tools stay pre-approved');
+      mode = JSON.parse(fs.readFileSync(path.join(configDir, 'claude-mode.json'), 'utf8'));
+      assert.strictEqual(mode.autoApprove, false);
+    } finally {
+      try { fs.rmSync(autoHome, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  it('uses bypassPermissions for non-Anthropic providers and keeps auto mode disabled there', () => {
+    const autoHome = fs.mkdtempSync(path.join(os.tmpdir(), 'danavam-auto-openai-'));
+    const configDir = path.join(autoHome, '.danavam');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(path.join(configDir, 'claude-settings.json'), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8083', ANTHROPIC_AUTH_TOKEN: 'proxy-token', ANTHROPIC_MODEL: 'provider/model' },
+      permissions: { defaultMode: 'acceptEdits' }
+    }, null, 2));
+    fs.writeFileSync(path.join(configDir, 'claude-mode.json'), JSON.stringify({ provider: 'openai', model: 'provider/model' }, null, 2));
+    const envFor = { HOME: autoHome, USERPROFILE: autoHome };
+    try {
+      const on = danavam(['claude', 'auto', 'on'], envFor);
+      assert.strictEqual(on.code, 0, on.out);
+      let settings = JSON.parse(fs.readFileSync(path.join(configDir, 'claude-settings.json'), 'utf8'));
+      assert.strictEqual(settings.permissions.defaultMode, 'bypassPermissions');
+      assert.strictEqual(settings.disableAutoMode, 'disable', 'non-Anthropic models cannot use Claude\'s classifier');
+      assert.match(on.out, /bypassPermissions/);
+
+      const off = danavam(['claude', 'auto', 'off'], envFor);
+      assert.strictEqual(off.code, 0, off.out);
+      settings = JSON.parse(fs.readFileSync(path.join(configDir, 'claude-settings.json'), 'utf8'));
+      assert.strictEqual(settings.permissions.defaultMode, 'default');
+      assert.strictEqual(settings.disableAutoMode, 'disable');
+    } finally {
+      try { fs.rmSync(autoHome, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  it('clears stale acceptEdits and disableAutoMode when switching back to Anthropic', () => {
+    const autoHome = fs.mkdtempSync(path.join(os.tmpdir(), 'danavam-auto-stale-'));
+    const configDir = path.join(autoHome, '.danavam');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(path.join(configDir, 'claude-settings.json'), JSON.stringify({
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:8083',
+        ANTHROPIC_AUTH_TOKEN: 'proxy-token',
+        ANTHROPIC_MODEL: 'old/model',
+        CLAUDE_CODE_AUTO_MODE_SERVER: '0'
+      },
+      permissions: { defaultMode: 'acceptEdits', allow: ['CustomTool'] },
+      disableAutoMode: 'disable'
+    }, null, 2));
+    fs.writeFileSync(path.join(configDir, 'claude-mode.json'), JSON.stringify({ provider: 'nvidia', model: 'old/model' }, null, 2));
+    const envFor = { HOME: autoHome, USERPROFILE: autoHome };
+    try {
+      const setup = danavam(['claude', 'anthropic', 'sk-ant-test'], envFor);
+      assert.strictEqual(setup.code, 0, setup.out);
+      const settings = JSON.parse(fs.readFileSync(path.join(configDir, 'claude-settings.json'), 'utf8'));
+      assert.strictEqual(settings.permissions.defaultMode, undefined, 'Claude must be able to use its own auto default');
+      assert.ok(!('disableAutoMode' in settings), 'auto mode must not stay disabled');
+      assert.strictEqual(settings.env.CLAUDE_CODE_AUTO_MODE_SERVER, undefined);
+      assert.strictEqual(settings.env.ANTHROPIC_BASE_URL, undefined);
+      assert.strictEqual(settings.env.ANTHROPIC_API_KEY, 'sk-ant-test');
+      assert.ok(settings.permissions.allow.includes('CustomTool'));
+      const mode = JSON.parse(fs.readFileSync(path.join(configDir, 'claude-mode.json'), 'utf8'));
+      assert.strictEqual(mode.provider, 'anthropic');
+      assert.strictEqual(mode.autoApprove, undefined, 'no explicit choice is remembered as no choice');
+    } finally {
+      try { fs.rmSync(autoHome, { recursive: true, force: true }); } catch {}
+    }
+  });
+});
+
+describe('free models, usage and hints', () => {
+  it('lists free models, their limits and the waterfall', () => {
+    const { code, out } = danavam(['free']);
+    assert.strictEqual(code, 0, out);
+    assert.match(out, /Free models and daily limits/);
+    assert.match(out, /Request|requests\/day/);
+    assert.match(out, /Waterfall after a limit/);
+    assert.match(out, /nemotron/);
+    assert.match(out, /gpt-oss-120b/);
+  });
+
+  it('prints machine-readable usage for scripts', () => {
+    const { code, out } = danavam(['free', '--json']);
+    assert.strictEqual(code, 0, out);
+    const data = JSON.parse(out);
+    assert.ok(Array.isArray(data.models) && data.models.length > 0);
+    assert.ok(Array.isArray(data.waterfall) && data.waterfall.length > 0);
+    assert.ok(data.providers.some(p => p.provider === 'nvidia'));
+    assert.strictEqual(typeof data.day, 'string');
+  });
+
+  it('shows the same hints with danavam tips', () => {
+    const { code, out } = danavam(['tips']);
+    assert.strictEqual(code, 0, out);
+    for (const command of ['/help', '/model', '/provider', '/effort', '/usage', '/close', '/clear', '/exit']) {
+      assert.ok(out.includes(command), command + ' missing from tips');
+    }
+    assert.match(out, /danavam free/);
+    assert.match(out, /Danavam keeps large conversations/);
+  });
+
+  it('documents --effort on ask and chat', () => {
+    for (const command of ['ask', 'chat']) {
+      const { code, out } = danavam([command, '--help']);
+      assert.strictEqual(code, 0, out);
+      assert.match(out, /--effort/);
+      assert.match(out, /low \| medium \| high/);
+    }
   });
 });

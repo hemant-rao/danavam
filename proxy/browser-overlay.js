@@ -5,7 +5,10 @@
  * - a glowing frame around the tab,
  * - a badge at the top right saying Danavam is in control (plus the current action),
  * - an animated pointer that glides to each element before it is clicked,
- *   typed into, hovered or selected, with a ripple on click.
+ *   typed into, hovered or selected, with a ripple on click,
+ * - a Danavam tab icon (favicon) with a spinning ring while Danavam is working,
+ *   so the tab is easy to spot in a full tab strip. The page's own icon comes
+ *   back when the tab is released.
  *
  * The overlay lives in a closed shadow root on a <danavam-overlay> element,
  * ignores the mouse (pointer-events: none), is left out of page text that the
@@ -37,6 +40,7 @@ function overlayMain() {
       font: 500 12.5px/1.2 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
       box-shadow: 0 6px 20px rgba(0, 0, 0, .28), 0 0 0 1px rgba(217, 119, 87, .65);
       transition: opacity .2s ease;
+      max-width: calc(100vw - 24px);
     }
     .badge.faded { opacity: .12; }
     .badge b { color: #f2a68a; font-weight: 650; }
@@ -48,7 +52,8 @@ function overlayMain() {
       0% { box-shadow: 0 0 0 0 rgba(217, 119, 87, .75) }
       70%, 100% { box-shadow: 0 0 0 8px rgba(217, 119, 87, 0) }
     }
-    .status { color: #d6d3d1; font-weight: 400; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .status { color: #d6d3d1; font-weight: 400; max-width: min(240px, 45vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .badge.idle .dot { animation: none; opacity: .75; }
     .status:empty { display: none; }
     .status::before { content: "\\00B7"; margin-right: 7px; color: #a8a29e; }
     .cursor {
@@ -71,6 +76,15 @@ function overlayMain() {
     }
     .ripple.go { animation: danavam-ripple .5s ease-out; }
     @keyframes danavam-ripple { 0% { transform: scale(.3); opacity: .95 } 100% { transform: scale(1.7); opacity: 0 } }
+    @media (max-width: 560px) {
+      .badge { top: 8px; right: 8px; padding: 6px 10px 6px 9px; font-size: 11.5px; gap: 6px; max-width: calc(100vw - 16px); }
+      .what { display: none; }
+      .status { display: none; }
+      .tag { font-size: 9.5px; }
+    }
+    @media (max-width: 360px) {
+      .badge { font-size: 10.5px; padding: 5px 8px; }
+    }
     @media (prefers-reduced-motion: reduce) {
       .frame, .dot { animation: none; }
       .cursor { transition: opacity .2s ease; }
@@ -84,6 +98,8 @@ function overlayMain() {
   let statusEl = null;
   let statusTimer = null;
   let shown = false;
+  let busy = document.readyState !== 'complete';
+  let released = false;
 
   const el = (tag, className, parent) => {
     const node = document.createElement(tag);
@@ -110,10 +126,11 @@ function overlayMain() {
     el('div', 'frame', root);
 
     badge = el('div', 'badge', root);
+    badge.title = 'Danavam is controlling this tab';
     el('span', 'dot', badge);
     const text = el('span', '', badge);
     el('b', '', text).textContent = 'Danavam';
-    text.appendChild(document.createTextNode(' is controlling this tab'));
+    el('span', 'what', text).textContent = ' is controlling this tab';
     statusEl = el('span', 'status', badge);
 
     cursor = el('div', 'cursor', root);
@@ -150,12 +167,95 @@ function overlayMain() {
     return true;
   }
 
+  // ── Tab icon ─────────────────────────────────────────────────────
+  // A Danavam mark drawn on a canvas; while busy, a ring spins around it.
+  // The page's own icons are parked (rel renamed) and restored on release.
+  let iconLink = null;
+  let iconCanvas = null;
+  let iconTimer = null;
+  let iconAngle = 0;
+  const parked = [];
+
+  function drawIcon() {
+    if (!iconCanvas) {
+      iconCanvas = document.createElement('canvas');
+      iconCanvas.width = iconCanvas.height = 32;
+    }
+    const g = iconCanvas.getContext('2d');
+    if (!g) return null;
+    g.clearRect(0, 0, 32, 32);
+    // Disc with a white "D".
+    g.fillStyle = ACCENT;
+    g.beginPath(); g.arc(16, 16, busy ? 10.5 : 13, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#fff';
+    g.font = `700 ${busy ? 13 : 17}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText('D', 16, 17);
+    if (busy) {
+      // Faint full ring plus a bright spinning arc.
+      g.lineWidth = 3; g.lineCap = 'round';
+      g.strokeStyle = 'rgba(217, 119, 87, .3)';
+      g.beginPath(); g.arc(16, 16, 14.2, 0, Math.PI * 2); g.stroke();
+      g.strokeStyle = ACCENT;
+      g.beginPath(); g.arc(16, 16, 14.2, iconAngle, iconAngle + Math.PI * 1.15); g.stroke();
+    }
+    try { return iconCanvas.toDataURL('image/png'); } catch { return null; }
+  }
+
+  function parkPageIcons() {
+    const head = document.head || document.documentElement;
+    if (!head) return false;
+    for (const link of document.querySelectorAll('link[rel~="icon" i], link[rel="apple-touch-icon" i]')) {
+      if (link === iconLink) continue;
+      parked.push({ link, rel: link.getAttribute('rel') });
+      link.setAttribute('rel', 'danavam-parked-icon');
+    }
+    if (!iconLink) {
+      iconLink = document.createElement('link');
+      iconLink.rel = 'icon';
+      iconLink.type = 'image/png';
+      iconLink.setAttribute('data-danavam', '');
+    }
+    if (iconLink.parentNode !== head || head.lastElementChild !== iconLink) head.appendChild(iconLink);
+    return true;
+  }
+
+  function paintIcon() {
+    if (released || !parkPageIcons()) return;
+    const url = drawIcon();
+    if (url && iconLink.getAttribute('href') !== url) iconLink.setAttribute('href', url);
+  }
+
+  function setIconBusy(on) {
+    busy = Boolean(on);
+    clearInterval(iconTimer);
+    iconTimer = null;
+    if (badge) badge.classList.toggle('idle', !busy);
+    paintIcon();
+    if (busy && !released) {
+      iconTimer = setInterval(() => {
+        iconAngle = (iconAngle + Math.PI / 5) % (Math.PI * 2);
+        paintIcon();
+      }, 110);
+    }
+  }
+
+  function release() {
+    released = true;
+    busy = false;
+    clearInterval(iconTimer);
+    iconTimer = null;
+    if (iconLink) iconLink.remove();
+    for (const { link, rel } of parked.splice(0)) link.setAttribute('rel', rel);
+    if (host) host.remove();
+  }
+
   // The SVG arrow tip is at (2, 1.5).
   const place = (x, y) => { cursor.style.transform = `translate(${x - 2}px, ${y - 1.5}px)`; };
 
   const api = {
     move(x, y, from) {
-      if (!attach()) return false;
+      if (released || !attach()) return false;
       if (!shown) {
         const start = from && Number.isFinite(from.x) ? from : { x: innerWidth / 2, y: innerHeight - 40 };
         cursor.classList.add('jump');
@@ -169,25 +269,43 @@ function overlayMain() {
       return true;
     },
     click() {
-      if (!attach() || !ripple) return;
+      if (released || !attach() || !ripple) return;
       ripple.classList.remove('go');
       void ripple.offsetWidth;
       ripple.classList.add('go');
     },
     status(text) {
-      if (!attach()) return;
+      if (released || !attach()) return;
       statusEl.textContent = String(text || '').slice(0, 60);
       clearTimeout(statusTimer);
       if (text) statusTimer = setTimeout(() => { statusEl.textContent = ''; }, 4000);
-    }
+    },
+    /** Spin the tab icon (and pulse the badge) while Danavam is working. */
+    busy(on) {
+      if (released) return;
+      attach();
+      setIconBusy(on);
+    },
+    isBusy() { return busy && !released; },
+    /** Danavam is done with this tab: remove the overlay, give the page its icon back. */
+    release
   };
   Object.defineProperty(window, '__danavamOverlay', { value: Object.freeze(api), enumerable: false });
 
   // Attach once the page has loaded (not while frameworks hydrate the DOM),
   // and put it back if a page script removes it.
+  // The tab icon goes up at once (spinning while the page loads); pages
+  // that swap their own icon in later get Danavam's back within a second.
+  if (busy) setIconBusy(true); else paintIcon();
   const start = () => {
+    if (released) return;
     attach();
-    setInterval(() => { if (host && !host.isConnected) attach(); }, 1000);
+    setIconBusy(false);
+    setInterval(() => {
+      if (released) return;
+      if (host && !host.isConnected) attach();
+      paintIcon();
+    }, 1000);
   };
   if (document.readyState === 'complete') start();
   else window.addEventListener('load', start, { once: true });
@@ -197,8 +315,21 @@ function overlayMain() {
 const SCREENSHOT_STYLE = 'danavam-overlay { display: none !important; }';
 const MOVE_MS = 600;
 
+/** Add the overlay to every page of a browser Danavam launched itself. */
 async function installOverlay(browserContext) {
   await browserContext.addInitScript(overlayMain);
+}
+
+/**
+ * Add the overlay to one tab only: used in the user's own browser, where
+ * Danavam must not touch tabs it did not open.
+ */
+async function installOverlayOnPage(page) {
+  await page.addInitScript(overlayMain);
+  // A tab that already shows a document (a pop-up) gets it now too.
+  if (page.url() && page.url() !== 'about:blank') {
+    await page.evaluate(overlayMain).catch(() => {});
+  }
 }
 
 /**
@@ -236,4 +367,18 @@ async function showStatus(session, page, label) {
   await page.evaluate(text => window.__danavamOverlay && window.__danavamOverlay.status(text), label).catch(() => {});
 }
 
-module.exports = { overlayMain, installOverlay, pointAt, showStatus, SCREENSHOT_STYLE };
+/** Spin (on=true) or settle (false) the Danavam tab icon. Never throws. */
+async function setBusy(session, page, on) {
+  if (!session || !session.overlay || !page || page.isClosed()) return;
+  await page.evaluate(value => window.__danavamOverlay && window.__danavamOverlay.busy(value), Boolean(on)).catch(() => {});
+}
+
+/** Take the overlay and the Danavam tab icon off a page. Never throws. */
+async function releasePage(page) {
+  if (!page || page.isClosed()) return;
+  await page.evaluate(() => window.__danavamOverlay && window.__danavamOverlay.release()).catch(() => {});
+}
+
+module.exports = {
+  overlayMain, installOverlay, installOverlayOnPage, pointAt, showStatus, setBusy, releasePage, SCREENSHOT_STYLE
+};

@@ -379,7 +379,7 @@ describe('Destructive-command guard', () => {
 
   it('validates appended args, not just the command', async () => {
     await assert.rejects(
-      () => executor._safeExec({ command: 'echo', args: ['ok; shutdown'] }),
+      () => executor._safeExec({ command: 'echo', args: ['ok; shutdown /?'] }),
       /Command not allowed/
     );
     await assert.rejects(

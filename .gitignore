@@ -7,3 +7,12 @@ node_modules/
 Thumbs.db
 coverage/
 test-results/
+Danavam.zip
+*.zip
+.claude/
+playwright-report/
+report.json
+test-results/
+coverage/
+*.log
+*.lock

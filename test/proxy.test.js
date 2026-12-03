@@ -51,6 +51,7 @@ function writeTestKey(key) {
 }
 
 let lastProviderPayload = null;
+let providerCallCount = 0;
 
 function cleanupTestKey() {
   try { fs.unlinkSync(TEST_KEY_PATH); } catch {}
@@ -93,6 +94,33 @@ async function startTestServer() {
       req.on('end', () => {
         const payload = JSON.parse(body);
         lastProviderPayload = payload;
+        providerCallCount += 1;
+
+        // Pause test: delay the first reply so the test can pause before the
+        // tool step. The second call (with a tool result) answers normally.
+        const pauseTest = (payload.messages || []).some(message => String(message.content || '').includes('PAUSE_TEST'));
+        const hasToolResults = (payload.messages || []).some(message => message.role === 'tool');
+        if (pauseTest && !hasToolResults) {
+          setTimeout(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ...MOCK_NVIDIA_RESPONSE,
+              choices: [{
+                ...MOCK_NVIDIA_RESPONSE.choices[0],
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [{
+                    id: 'call_pause_1',
+                    type: 'function',
+                    function: { name: 'bash', arguments: JSON.stringify({ command: process.platform === 'win32' ? 'dir' : 'ls' }) }
+                  }]
+                }
+              }]
+            }));
+          }, 500);
+          return;
+        }
 
         // NVIDIA NIM rejects tools that are not in OpenAI function format.
         const malformedTool = (payload.tools || []).find(tool =>
@@ -141,8 +169,6 @@ async function startTestServer() {
         } else if (payload.tools && payload.tools.length > 0) {
           // The proxy executes tool calls and loops. Once the conversation
           // contains a tool result, answer with plain text so the loop ends.
-          const hasToolResults = (payload.messages || []).some(m => m.role === 'tool');
-
           if (hasToolResults) {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify(MOCK_NVIDIA_RESPONSE));
@@ -470,7 +496,7 @@ describe('Danavam Proxy Server', () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
       }, {
-        model: 'meta/llama-3.1-405b-instruct',
+        model: 'qwen/qwen3-32b',
         system: 'You are a helpful assistant',
         messages,
         max_tokens: 100,
@@ -482,6 +508,73 @@ describe('Danavam Proxy Server', () => {
 
       const data = JSON.parse(res.body);
       assert.ok(data.content[0].text.includes('auto-compacted'), 'First block should be a visible compaction notice');
+    });
+  });
+
+  describe('Pause and resume', () => {
+    const controlRequest = (sessionId, action) => httpRequest({
+      hostname: TEST_HOST,
+      port: PROXY_PORT,
+      path: '/v1/danavam/control',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' }
+    }, { sessionId, action });
+
+    it('reports idle for a session with no run', async () => {
+      const status = await controlRequest('idle-session', 'status');
+      assert.strictEqual(status.statusCode, 200);
+      assert.strictEqual(JSON.parse(status.body).state, 'idle');
+
+      const pause = await controlRequest('idle-session', 'pause');
+      assert.strictEqual(pause.statusCode, 409);
+    });
+
+    it('holds a run at a safe point and resumes without sending it again', async () => {
+      const sessionId = 'pause-test-' + Date.now();
+      const before = providerCallCount;
+
+      const pending = httpRequest({
+        hostname: TEST_HOST,
+        port: PROXY_PORT,
+        path: '/v1/messages',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-session-id': sessionId }
+      }, {
+        model: 'qwen/qwen3-32b',
+        messages: [{ role: 'user', content: 'PAUSE_TEST' }],
+        max_tokens: 100,
+        stream: false
+      });
+
+      let paused = null;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const res = await controlRequest(sessionId, 'pause');
+        if (res.statusCode === 200) {
+          paused = JSON.parse(res.body);
+          break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.ok(paused, 'the run should accept a pause');
+      assert.strictEqual(paused.state, 'paused');
+
+      const outcome = await Promise.race([
+        pending.then(() => 'done'),
+        new Promise(resolve => setTimeout(() => resolve('waiting'), 200))
+      ]);
+      assert.strictEqual(outcome, 'waiting', 'the request must stay open while paused');
+      assert.ok(providerCallCount - before <= 1, 'no new provider call is made while paused');
+
+      const resumed = await controlRequest(sessionId, 'resume');
+      assert.strictEqual(resumed.statusCode, 200);
+      assert.strictEqual(JSON.parse(resumed.body).state, 'running');
+
+      const res = await pending;
+      assert.strictEqual(res.statusCode, 200);
+      assert.strictEqual(providerCallCount - before, 2,
+        'resume continues the same run: one tool step plus one answer, no repeated call');
+      const data = JSON.parse(res.body);
+      assert.ok(data.content.some(block => String(block.text || '').includes('Hello')));
     });
   });
 
@@ -604,7 +697,7 @@ describe('Danavam Proxy Server', () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' }
       }, {
-        model: 'meta/llama-3.1-405b-instruct',
+        model: 'qwen/qwen3-32b',
         messages,
         max_tokens: 100,
         stream: true

@@ -39,6 +39,7 @@ describe('Context Window Manager', () => {
     assert.strictEqual(result.compacted, true);
     assert.strictEqual(result.status.compactCount, 1);
     assert.ok(result.status.totalTokens < 1000, 'should be under the limit after compaction');
+    assert.ok(result.status.totalTokens <= 750, 'compaction should leave real headroom, not sit at the trigger');
   });
 
   it('preserves the system prompt and the latest user turn', () => {
@@ -85,6 +86,61 @@ describe('Context Window Manager', () => {
     assert.strictEqual(result.compacted, false);
     assert.strictEqual(result.warning, true);
     assert.strictEqual(result.status.compactCount, 0);
+  });
+
+  it('uses the context window of the model that answers this request', () => {
+    const ex = makeExecutor({ maxTokens: 100000 });
+    const result = ex.loadContext(conversation(12), {
+      maxTokens: 3000,
+      extraTokens: 200,
+      model: 'qwen/qwen3-32b',
+      provider: 'groq'
+    });
+
+    assert.strictEqual(result.status.maxTokens, 3000);
+    assert.strictEqual(result.status.model, 'qwen/qwen3-32b');
+    assert.strictEqual(result.status.provider, 'groq');
+    assert.strictEqual(result.status.extraTokens, 200);
+    assert.ok(result.status.totalTokens >= 200, 'tool schema tokens should be counted');
+    assert.ok(result.status.totalTokens <= 3000);
+  });
+
+  it('counts tool schemas against the window and compacts early', () => {
+    const ex = makeExecutor({ maxTokens: 3000 });
+    const result = ex.loadContext(conversation(12), { extraTokens: 2500 });
+    assert.strictEqual(result.compacted, true);
+  });
+
+  it('forceCompact creates real room after a provider says the prompt is too long', () => {
+    const ex = makeExecutor({ maxTokens: 20000 });
+    ex.loadContext(conversation(80));
+    const before = ex.getContextStatus().totalTokens;
+    const result = ex.forceCompact({ targetRatio: 0.2 });
+    const after = ex.getContextStatus().totalTokens;
+
+    assert.strictEqual(result.compacted, true);
+    assert.ok(after < before, 'forced compaction should reduce the conversation');
+  });
+
+  it('counts non-ASCII text as about one token per character', () => {
+    const ex = makeExecutor();
+    assert.strictEqual(ex._estimateTokens('abcd'), 1);
+    const hindi = 'नमस्ते दुनिया';
+    assert.strictEqual(ex._estimateTokens(hindi), hindi.length);
+  });
+
+  it('keeps the start and end of a long tool result when it shortens', () => {
+    const ex = makeExecutor();
+    const text = 'START\n' + 'x'.repeat(20000) + '\nTHE-END';
+    const out = ex._shrinkToBudget([
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'read it' },
+      { role: 'tool', tool_call_id: 'c1', content: text }
+    ], 2000, ex.userConfig.contextWindow);
+    const tool = out.find(m => m.role === 'tool');
+    assert.ok(tool.content.length < text.length, 'the result should be shortened');
+    assert.match(tool.content, /^START/);
+    assert.match(tool.content, /THE-END$/);
   });
 
   it('does nothing when context management is disabled', () => {

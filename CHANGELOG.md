@@ -5,142 +5,265 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.0] - 2026-12-03
 
-### Planned
-
-- Web UI for team management
-- Plugin system for custom tools
-- Shared team configs via cloud sync
-- Cost tracking per provider/model
-- VS Code extension
-- Telemetry opt-in
-
-## [1.1.0] - 2026-12-02
+First public release. Everything below ships in `1.0.0`.
 
 ### Highlights
 
-- **`danavam setup` — one command sets up everything:** system check, provider + key (verified with the provider), model, Chromium download, Claude Code Danavam mode, token-protected proxy, optional login autostart and a live self-test. Non-interactive with `--yes`, `--key -` (stdin) or `DANAVAM_API_KEY`.
-- **`danavam ask "<task>"`** — give the AI a task from the terminal; it can browse the web and run commands/files inside the current folder (`-d` for another folder).
-- **`danavam selftest`** — live-tests every feature on your machine against a local test website and a mock provider (40 checks: system tools, sandbox, command guard, all browser + composite tools, proxy auth/CSRF/DNS-rebinding, translation, streaming, tool loop). `--live` adds real-provider checks: answer, streaming, file tool use and browser tool use.
-- **`danavam doctor`** rewritten — prints a numbered list of exact fix commands; `--online` tests every saved key.
+- **Install from GitHub today.** `npm install -g github:hemant-rao/danavam`
+  installs this `1.0.0` build before the npm release. After publishing,
+  `npm install -g danavam` installs the same package from npm.
+- **One command connects your tools to any provider.** `danavam setup` checks
+  the system, verifies the key, downloads Chromium, configures Claude Code's
+  Danavam mode, starts the local proxy and runs a self-test.
+- **Use the AI from the terminal.** `danavam ask` does one task; `danavam chat`
+  keeps a conversation and a browser session alive between messages.
+- **Keep Claude Code, change the model.** `claude danavam` runs Claude Code
+  through NVIDIA NIM, Groq, OpenAI, OpenRouter, Anthropic or Ollama. Normal
+  `claude` is never changed.
+- **The AI gets real hands.** 26 built-in tools cover a real browser, the shell,
+  file editing, screenshots, forms, scraping and background processes.
+- **Hand over a whole change.** `danavam task run` uses 12 agents to discover,
+  plan, implement, validate, browser-test, review and report.
+- **Risky actions ask first.** Deletes, pushes, publishes, deploys, database
+  resets, credential writes and payments are enforced in the executor.
+- **A local dashboard and schedules.** `danavam center` shows tasks, approvals
+  and schedules; `danavam schedule` runs work on cron, interval, file, git or
+  webhook triggers.
+- **It learns from real use.** `danavam improve` keeps a private local journal
+  and turns repeated problems into lessons or a normal autonomous task.
 
 ### Added
 
-- **Two confirmations before any delete:** a command from the AI that deletes anything now opens a red "Danavam wants to DELETE" dialog twice (step 1/2, then a FINAL WARNING) showing the exact command and folder; it runs only if you approve both. Cancel is the default, and a timeout or missing desktop counts as no. CLI deletes (`keys delete`, `team delete`, `profile --delete`, `uninstall --purge`, `executor context clear`) also ask twice behind a red alert (`--yes` skips for scripts).
-- **See when Danavam is in control:** in a visible browser every driven tab gets a glowing frame, a "Danavam is controlling this tab" badge with the current action, and an animated pointer that moves to each element before clicking, typing, hovering or selecting. Hidden from screenshots and page text; `showOverlay: false` turns it off.
-- New tools: `browser.content` (page text, links, form fields), `browser.select`, `browser.hover`, `browser.tabs`, `browser.close`, `system.info` — 21 tools in total, with richer descriptions so models call them correctly.
-- Built-in tools now work for streaming clients: the proxy runs the tool loop, then streams the final answer (internal `tool_use` blocks never leak). `x-danavam-tools` header lists the tools used.
-- Commands: `proxy start|stop|restart|status|run`, `logs [-f]`, `token`, `models [--search]`, `autostart enable|disable|status`, `launch <tool>`, `uninstall [--purge]`.
-- `-m/--model` on tool commands (`danavam claude nvidia -m <model>`); a model id typed where the key goes is detected.
-- Profiles remember the model as well as the provider. `team run --provider/--model`; presets use your Danavam provider. New "Team Lead" role. The custom team builder now actually adds agents.
-- Every command has an Examples section in `--help`. Friendly errors everywhere (no stack traces; `DANAVAM_DEBUG=1` for details).
-- `DANAVAM_PORT`, `DANAVAM_WORKSPACE`, `DANAVAM_AUTO_TOOLS`, `DANAVAM_UPSTREAM_TIMEOUT_MS`, `DANAVAM_API_KEY`, `x-danavam-workdir` header, `danavam_tools` / `max_tool_turns` request fields.
-- Aider is launched with key + model via environment (`danavam launch aider`); Cursor and Continue get exact in-app steps instead of files they never read.
+**Setup, providers and profiles**
+
+- `danavam setup` with system check, provider/key verification, Chromium
+  download, Claude Code Danavam mode, token-protected proxy, optional login
+  autostart and a live self-test. Non-interactive flags: `--provider`, `--key`
+  (`-` for stdin), `--model`, `--tool`, `--yes`, `--no-browser`, `--no-verify`,
+  `--no-test`, `--autostart` / `--no-autostart`.
+- Providers: NVIDIA NIM and Groq free tiers, OpenAI, OpenRouter, Anthropic and
+  local Ollama. `danavam models` lists what the current key can use.
+- Saved keys, `danavam config`, `danavam validate`, `danavam keys`, named
+  profiles (`profile`, `switch`), and `export` / `import` that never include
+  keys.
+- Aider, Cursor and Continue setup. Aider gets key and model through the
+  environment; Cursor and Continue get exact in-app steps or a config snippet.
+- `danavam launch claude|aider`, `danavam browser`, `danavam logs`,
+  `danavam token`, `danavam status`, `danavam doctor` and `danavam selftest`.
+
+**Everyday AI**
+
+- `danavam ask "<task>"` with browser, shell and file tools, `-d` for another
+  folder, `--no-tools`, `--turns`, `--max-tokens`, `--system`, `--keep-open`,
+  `--close-delay` and `--json`.
+- `danavam chat`: a Claude Code-style session. The conversation and browser
+  carry over between messages; `/close`, `/clear`, `/help` and `/exit` manage
+  the session; `--close-when-done` closes the browser after each answer.
+- Live, Claude Code-style progress: each tool step appears as it happens, then
+  the answer. The work runs in the background; only what matters is printed.
+- Visible browser by default on a desktop, so you can watch the AI work.
+  `DANAVAM_HEADLESS=1` or `"headless": true` hides it.
+- When the answer is ready, the browser and every program the task started are
+  closed. `--keep-open` leaves them running; Ctrl+C closes everything at once.
+- Background commands through `system.exec` with `background: true`, and
+  `system.process` to list, read or stop them.
+
+**Free models, live hints and large code**
+
+- Free-model manager: `danavam free` (alias `danavam usage`) lists every free
+  model with its context window, daily limits, today's use and what is left;
+  `--json` is available for scripts. The list is local, so it works offline.
+- A local usage ledger in `~/.danavam/usage.json` and editable limits in
+  `~/.danavam/limits.json`. Warnings appear at 50%, 60%, 70%, 80%, 90% and 95%
+  of a limit, once per band. A short reminder also prints with every answer
+  after 50%, so the remaining quota stays visible.
+- Automatic waterfall: when a free limit is used up, a model is missing for the
+  key or a model cannot call tools, the proxy tries the next free model in a
+  fixed order (NVIDIA Nemotron → Groq GPT-OSS 120B → OpenRouter Llama 3.3 free →
+  Ollama local). The switch is shown in the answer. `DANAVAM_WATERFALL=off`
+  keeps one provider.
+- `danavam chat` now changes model, provider and effort without a restart:
+  `/model`, `/provider`, `/effort`, `/usage`, `/free`, `/tips` and `/settings`.
+  A hint bar fades in above the input and explains the command being typed.
+  `danavam tips` prints the same hints anywhere.
+- Pause and resume in `danavam chat`: `Ctrl+P` holds the running task at the
+  next safe point (before a tool or the next model call) and `Ctrl+P` again
+  continues it. The request stays open, the same conversation is reused, and
+  no model or tool step is repeated, so pausing uses no extra tokens. An
+  answer that is already being written and a tool that is already running
+  finish first. Other clients can use `GET|POST /v1/danavam/control`.
+- One-click key setup: `danavam setup` / `danavam claude <provider>` opens the
+  provider's key page, then reads the key from the clipboard for 60 seconds and
+  saves it, so there is no copy-paste step. A hidden prompt remains as fallback.
+- `--effort low|medium|high` on `danavam ask` and `danavam chat` changes answer
+  length and output budget (2048 / 4096 / 8192 tokens) without changing model.
+- Large-code fix: context budgets now use the real window of the answering
+  model, reserve output tokens and count tool schemas. The proxy compacts and
+  retries once when a provider still reports a prompt that is too long; task
+  agents shorten a huge pasted task or system prompt instead of failing.
+
+**Claude Code and other tools**
+
+- `claude danavam` uses the Danavam profile at `~/.danavam/claude-settings.json`;
+  normal `~/.claude/settings.json` is not modified. `danavam claude off` removes
+  Danavam mode and guarantees normal `claude` again.
+- `danavam claude auto [on|off|status]` sets the right permission mode:
+  Anthropic uses Claude's own auto mode, other providers use
+  `bypassPermissions` only when you explicitly ask.
+- `claude-danavam` and `danavam launch claude` work in any terminal. On Windows,
+  setup adds a small `claude danavam` wrapper to the PowerShell profile.
+- MCP tools load upfront in Danavam mode (`ENABLE_TOOL_SEARCH=false`) so
+  non-Claude models can call them, and local `browse` tools are pre-approved.
+
+**Browser and system tools (26)**
+
+- Browser: `navigate`, `content`, `extract`, `click`, `type`, `select`, `hover`,
+  `wait`, `screenshot`, `eval`, `tabs`, `close`, `console`, `network` and
+  `viewport`.
+- System: `exec`, `process`, `read`, `write`, `edit`, `list` and `info`.
+- Composite: `search_and_click`, `fill_form`, `scrape` (with pagination) and
+  `login`.
+- `browser.viewport` covers phones (320, 390, 430), tablets (768, 820), laptops
+  (1280), desktops (1366, 1920) and `device: "all"`, and names the elements that
+  overflow.
+- Work in a tab of your own Chrome, Edge or Brave after a one-time
+  `danavam browser connect`; otherwise Danavam uses a separate window. Modes:
+  `auto`, `attach`, `launch` (`DANAVAM_BROWSER`).
+- A visible orange frame, a "Danavam is controlling this tab" badge and a
+  pointer show what the AI is doing. The tab also gets a Danavam favicon with a
+  spinning ring while work is running.
+- One-tab policy: navigate and click stay in the current tab, new tabs reuse an
+  existing URL or the tab limit (`maxTabs`, default 4), and idle sessions keep
+  one tab for the next task.
+- A real shell: PowerShell on Windows (common Unix commands are translated,
+  `a && b` runs `b` only if `a` succeeded) and `sh` elsewhere. Commands return
+  `stdout`, `stderr` and the real exit code.
+- Every process a command starts is cleaned up when it finishes, times out, the
+  task ends or the proxy stops (Windows Job Objects / POSIX process groups).
+
+**Autonomous engineering tasks**
+
+- `danavam task run "<objective>"` runs discover → plan → implement → validate →
+  browser QA → review → report. Options include `--effort`, `--approve-plan`,
+  `--detach`, `--no-browser` / `--browser`, `--no-vision`, `--no-docs`,
+  `--headed`, `--no-fix-preexisting`, budgets (`--max-minutes`,
+  `--max-tool-calls`, `--max-repairs`), `--allow`, `--auto-approve`,
+  `--unattended`, `--model-for`, `--vision-model`, `--json` and `--verbose`.
+- 12 agent roles: analyst, architect, planner, developer, frontend, backend,
+  browser automation tester, QA, code reviewer, security auditor, performance
+  reviewer and documentation writer. Permissions are enforced per role by a
+  tool gateway; one writer at a time; reviews run in parallel.
+- Project discovery for languages, frameworks, routes, API endpoints, tests and
+  the project's own lint/typecheck/test/build commands. `.env` values are never
+  read.
+- Before/after validation separates new failures from ones that already existed,
+  auto-repairs up to three times and stops early when the same failure repeats.
+- Browser QA starts the project's own server on a free port (or a static
+  server), records console errors, failed requests and failing API calls, takes
+  desktop and mobile screenshots and checks horizontal overflow. A model reviews
+  screenshots only when an image-capable model is configured.
+- A QA verdict for every acceptance criterion, with evidence. A task is
+  COMPLETED only when the checks pass and every criterion is met.
+- Persistent task folders with state, event journal, per-step checkpoints, run
+  lock and reports. `danavam task recover` / `resume` continues after a crash or
+  reboot without repeating an interrupted non-idempotent command.
+- Reports, diffs, backups, validation logs and screenshots in
+  `~/.danavam/tasks/<id>/artifacts`. `danavam task list|status|logs|report`
+  follow a task; `pause|resume|cancel|retry` control it.
+- Model router with a capability table, `~/.danavam/models.json` overrides,
+  retries with backoff, fallback to the next configured provider, per-agent
+  models and a separate vision model.
+- `danavam team run engineering` runs the same pipeline from the existing team
+  command.
+
+**Approvals, Command Center and schedules**
+
+- Approval categories: `delete`, `git-push`, `git-history`, `publish`,
+  `deploy`, `database-destructive`, `credentials`, `security-boundary` and
+  `financial`. Enforced in the executor, not only in a prompt.
+- Approval modes: ask twice in a terminal (`interactive`), queue for
+  `danavam task approve|reject` or the Command Center (`queue`), refuse
+  (`deny`), or approve automatically with `--auto-approve` (recorded as
+  `decidedBy: auto-approve`). `--allow <category>` pre-approves one category for
+  one task.
+- A red two-step "Danavam wants to DELETE" dialog shows the exact command and
+  folder. Enter/Esc, a timeout or no desktop means Cancel. CLI deletes ask twice
+  too (`--yes` for scripts).
+- `danavam center` is a local dashboard on `127.0.0.1:7861` for tasks,
+  approvals and schedules: start, pause, resume, cancel, retry, approve, reject,
+  and inspect timeline, plan, validation, screenshots, reviews, diff and report.
+  It uses a random token, Host/Origin checks and a strict CSP.
+- `danavam schedule add|list|enable|disable|remove|run|daemon` with cron
+  (local time zone), interval, file-watch, git-commit and webhook triggers.
+  Schedules are created disabled, never overlap, and are unattended by default;
+  `--queue-approvals` waits for you, `--auto-approve` records automatic
+  approvals.
+- `danavam improve`: a local, privacy-safe experience journal (tool names,
+  outcomes, durations, tab counts and short feedback; never prompts, page text,
+  file contents or secrets). `--feedback`, `--rating`, `--apply`, `--build`,
+  `--auto`, `--cron`, `--off` and `--clear` turn it into lessons or a normal
+  autonomous task.
+
+**API and developer experience**
+
+- Anthropic Messages ↔ OpenAI Chat Completions translation: system prompts,
+  images, tool calls, `stop_sequences` and real Anthropic SSE streaming.
+- A tool loop for clients without their own tools, with a 25-step limit.
+  Caller-owned tools are returned to the caller and never executed by Danavam.
+- Context-window manager with warning at 70 %, auto-compact at 85 %, a visible
+  notice and the `x-danavam-context` header. Non-ASCII text is counted fairly so
+  Hindi, Chinese and emoji do not silently overflow.
+- Request controls: `danavam_tools`, `max_tool_turns`, `x-danavam-workdir`,
+  `x-execution-strategy`, `x-session-id`, `danavam_close_when_done`, and
+  `stream: true` + `danavam_progress: true` for live SSE progress.
+- Endpoints: `POST /v1/messages`, `GET /v1/models`, `GET /health`,
+  `GET /v1/tools`, `POST /v1/tools/execute`, `GET /v1/tools/capabilities`,
+  `GET /v1/tools/history`, `GET|POST /v1/tools/config` and
+  `POST /v1/sessions/close`.
+- `danavam executor tools|test|run|config|capabilities|context` for trying
+  tools and changing routing, browser, timeouts and context behaviour.
+- `AGENTS.md`, `docs/AI-READING-MAP.md`, `ARCHITECTURE.md`, `THREAT_MODEL.md`
+  and `MEMORY.md` ship with the package so a future AI or developer can find the
+  right file quickly.
 
 ### Security
 
-- **Proxy token on by default** for proxies started by the CLI (random, owner-only file, synced into Claude's Danavam profile).
-- **No more silent autostart:** the `postinstall` script is gone; autostart is opt-in and the 1.0.0 `danavam-proxy.bat` is removed by `danavam autostart enable|disable`. Windows autostart now uses a hidden launcher.
-- Fixed shell injection in Claude Code delegation (prompt now passed on stdin).
-- Browser blocks `file://`, `chrome://`, `javascript:` URLs (could read files outside the sandbox).
-- `system.exec` `cwd` is now confined to the sandbox; null bytes rejected in paths.
-- Chromium sandbox stays enabled (`--no-sandbox` only as root on Linux).
-- Passwords are never returned by `composite.login` and are redacted from logs and delegated prompts.
-- Keys are no longer encouraged on the command line (hidden prompt, stdin, env or saved key); Aider/Continue/Cursor config files no longer receive plaintext keys.
-- Team names are sanitised (no path traversal); imported backups are validated.
-- Additional destructive-command patterns (Format-Volume, Clear-Disk, Stop-/Restart-Computer).
-- **Command guard rewritten:** it previously missed deletes wrapped in a quoted launcher (`cmd /c "del /s /q C:\*"` ran) and `diskpart`. It now unwraps `cmd /c`, `powershell -Command`, `bash -c`, `Start-Process`, `iex`, `sudo` and others, removes `^`/backtick/quote escapes, decodes `-EncodedCommand`, and protects top-level folders, user profiles and environment folders as well as drive roots. Also blocks `diskpart`, `bcdedit`, `cipher /w`, shadow-copy/backup deletion, registry-hive deletion, recursive `takeown`/`icacls`/`chmod` of a root, and killing critical system processes. 60+ new guard tests.
-- In the restricted allow-list mode, a single `&` now also separates commands, so every chained segment must be allowed.
-- A reply cut off by `max_tokens` now keeps `stop_reason: "max_tokens"` and drops half-written tool calls instead of returning them as `tool_use` with empty input.
+- The proxy binds to `127.0.0.1` and requires a random 48-character token for
+  every endpoint except `/health`.
+- Browser `Origin` requests are rejected (CSRF) and `Host` is checked (DNS
+  rebinding). Rate limit: 600 requests/minute per client.
+- File tools and command working directories stay inside the chosen folder.
+  `../`, absolute paths, null bytes and symlink/junction escapes are rejected.
+- Catastrophic commands are always blocked, even with an allow-all list and
+  even when wrapped in `cmd /c`, `powershell -Command`, `bash -c`, escaped or
+  base64-encoded.
+- The browser opens only `http`, `https`, `about` and `data` URLs — never
+  `file://`, `chrome://` or `javascript:`.
+- Keys are stored on your machine with owner-only permissions, masked in output,
+  never written to logs, reports or backups, and never passed through a shell.
+- Autostart is opt-in. `danavam uninstall` removes the proxy, autostart, the
+  PowerShell wrapper and Claude Danavam mode; `--purge` also deletes keys.
+- Commands run by an autonomous task do not see Danavam's own provider keys and
+  tokens. The HTTP config API cannot loosen sandbox, allow-list or block-list
+  settings; the local config file can.
+- No telemetry. Requests go only to the provider you chose.
 
-### Fixed
+### Reliability
 
-- Windows: proxy PID detection always reported "running"; command exit codes were lost; `touch` truncated files; the shell call blocked the event loop.
-- Proxy start now waits for a healthy server and reports port conflicts; stop/restart are reliable.
-- `browser.extract` returned nothing by default; PNG screenshots failed with a quality error.
-- Provider-sanitised tool names (`browser_navigate`) are mapped back; unknown tools give a clear error.
-- Anthropic errors use the correct shape and types; client disconnects abort the upstream request; plain streams without a trailing space after `data:` work.
-- Key validation distinguishes "rejected" from "network problem" and uses the right Anthropic headers.
-- `danavam executor test` rejects bad `--params` JSON with an example instead of crashing and runs in the current folder; context-config saving no longer overwrites other executor settings.
-- Installers: Node.js 22.13 check, PowerShell 5.1 parse errors, no false "autostart configured" message; both now finish with `danavam setup`.
-- Updated default models (Anthropic `claude-sonnet-5-5`, OpenRouter `openai/gpt-4o`).
-
-### Removed
-
-- `postinstall` script and the unused `conf` and `@playwright/test` dependencies.
-
-## [1.0.0] - 2026-12-02
-
-### ✨ Added
-
-- **Smart Hybrid Executor** — 15 built-in tools in three categories:
-  - `browser.*`: navigate, click, type, extract, screenshot, wait, eval
-  - `system.*`: exec, read, write, list
-  - `composite.*`: search_and_click, fill_form, scrape, login
-- **Automatic capability detection** — Playwright browsers, Claude Code version, platform, shell, and display
-- **Intelligent routing with fallback** — Playwright for browser work, Claude Code for complex multi-step tasks, shell for files/commands; each engine falls back to the next on failure
-- **Per-request strategy override** via `x-execution-strategy: shell | playwright | claude`
-- **Context-window manager** — estimates tokens and auto-compacts at 85% (warning at 70%), preserving the system prompt, recent turns, and tool results
-- **Visible compaction notices** in chat responses plus an `x-danavam-context` response header
-- **Executor CLI** — `danavam executor capabilities|tools|test|run|config|context`
-- **Tool API endpoints** — `/v1/tools`, `/v1/tools/functions`, `/v1/tools/execute`, `/v1/tools/history`, `/v1/tools/capabilities`, `/v1/tools/config`
-- **Health capability report** — `/health` now reports Playwright/Claude Code availability and tool count
-- **Context tests** — `test/context.test.js` covers thresholds, preservation, and tool-pair ordering
-- **Configurable key paths** — `NVIDIA_KEY_PATH`, `OPENROUTER_KEY_PATH`, `OPENAI_KEY_PATH` env overrides for testing and custom installs
-- **`doctor` security posture** — reports bind host, token auth, allowed origins/hosts, file-sandbox state and command-guard status, and flags network exposure without a token
-- **Separate Claude modes** — normal `claude` keeps your own login and settings; `claude danavam` loads the Danavam-only profile at `~/.danavam/claude-settings.json`; `danavam claude off` removes old Danavam proxy variables and restores normal Claude
-- **Claude context-window hint** — the NVIDIA profile sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` so Claude Code does not assume a 1M window for the default 256K model
-- **MCP tools in Danavam mode** — the Danavam-only Claude profile sets `ENABLE_TOOL_SEARCH=false` so local MCP tool schemas (such as `browse`) load upfront, and pre-approves `mcp__browse__*`; non-Claude models that skip Claude Code's `ToolSearch` step can call the browser tools without a permission stall, while normal Claude keeps deferred loading
-- **Auto mode disabled in Danavam profile** — `disableAutoMode: "disable"` and `permissions.defaultMode: "acceptEdits"` avoid Claude Code's Anthropic-only classifier, which returned 404s and blocked tools with a "Stage 2 classifier error"; the proxy also maps internal `claude-*` model names to the configured provider model
-
-### 🔒 Security
-
-- **File-tool sandbox** — `system.read`, `system.write`, `system.list` and screenshots are confined to `workingDir`; `../` traversal, absolute-path escapes and symlink/junction escapes are rejected. Opt out only with `allowOutsideWorkingDir: true`.
-- **Destructive-command guard** — root deletes, drive formatting, `mkfs`, raw device writes, power-state changes, fork bombs and recursive drive-root deletes are blocked even when `allowedCommands` is `["*"]`.
-- **Full-command validation** — appended `args` are now validated with the command, closing the `{command:"echo", args:["x; shutdown"]}` bypass.
-- **Restricted allowlists** — every chained segment must match an allowed prefix; `/regex/flags` entries are supported in `blockedCommands`.
-- **Local API hardening** — Host allowlist defeats DNS rebinding, browser Origins are denied unless allowlisted, optional bearer auth via `DANAVAM_PROXY_TOKEN`, 600 req/min rate limit, `nosniff`/`DENY`/`no-store` headers, `x-powered-by` removed.
-- **Config validation** — type/range checks, threshold ordering, prototype-pollution keys ignored, config files written with `0600`.
-- **Dependency security** — upgraded `express` to 4.22.3 and `inquirer` to 14.3.1, removed the unused `@anthropic-ai/claude-code` dependency; `npm audit` reports **0 vulnerabilities**.
-- **Security test suite** — `test/security.test.js` (45 tests) covers traversal, symlink escape, command-guard bypasses, Host/Origin attacks, token auth, config validation and rate limiting.
-
-### 🔧 Changed
-
-- **Danavam rebrand** — the package and CLI are now **danavam**; configuration lives in `~/.danavam` and environment variables use the `DANAVAM_*` prefix.
-- **Caller-owned tools stay caller-owned** — when a request includes `tools` (Claude Code, Aider, etc.), Danavam forwards them and returns `tool_use` blocks without executing anything. Only requests with no `tools` get the 15 built-ins auto-executed (up to 10 turns), so agent permission prompts remain in control.
-- **Anthropic-correct streaming** — real `event:` names plus ordered `content_block_start` → `content_block_delta` → `content_block_stop` → `message_delta` → `message_stop` events; text blocks now open and close correctly.
-- **Safe concurrency** — Messages requests own the shared compaction window one at a time; streaming releases it immediately after taking a local snapshot, so parallel conversations cannot overwrite each other's context.
-- **Vision passthrough** — user images are converted to OpenAI `image_url` parts instead of being silently dropped; tool-result images are summarized so base64 never floods the context.
-- The proxy auto-executes its built-in tools for requests without caller-owned tools and feeds results back to the model; any OpenAI-compatible model can drive browser/system automation through a plain chat client
-- `proxy/tool-registry.js` replaced by `proxy/smart-executor.js`
-- **Retired model migration** — stale NVIDIA model names are mapped to the current default and reported via `x-danavam-model` / `x-danavam-model-replaced`
-- **Faster startup** — capability detection checks installed browser binaries instead of launching three browsers, concurrent `/health` polls share one scan, and health answers within a short grace period even when `claude --version` is slow on a cold Windows start
-- **Windows shell support** — common Unix commands (`ls`, `cat`, `pwd`, `rm`, `grep`, `head`, `tail`, `&&`) are translated to PowerShell; `system.*` tools no longer fall back to Playwright/Claude
-- **Executor test suite** — `test/executor.test.js` (20 tests) locks the 15-tool contract, name mapping, Windows translation and file round-trips
-
-### 🐛 Fixed
-
-- **NVIDIA tool schema rejection** — tools are now sent as `{type:"function", function:{…}}`; the flat Anthropic shape failed with ``missing field `type` ``
-- **Provider-safe tool names** — dots and other invalid characters are sanitized (`browser.navigate` → `browser_navigate`) at the provider boundary and mapped back before execution and in responses, fixing NVIDIA's "invalid name" error
-- **Replayed tool names** — assistant history is sanitized consistently, so client tools with dots still match their definitions on later turns
-- **Tool-result images** — binary blocks are summarized as `[image: type]` instead of dumping base64 into the context window; accompanying text is preserved
-- **`max_tokens` stop reason** — provider `finish_reason: "length"` now maps to Anthropic `max_tokens`
-- **NVIDIA default model** — replaced the retired `meta/llama-3.1-405b-instruct` with `nvidia/nemotron-3.5-lightning-30b-a3b` (the old default returned 404 on the free tier)
-- **Live model discovery** — `/v1/models` now queries the provider and caches results, with an offline fallback; stale hardcoded NVIDIA models were removed
-- **Composite tool names** — `composite.search_and_click`, `composite.fill_form`, `composite.scrape`, `composite.login` are no longer mangled into `composite.search.and.click` etc.
-- **Browser MCP permission stall** — Danavam mode now pre-approves the local `browse` MCP server, so opening a page no longer stops on a tool permission or auto-mode classifier error
-- **Startup health timeout** — `/health` no longer waits indefinitely for `claude --version`; a slow or lingering version probe cannot make the proxy look offline
-- **Canonical tool diagnostics** — `x-danavam-tools` reports the built-in tool that actually ran (for example `system.exec`) instead of the model's alias (`bash`)
-- **Chalk ESM import** in the executor — compaction crashed with `chalk.yellow is not a function`
-- **Tool ordering during compaction** — tool call/result pairs are no longer separated, and system prompts are always preserved
-- **Test port collision** — `test/proxy.test.js` now uses ports 18085/18086 so it can run in parallel with `test/integration.test.js` (18083/18084)
-- **Stale mock tool call** — integration tool-loop mock now returns a final answer after the tool result
-- **Proxy test cleanup** — servers and temp keys are always closed, preventing hung test runs
-- **Inquirer v14 prompts** — replaced the removed `list` prompt type with `select`, fixing the setup wizard's `UnknownPromptTypeError`
-- **BOM-safe settings** — Claude/JSON config files saved with a UTF‑8 BOM are now parsed correctly
-- **Normal Claude restored** — Danavam no longer writes proxy variables into `~/.claude/settings.json`; legacy values are removed by `danavam claude off` without touching hooks or plugins
-
----
-
-**Note**: This project follows [Semantic Versioning](https://semver.org/).
+- Commands and everything they start are cleaned up on finish, timeout, task
+  end or proxy exit.
+- The proxy releases its conversation lock when a client disconnects, so later
+  requests do not hang.
+- Windows `&&` works correctly, and long commands no longer hit the `cmd.exe`
+  line limit.
+- A reply cut off by `max_tokens` keeps `stop_reason: "max_tokens"` and drops
+  half-written tool calls instead of returning broken `tool_use` blocks.
+- Provider errors are mapped to Anthropic error types; a disconnected client
+  aborts the upstream request.
+- Context compaction keeps tool calls and their results together, preserves the
+  system prompt and recent turns, and keeps the start and end of long results.
+- The full test suite covers proxy conversion and streaming, tools, security,
+  the CLI, approvals, task recovery, the Command Center, browser QA and
+  existing-browser attach.

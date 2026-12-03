@@ -27,10 +27,15 @@ const EXPECTED_TOOLS = [
   'browser.select',
   'browser.tabs',
   'browser.close',
+  'browser.console',
+  'browser.network',
+  'browser.viewport',
   'system.exec',
+  'system.process',
   'system.info',
   'system.read',
   'system.write',
+  'system.edit',
   'system.list',
   'composite.search_and_click',
   'composite.fill_form',
@@ -51,7 +56,7 @@ after(async () => {
 });
 
 describe('Tool contract', () => {
-  it('advertises exactly the 21 documented tools', () => {
+  it('advertises exactly the 26 documented tools', () => {
     const names = executor.getFunctionDefinitions().map(tool => tool.name).sort();
     assert.deepStrictEqual(names, [...EXPECTED_TOOLS].sort());
   });
@@ -135,7 +140,10 @@ describe('Unix → PowerShell translation', { skip: process.platform !== 'win32'
     ['which node', /^\(Get-Command node\)\.Source$/],
     ['head -n 3 package.json', /^Get-Content package\.json -TotalCount 3$/],
     ['tail -n 2 package.json', /^Get-Content package\.json -Tail 2$/],
-    ['echo a && echo b', /^echo a; echo b$/],
+    ['echo a && echo b', /^echo a; if \(\$\?\) \{ echo b \}$/],
+    ['ls && pwd', /^Get-ChildItem; if \(\$\?\) \{ Get-Location \}$/],
+    ['echo a && echo b && echo c', /^echo a; if \(\$\?\) \{ echo b; if \(\$\?\) \{ echo c \} \}$/],
+    ['node -e "a && b"', /^node -e "a && b"$/],
     ['grep "name" package.json', /^Select-String -Pattern "name" -Path package\.json$/]
   ];
 

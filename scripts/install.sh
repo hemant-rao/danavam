@@ -18,7 +18,7 @@ print_banner() {
     echo -e "${CYAN}${BOLD}"
     echo "╔═════════════════════════════════════════════════════════╗"
     echo "║               Danavam Universal Installer                 ║"
-    echo "║              One Danavam. Infinite Execution.             ║"
+    echo "║            One Danavam. Infinite Execution.             ║"
     echo "╚═════════════════════════════════════════════════════════╝"
     echo -e "${NC}"
 }

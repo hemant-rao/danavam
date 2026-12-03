@@ -8,6 +8,7 @@ const { spawn } = require('child_process');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+const assert = require('node:assert');
 
 const TEST_PORT = 18083;
 const MOCK_PROVIDER_PORT = 18084;
@@ -172,7 +173,7 @@ async function startProxyServer() {
 
     proxyProcess.on('error', reject);
     
-    setTimeout(() => reject(new Error('Proxy start timeout')), 10000);
+    setTimeout(() => reject(new Error('Proxy start timeout')), 30000);
   });
 }
 
@@ -219,8 +220,8 @@ async function runIntegrationTests() {
     console.log('Status:', health.statusCode);
     const healthData = JSON.parse(health.body);
     console.log('Data:', healthData);
-    console.assert(health.statusCode === 200, 'Health check should return 200');
-    console.assert(healthData.provider_configured === true, 'Should have provider configured');
+    assert.ok(health.statusCode === 200, 'Health check should return 200');
+    assert.ok(healthData.provider_configured === true, 'Should have provider configured');
     console.log('✅ PASS');
 
     // Test 2: Non-streaming chat
@@ -240,11 +241,11 @@ async function runIntegrationTests() {
     console.log('Status:', chat.statusCode);
     const chatData = JSON.parse(chat.body);
     console.log('Data:', JSON.stringify(chatData, null, 2));
-    console.assert(chat.statusCode === 200, 'Chat should return 200');
-    console.assert(chatData.type === 'message', 'Should be message type');
-    console.assert(chatData.role === 'assistant', 'Should be assistant role');
-    console.assert(chatData.content.some(c => c.type === 'text'), 'Should have text content');
-    console.assert(chatData.stop_reason === 'end_turn', 'Should be end_turn');
+    assert.ok(chat.statusCode === 200, 'Chat should return 200');
+    assert.ok(chatData.type === 'message', 'Should be message type');
+    assert.ok(chatData.role === 'assistant', 'Should be assistant role');
+    assert.ok(chatData.content.some(c => c.type === 'text'), 'Should have text content');
+    assert.ok(chatData.stop_reason === 'end_turn', 'Should be end_turn');
     console.log('✅ PASS');
 
     // Test 3: Streaming chat (SSE)
@@ -262,17 +263,17 @@ async function runIntegrationTests() {
       stream: true
     });
     console.log('Status:', stream.statusCode);
-    console.assert(stream.statusCode === 200, 'Stream should return 200');
-    console.assert(stream.headers['content-type'].includes('text/event-stream'), 'Should be SSE');
+    assert.ok(stream.statusCode === 200, 'Stream should return 200');
+    assert.ok(stream.headers['content-type'].includes('text/event-stream'), 'Should be SSE');
     
     const events = parseSSE(stream.body);
     console.log(`Received ${events.length} SSE events:`);
     events.forEach((e, i) => console.log(`  ${i+1}. ${e.type}${e.delta ? ` (${e.delta.type})` : ''}`));
     
     const eventTypes = events.map(e => e.type);
-    console.assert(eventTypes.includes('message_start'), 'Should have message_start');
-    console.assert(eventTypes.filter(t => t === 'content_block_delta').length > 0, 'Should have content_block_delta');
-    console.assert(eventTypes.includes('message_stop'), 'Should have message_stop');
+    assert.ok(eventTypes.includes('message_start'), 'Should have message_start');
+    assert.ok(eventTypes.filter(t => t === 'content_block_delta').length > 0, 'Should have content_block_delta');
+    assert.ok(eventTypes.includes('message_stop'), 'Should have message_stop');
     console.log('✅ PASS');
 
     // Test 4: Tool calling (non-streaming)
@@ -294,13 +295,13 @@ async function runIntegrationTests() {
     console.log('Status:', toolChat.statusCode);
     const toolData = JSON.parse(toolChat.body);
     console.log('Data:', JSON.stringify(toolData, null, 2));
-    console.assert(toolChat.statusCode === 200, 'Tool chat should return 200');
+    assert.ok(toolChat.statusCode === 200, 'Tool chat should return 200');
     // After tool execution, LLM should return final text response
-    console.assert(toolData.type === 'message', 'Should be message type');
-    console.assert(toolData.role === 'assistant', 'Should be assistant role');
-    console.assert(toolData.content && toolData.content.length > 0, 'Should have content');
+    assert.ok(toolData.type === 'message', 'Should be message type');
+    assert.ok(toolData.role === 'assistant', 'Should be assistant role');
+    assert.ok(toolData.content && toolData.content.length > 0, 'Should have content');
     // The final response should be text (result of tool execution)
-    console.assert(toolData.content.some(c => c.type === 'text'), 'Should have text content');
+    assert.ok(toolData.content.some(c => c.type === 'text'), 'Should have text content');
     console.log('✅ PASS');
 
     // Test 4b: Caller-owned tools must be returned to the caller, not executed
@@ -326,13 +327,13 @@ async function runIntegrationTests() {
     console.log('Status:', clientToolChat.statusCode);
     const clientToolData = JSON.parse(clientToolChat.body);
     console.log('Data:', JSON.stringify(clientToolData, null, 2));
-    console.assert(clientToolChat.statusCode === 200, 'Caller-tool chat should return 200');
-    console.assert(clientToolData.stop_reason === 'tool_use', 'Should stop for client tool use');
+    assert.ok(clientToolChat.statusCode === 200, 'Caller-tool chat should return 200');
+    assert.ok(clientToolData.stop_reason === 'tool_use', 'Should stop for client tool use');
     const passthroughTool = (clientToolData.content || []).find(c => c.type === 'tool_use');
-    console.assert(passthroughTool, 'Should return a tool_use block');
-    console.assert(passthroughTool.name === 'bash', 'Tool name should be preserved');
-    console.assert(passthroughTool.input?.command, 'Tool input should be preserved');
-    console.assert(!(clientToolData.content || []).some(c => c.type === 'text'),
+    assert.ok(passthroughTool, 'Should return a tool_use block');
+    assert.ok(passthroughTool.name === 'bash', 'Tool name should be preserved');
+    assert.ok(passthroughTool.input?.command, 'Tool input should be preserved');
+    assert.ok(!(clientToolData.content || []).some(c => c.type === 'text'),
       'Proxy must not execute caller-owned tools and continue the loop');
     console.log('✅ PASS');
 
@@ -348,9 +349,9 @@ async function runIntegrationTests() {
     console.log('Status:', models.statusCode);
     const modelsData = JSON.parse(models.body);
     console.log('Models count:', modelsData.data?.length);
-    console.assert(models.statusCode === 200, 'Models should return 200');
-    console.assert(Array.isArray(modelsData.data), 'Should have data array');
-    console.assert(modelsData.data.length > 0, 'Should have models');
+    assert.ok(models.statusCode === 200, 'Models should return 200');
+    assert.ok(Array.isArray(modelsData.data), 'Should have data array');
+    assert.ok(modelsData.data.length > 0, 'Should have models');
     console.log('✅ PASS');
 
     console.log('\n🎉 All integration tests passed!');

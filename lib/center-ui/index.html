@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Danavam Command Center</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="logo">◆</span> Danavam <span class="muted">Command Center</span></div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-view="tasks" role="tab">Tasks</button>
+      <button class="tab" data-view="approvals" role="tab">Approvals <span id="approvalCount" class="pill hidden">0</span></button>
+      <button class="tab" data-view="schedules" role="tab">Schedules</button>
+      <button class="tab" data-view="new" role="tab">New task</button>
+    </nav>
+    <div id="conn" class="conn">connecting…</div>
+  </header>
+
+  <div id="tokenGate" class="gate hidden">
+    <h2>Access token needed</h2>
+    <p>Open the link printed by <code>danavam center</code> (it carries a private token after <code>#token=</code>).</p>
+  </div>
+
+  <main id="app">
+    <section id="view-tasks" class="view">
+      <aside class="list">
+        <div class="filters">
+          <input id="search" type="search" placeholder="Search tasks" aria-label="Search tasks">
+          <select id="stateFilter" aria-label="Filter by state">
+            <option value="">All states</option>
+            <option value="RUNNING,VERIFYING,PLANNING,RECOVERING,APPROVAL_REQUIRED">Active</option>
+            <option value="APPROVAL_REQUIRED">Needs approval</option>
+            <option value="PAUSED">Paused</option>
+            <option value="COMPLETED">Completed</option>
+            <option value="FAILED">Failed</option>
+            <option value="CANCELLED">Cancelled</option>
+          </select>
+        </div>
+        <ul id="taskList" class="tasks"></ul>
+      </aside>
+      <article id="detail" class="detail">
+        <div class="empty">Select a task to see its timeline, evidence and report.</div>
+      </article>
+    </section>
+
+    <section id="view-approvals" class="view hidden">
+      <h2>Pending approvals</h2>
+      <p class="muted">Deletes, pushes, publishing, deploys, destructive database commands, credential and security changes wait here until you decide. Approving asks twice.</p>
+      <div id="approvalList" class="cards"></div>
+    </section>
+
+    <section id="view-schedules" class="view hidden">
+      <h2>Schedules</h2>
+      <p class="muted" id="scheduleNote"></p>
+      <div id="scheduleList" class="cards"></div>
+    </section>
+
+    <section id="view-new" class="view hidden">
+      <h2>Start a task</h2>
+      <form id="newTask" class="form">
+        <label>Objective<textarea id="objective" rows="4" required placeholder="e.g. Add a dark-mode toggle to the settings page and test it"></textarea></label>
+        <label>Project folder (absolute path)<input id="workingDir" required placeholder="C:\projects\my-app"></label>
+        <div class="row">
+          <label>Effort
+            <select id="effort"><option value="low">low</option><option value="medium" selected>medium</option><option value="high">high</option></select>
+          </label>
+          <label class="check"><input id="approvePlan" type="checkbox"> Approve the plan before changes</label>
+          <label class="check"><input id="autoApprove" type="checkbox"> Auto-approve risky actions (recorded, not asked)</label>
+          <label>Browser QA
+            <select id="browser"><option value="">auto</option><option value="true">required</option><option value="false">off</option></select>
+          </label>
+        </div>
+        <button type="submit" class="primary">Start task</button>
+        <p id="newResult" class="muted"></p>
+      </form>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

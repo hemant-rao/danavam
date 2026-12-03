@@ -4,6 +4,10 @@ Thanks for helping make AI tooling easier to configure. This project handles
 API keys and can execute shell/browser automation, so changes are held to a
 high bar for security and test coverage.
 
+New here, or using an AI agent? Read [AGENTS.md](./AGENTS.md) and
+[docs/AI-READING-MAP.md](./docs/AI-READING-MAP.md) first. They show the file
+map, the main flows and the shortest reading path.
+
 ## Development setup
 
 ```bash
@@ -33,8 +37,22 @@ Live provider tests are optional and need real credentials. Never commit keys,
 
 ## What to change
 
-- **Executor tools** — keep the advertised contract at 21 tools unless the docs,
-  tests and CLI help are updated together. `test/executor.test.js` locks this.
+- **Executor tools** — keep the advertised contract at **26 tools** unless the docs,
+  tests and CLI help are updated together. `test/executor.test.js` and
+  `test/lifecycle.test.js` lock this, and every tool needs an entry in
+  `lib/tool-registry.js` (permissions, risk, idempotency, timeout).
+- **Approvals** — every action in `lib/approvals.js` `CATEGORIES` must keep
+  needing approval in the executor itself (not only in prompts or the CLI).
+  Unattended runs fail closed. The explicit `auto` policy may approve, but it
+  must record `decidedBy: auto-approve` and must never become the default.
+  Add a classification test for every new rule, and test only with commands
+  that are harmless if a guard fails.
+- **Autonomous tasks** — the pipeline must never report a step it did not run:
+  COMPLETED requires passing validation and met acceptance criteria; visual
+  checks are "NOT performed" without an image-capable model. Task files are
+  written atomically, events are redacted, and a non-idempotent tool call
+  that was cut off by a crash is never replayed. `test/orchestrator.test.js`
+  runs the whole pipeline with a scripted model (`test/helpers/`).
 - **Security defaults** — do not weaken the `workingDir` sandbox, the
   catastrophic-command guard, Host/Origin checks, or the config `0600` write.
   Add a regression test for every hardening fix.
@@ -45,7 +63,12 @@ Live provider tests are optional and need real credentials. Never commit keys,
 - **Streaming** — preserve Anthropic event ordering: `message_start`,
   `content_block_start`, deltas, `content_block_stop`, `message_delta`,
   `message_stop`.
-- **Docs** — update `README.md` and `CHANGELOG.md` for user-visible changes.
+- **Docs (required for every change)** — update `README.md` with anything a
+  user or an AI reading the package can notice, and add a dated line to
+  `MEMORY.md` saying what changed, why and where to look. Update
+  `docs/AI-READING-MAP.md` when the file map, a flow or a symbol changes, and
+  `CHANGELOG.md` for user-visible changes. A pull request is not complete
+  without them. See [AGENTS.md](./AGENTS.md).
 
 ## Pull requests
 

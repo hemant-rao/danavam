@@ -27,12 +27,35 @@ const TEXT = {
   ok2: 'Yes, delete'
 };
 
+// The same red two-step dialog asks before other actions that need approval
+// (git push, publish, deploy, credential or security changes, payments).
+function actionText(label) {
+  return {
+    title1: 'Danavam wants approval',
+    question1: `An AI tool wants to: ${String(label || 'run a risky action').slice(0, 120)}. Allow it?`,
+    ok1: 'Allow',
+    title2: 'FINAL WARNING',
+    question2: 'This may change systems, accounts or data beyond this folder and may not be reversible. Are you absolutely sure?',
+    ok2: 'Yes, allow'
+  };
+}
+
 // WinForms dialog with a red header. It reads its data from DANAVAM_CONFIRM_JSON.
+// PowerShell runs without a console window (windowsHide); see Show-Visible.
 const WINDOWS_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
+# The process has no console window (windowsHide), so Windows also hides the
+# first window it shows. Each dialog shows itself again with ShowWindow,
+# called through WinForms' own native methods (no C# compilation needed).
+$native = [Windows.Forms.Form].Assembly.GetType('System.Windows.Forms.SafeNativeMethods')
+$showWindow = $native.GetMethod('ShowWindow', [Reflection.BindingFlags]'NonPublic,Public,Static')
+function Show-Visible($f) {
+  try { [void]$showWindow.Invoke($null, @([Runtime.InteropServices.HandleRef]::new($f, $f.Handle), 5)) } catch {}
+}
 $info = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:DANAVAM_CONFIRM_JSON)) | ConvertFrom-Json
 $warn = [string][char]0x26A0
 $red = [Drawing.Color]::FromArgb(196, 30, 30)
@@ -104,7 +127,7 @@ function Show-Step([int]$step, [string]$headline, [string]$question, [string]$ok
   [void]$form.Controls.Add($cancel)
   [void]$form.Controls.Add($ok)
   [void]$form.Controls.Add($bar)
-  $form.Add_Shown({ $form.Activate(); [void]$cancel.Focus() })
+  $form.Add_Shown({ Show-Visible $form; $form.Activate(); [void]$cancel.Focus() })
 
   $timer = New-Object Windows.Forms.Timer
   $timer.Interval = [int]$info.timeoutMs
@@ -138,7 +161,8 @@ function run(bin, args, options, totalTimeoutMs) {
   return new Promise(resolve => {
     let child;
     try {
-      child = spawn(bin, args, { ...options, stdio: 'ignore', windowsHide: false });
+      // No console window. On Windows the dialog makes itself visible (Show-Visible).
+      child = spawn(bin, args, { ...options, stdio: 'ignore', windowsHide: true });
     } catch {
       resolve(false);
       return;
@@ -162,6 +186,19 @@ const escapePango = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').
  * @param {{command: string, cwd?: string, timeoutMs?: number}} info
  */
 async function confirmDeleteTwice(info = {}) {
+  return confirmTwice(info, TEXT);
+}
+
+/**
+ * Two-step approval for a non-delete action (see actionText). Resolves true
+ * only if the user clicked the red button in both dialogs.
+ * @param {{command: string, cwd?: string, label?: string, timeoutMs?: number}} info
+ */
+async function confirmActionTwice(info = {}) {
+  return confirmTwice(info, actionText(info.label));
+}
+
+async function confirmTwice(info, TEXT) {
   const command = String(info.command || '').slice(0, 4000);
   const cwd = String(info.cwd || '');
   const timeoutMs = Math.min(Math.max(Number(info.timeoutMs) || STEP_TIMEOUT_MS, 1000), 600000);
@@ -203,4 +240,4 @@ async function confirmDeleteTwice(info = {}) {
   return false;
 }
 
-module.exports = { confirmDeleteTwice, WINDOWS_SCRIPT, TEXT };
+module.exports = { confirmDeleteTwice, confirmActionTwice, actionText, WINDOWS_SCRIPT, TEXT };
