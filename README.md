@@ -1,9 +1,9 @@
 # Danavam 🔥
 
-[![npm version](https://img.shields.io/npm/v/danavam.svg?style=for-the-badge)](https://www.npmjs.com/package/danavam)
-[![npm total downloads](https://img.shields.io/npm/dt/danavam.svg?style=for-the-badge)](https://www.npmjs.com/package/danavam)
-[![license: MIT](https://img.shields.io/npm/l/danavam.svg?style=for-the-badge)](./LICENSE)
-[![node >= 22.13](https://img.shields.io/node/v/danavam.svg?style=for-the-badge)](https://nodejs.org)
+[![version](https://img.shields.io/badge/version-1.0.0-blue?style=for-the-badge)](https://github.com/hemant-rao/danavam/releases)
+[![GitHub stars](https://img.shields.io/github/stars/hemant-rao/danavam?style=for-the-badge&logo=github&color=444)](https://github.com/hemant-rao/danavam)
+[![license: MIT](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](./LICENSE)
+[![node >= 22.13](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen?style=for-the-badge&logo=node.js)](https://nodejs.org)
 
 **One Danavam. Infinite Execution.**
 
