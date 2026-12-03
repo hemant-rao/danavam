@@ -1094,7 +1094,7 @@ npm install -g ./danavam-1.0.0.tgz
 danavam --version        # must print 1.0.0
 ```
 
-`prepublishOnly` reruns the tests and the production audit. See [PUBLISHING.md](./PUBLISHING.md) and [CHANGELOG.md](./CHANGELOG.md).
+`prepublishOnly` reruns the tests and the production audit. CI runs the full suite, `npm audit --omit=dev` and `npm pack --dry-run` on Node 22 and 24 for Linux, macOS and Windows (`.github/workflows/ci.yml`). See [PUBLISHING.md](./PUBLISHING.md) and [CHANGELOG.md](./CHANGELOG.md).
 
 For AI agents and new developers, start with [AGENTS.md](./AGENTS.md) and [docs/AI-READING-MAP.md](./docs/AI-READING-MAP.md). They explain the code map, the flows and the shortest reading path. Both files ship with the npm package, so an AI assistant installed next to Danavam can read them.
 
