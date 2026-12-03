@@ -192,8 +192,9 @@ describe('Executor hardening', () => {
     );
     const sub = path.join(workDir, 'sub');
     fs.mkdirSync(sub, { recursive: true });
-    const ok = await executor.execute('system.exec', { command: 'node -e "process.stdout.write(process.cwd())"', cwd: 'sub' }, { sessionId: 't' });
-    assert.strictEqual(fs.realpathSync(ok.stdout.trim()), fs.realpathSync(sub));
+    fs.writeFileSync(path.join(sub, 'cwd-marker.txt'), 'inside-sub');
+    const ok = await executor.execute('system.exec', { command: `node -e "process.stdout.write(require('fs').readFileSync('cwd-marker.txt','utf8'))"`, cwd: 'sub' }, { sessionId: 't' });
+    assert.strictEqual(ok.stdout.trim(), 'inside-sub');
   });
 
   it('passes the Claude Code prompt on stdin, never on the command line', () => {

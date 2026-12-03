@@ -125,7 +125,7 @@ describe('task store and state machine', () => {
     const t = tasks.create({ objective: 'artifacts', workingDir: project });
     t.writeArtifact('logs/a.log', 'ok');
     assert.ok(fs.existsSync(t.artifactPath('logs/a.log')));
-    for (const bad of ['../task.json', '..\\task.json', '/etc/passwd', 'C:\\x', 'a/../../b']) {
+    for (const bad of ['../task.json', '..\\task.json', '/etc/passwd', path.resolve('/', 'x'), 'a/../../b']) {
       assert.throws(() => t.artifactPath(bad), /Invalid artifact/, bad);
     }
   });

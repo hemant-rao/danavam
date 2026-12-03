@@ -95,7 +95,9 @@ describe('Shell execution', () => {
 
   it('applies the working directory to shell commands', async () => {
     const result = await executor._safeExec({ command: 'pwd' });
-    assert.ok(result.stdout.includes(sandboxDir), `Expected ${sandboxDir} in: ${result.stdout}`);
+    const output = result.stdout.toLowerCase();
+    const expected = [sandboxDir, fs.realpathSync.native(sandboxDir)].map(p => p.toLowerCase());
+    assert.ok(expected.some(p => output.includes(p)), `Expected ${sandboxDir} in: ${result.stdout}`);
   });
 
   it('rejects an empty command', async () => {
