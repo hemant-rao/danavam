@@ -19,7 +19,7 @@
   "dependencies": {
     "chalk": "^5.3.0",
     "commander": "^12.0.0",
-    "express": "^4.22.3",
+    "express": "^5.3.0",
     "inquirer": "^14.3.1",
     "ora": "^8.0.1",
     "playwright": "^1.65.1"
