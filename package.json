@@ -1,6 +1,6 @@
 {
   "name": "danavam",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "One command connects Claude Code, Aider, Cursor and Continue to any AI provider (NVIDIA NIM and Groq free tiers, OpenAI, OpenRouter, Anthropic) — with a secure local proxy that lets the AI drive a real browser and your shell.",
   "main": "proxy/server.js",
   "bin": {
@@ -9,10 +9,13 @@
   "scripts": {
     "start": "node proxy/server.js",
     "test": "node --test test/*.test.js",
+    "test:fast": "node --test test/attach.test.js test/features.test.js test/provider-health.test.js test/context.test.js test/cli.test.js test/team.test.js test/auto-team.test.js test/platform.test.js test/experience.test.js test/security.test.js test/sse-format.test.js test/proxy.test.js test/center.test.js test/chat.test.js test/center-chat.test.js test/browser-mcp.test.js test/executor.test.js test/conversion.test.js test/overlay.test.js test/lifecycle.test.js test/run-control.test.js test/discovery.test.js test/validation.test.js test/report.test.js test/hints.test.js test/keys.test.js test/atomic-store.test.js test/process-utils.test.js test/progress.test.js test/autostart.test.js",
+    "test:slow": "node -e \"process.env.DANAVAM_SLOW_TESTS='1'; require('node:child_process').spawnSync('node', ['--test', 'test/browser-qa.test.js', 'test/attach-slow.test.js', 'test/integration.test.js', 'test/orchestrator.test.js'], { stdio: 'inherit' })\"",
     "test:security": "node --test test/security.test.js",
     "test:executor": "node --test test/executor.test.js",
     "test:proxy": "node --test test/proxy.test.js test/integration.test.js",
     "selftest": "node bin/cli.js selftest",
+    "link": "npm link",
     "audit": "npm audit --omit=dev",
     "prepublishOnly": "npm test && npm audit --omit=dev"
   },

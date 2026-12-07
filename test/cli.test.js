@@ -44,7 +44,8 @@ before(() => {
     DANAVAM_SKIP_LAUNCHER: '1',
     DANAVAM_API_KEY: '',
     FORCE_COLOR: '0',
-    NO_COLOR: '1'
+    NO_COLOR: '1',
+    NODE_TEST_CONTEXT: '1'
   };
 });
 
@@ -98,6 +99,17 @@ describe('CLI input validation', () => {
     const { code, out } = danavam(['keys', 'delete', 'foo:bar']);
     assert.strictEqual(code, 1);
     assert.match(out, /tool>:<provider/);
+  });
+
+  it('accepts the keyless Ollama provider for a team run', () => {
+    // Ollama has no public apiUrl, but teams support it. Point it at a closed
+    // port so the test never needs a running daemon.
+    const { out } = danavam(
+      ['team', 'run', 'review', '--task', 'review this file', '--provider', 'ollama'],
+      { OLLAMA_API_URL: 'http://127.0.0.1:9/v1/chat/completions' }
+    );
+    assert.doesNotMatch(out, /Teams can use:/);
+    assert.match(out, /Provider: ollama/);
   });
 
   it('never resolves team names outside the teams folder', () => {
@@ -181,8 +193,11 @@ describe('Executor hardening', () => {
 
   it('accepts web URLs and adds https:// to bare hosts', () => {
     assert.strictEqual(executor._checkUrl('example.com'), 'https://example.com/');
-    assert.strictEqual(executor._checkUrl('http://127.0.0.1:8080/x'), 'http://127.0.0.1:8080/x');
-    assert.match(executor._checkUrl('about:blank'), /^about:blank/);
+    // 127.0.0.1 needs allowLocalhost config
+    const SmartExecutor = require('../proxy/smart-executor');
+    const e = new SmartExecutor({ workingDir: workDir, allowLocalhost: true, headless: true });
+    assert.strictEqual(e._checkUrl('http://127.0.0.1:8080/x'), 'http://127.0.0.1:8080/x');
+    assert.match(e._checkUrl('about:blank'), /^about:blank/);
   });
 
   it('keeps system.exec cwd inside the working directory', async () => {
@@ -244,6 +259,45 @@ describe('Claude auto-approve', () => {
       assert.strictEqual(mode.autoApprove, false);
     } finally {
       try { fs.rmSync(autoHome, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  it('writes the browser MCP server for terminal Claude', () => {
+    const result = danavam(['claude', 'anthropic', 'sk-ant-test-123456']);
+    assert.strictEqual(result.code, 0, result.out);
+    const file = path.join(home, '.danavam', 'browser-mcp.json');
+    assert.ok(fs.existsSync(file), 'browser MCP config is written');
+    const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const server = config.mcpServers['danavam-browser'];
+    assert.ok(server, 'danavam-browser server is present');
+    assert.strictEqual(server.command, process.execPath);
+    assert.ok(server.args[0].endsWith(path.join('lib', 'browser-mcp.js')));
+    assert.strictEqual(server.env.DANAVAM_HOME, path.join(home, '.danavam'));
+    const settings = JSON.parse(fs.readFileSync(path.join(home, '.danavam', 'claude-settings.json'), 'utf8'));
+    assert.ok(settings.permissions.allow.includes('mcp__danavam-browser__*'), 'browser tools are pre-approved');
+  });
+
+  it('clears a non-Claude model from normal Claude settings on claude off', () => {
+    const offHome = fs.mkdtempSync(path.join(os.tmpdir(), 'danavam-claude-off-'));
+    const claudeDir = path.join(offHome, '.claude');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.writeFileSync(path.join(claudeDir, 'settings.json'), JSON.stringify({
+      model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:8083',
+        ANTHROPIC_AUTH_TOKEN: 'proxy-token',
+        ANTHROPIC_MODEL: 'nvidia/nemotron-3.5-lightning-30b-a3b'
+      }
+    }, null, 2));
+    try {
+      const result = danavam(['claude', 'off'], { HOME: offHome, USERPROFILE: offHome });
+      assert.strictEqual(result.code, 0, result.out);
+      assert.match(result.out, /Removed Danavam settings/i);
+      const settings = JSON.parse(fs.readFileSync(path.join(claudeDir, 'settings.json'), 'utf8'));
+      assert.strictEqual(settings.model, undefined, 'the foreign model is removed');
+      assert.strictEqual(settings.env, undefined, 'the proxy env is removed');
+    } finally {
+      try { fs.rmSync(offHome, { recursive: true, force: true }); } catch {}
     }
   });
 

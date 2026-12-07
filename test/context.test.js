@@ -51,7 +51,8 @@ describe('Context Window Manager', () => {
     const lastUser = [...out].reverse().find(m => m.role === 'user');
     assert.ok(lastUser, 'should keep at least one user turn');
     assert.match(lastUser.content, /task 11/);
-    assert.ok(out[0].content.includes('[CONTEXT COMPACTED]'), 'notice should be first');
+    // Compaction notices are internal - they should NOT be sent to the provider
+    assert.ok(!out.some(m => m.content?.includes('[CONTEXT COMPACTED]')), 'compaction notice should be stripped');
   });
 
   it('never separates a tool call from its tool result', () => {

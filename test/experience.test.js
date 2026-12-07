@@ -114,7 +114,8 @@ describe('Experience journal', () => {
         DANAVAM_EXPERIENCE: '1',
         DANAVAM_API_KEY: '',
         FORCE_COLOR: '0',
-        NO_COLOR: '1'
+        NO_COLOR: '1',
+        NODE_TEST_CONTEXT: '1'
       }
     });
 

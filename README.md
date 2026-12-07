@@ -57,6 +57,7 @@ Nothing leaves your computer except the conversation you send to the provider yo
 |---|---|---|
 | Give one task and get an answer | `danavam ask "..."` | The AI uses tools and returns the result. |
 | Work back and forth | `danavam chat` | The conversation and browser stay open between messages. |
+| Work in a browser with Claude Code | `danavam center` → **Chat** | The installed Claude Code CLI works in the folder you pick. |
 | Keep using Claude Code, but with another model | `claude danavam` | Claude Code runs through Danavam; normal `claude` is untouched. |
 | Hand over a whole change | `danavam task run "..."` | A team plans, codes, tests, reviews and reports. |
 
@@ -84,7 +85,7 @@ Both commands install the same `1.0.0` build.
 danavam setup
 ```
 
-It asks for your provider and API key. NVIDIA NIM and Groq are free: get a key at [build.nvidia.com](https://build.nvidia.com/settings/api-keys) or [console.groq.com](https://console.groq.com/keys). When the key page opens, sign in, create a key and press **Copy**. Danavam reads it from your clipboard and saves it, so you do not paste anything. Then it automatically:
+It asks for your provider and API key. NVIDIA NIM, Groq, Google AI Studio, and Cloudflare Workers AI are free: get a key at [build.nvidia.com](https://build.nvidia.com/settings/api-keys), [console.groq.com](https://console.groq.com/keys), [aistudio.google.com](https://aistudio.google.com/apikey), or [dash.cloudflare.com](https://dash.cloudflare.com/profile/api-tokens). When the key page opens, sign in, create a key and press **Copy**. Danavam reads it from your clipboard and saves it, so you do not paste anything. Then it automatically:
 
 1. checks your system,
 2. verifies the key with the provider,
@@ -168,7 +169,7 @@ This is the first public release. Everything below ships in it.
 | Area | What you get |
 |---|---|
 | **One-command setup** | System check, key verification, Chromium, Claude Code mode, proxy, optional autostart and a self-test. |
-| **Providers** | NVIDIA NIM, Groq (free tiers), OpenAI, OpenRouter, Anthropic and local Ollama. |
+| **Providers** | NVIDIA NIM, Groq, Google AI Studio, Cloudflare Workers AI (free tiers), OpenAI, OpenRouter, Anthropic and local Ollama. |
 | **Everyday AI** | `danavam ask` for one task, `danavam chat` for a session with live command hints. |
 | **Free-model manager** | `danavam free` shows every free model, its limits and what is left; usage warnings and an automatic waterfall keep work going. |
 | **Large code** | Model-aware context windows, tool-schema counting, automatic compaction and a retry when a prompt is too long. |
@@ -204,6 +205,7 @@ This is the first public release. Everything below ships in it.
   - [Learning from real use](#learning-from-real-use-danavam-improve)
   - [Approvals](#approvals)
   - [Command Center](#command-center)
+    - [Chat tab (real Claude Code in the browser)](#chat-tab-real-claude-code-in-the-browser)
   - [Browser QA on its own](#browser-qa-on-its-own)
   - [Schedules](#schedules)
 - [Command reference](#command-reference)
@@ -295,6 +297,8 @@ Danavam chat · nvidia/nemotron-… · C:\Users\you\project
 | `/effort [low\|medium\|high]` | How hard the model works: answer length and checking |
 | `/usage` or `/free` | Free models, today's limits and what is left |
 | `/tips` | Show every hint again |
+| `/context` | Show context window usage, compaction count, and strategy |
+| `/compact [type]` | Manually compact context: `smart`, `summarize`, `mask`, `trim`, `keep` |
 | `/close` | Closes the browser and background commands; the conversation continues |
 | `/clear` | New conversation; closes the browser and background commands |
 | `/help` | Lists the commands and the current settings |
@@ -343,11 +347,11 @@ Danavam **never takes over** your normal `claude` command. The two modes live si
 | `claude danavam` | **Danavam mode** — Claude Code through Danavam (NVIDIA, Groq, OpenAI, OpenRouter…) |
 | `claude-danavam` | Same as `claude danavam`, for `cmd.exe` and shells without the PowerShell profile |
 | `danavam launch claude` | Same as `claude danavam`, in any terminal on any OS |
-| `danavam claude off` | Removes Danavam mode; `claude` is guaranteed normal again |
+| `danavam claude off` | Removes Danavam mode; `claude` is guaranteed normal again. Also clears a non-Claude model left in `~/.claude/settings.json` |
 
 On Windows, setup adds a small `claude danavam` wrapper to your PowerShell profile — open a new PowerShell window once (or run `. $PROFILE.CurrentUserAllHosts`). On macOS/Linux use `danavam launch claude`.
 
-Danavam mode stores its settings in `~/.danavam/claude-settings.json`; your `~/.claude/settings.json` is not modified. In Danavam mode, MCP tools load upfront (`ENABLE_TOOL_SEARCH=false`) so non-Claude models can call them, and the local `browse` MCP tools are pre-approved. With an Anthropic model, sessions keep Claude's own permission default (auto mode on new Claude Code versions). With other providers they start in `acceptEdits`.
+Danavam mode stores its settings in `~/.danavam/claude-settings.json` and its browser bridge in `~/.danavam/browser-mcp.json`; your `~/.claude/settings.json` is not modified. In Danavam mode, MCP tools load upfront (`ENABLE_TOOL_SEARCH=false`) so non-Claude models can call them, and the local `browse` and `danavam-browser` tools are pre-approved. `claude danavam` also gets Danavam's browser tools, so a live browser test opens a visible Chrome/Edge window without a separate activation step. With an Anthropic model, sessions keep Claude's own permission default (auto mode on new Claude Code versions). With other providers they start in `acceptEdits`.
 
 To stop Claude permission prompts in Danavam mode:
 
@@ -357,7 +361,7 @@ danavam claude auto status   # show the current choice
 danavam claude auto off      # ask again
 ```
 
-Start a new `claude danavam` session after changing it. In PowerShell, open a new terminal once so the `claude danavam` wrapper reloads. `bypassPermissions` means Claude runs tools without asking, so use it only in a project you trust. claude.ai connectors (Google Drive, Claude Docs) need normal `claude`.
+Start a new `claude danavam` session after changing it. In PowerShell, open a new terminal once so the `claude danavam` wrapper reloads. `danavam claude auto` also refreshes the wrapper and `~/.danavam/browser-mcp.json`; after upgrading Danavam, run it once so an existing `claude danavam` setup gets the browser tools. `bypassPermissions` means Claude runs tools without asking, so use it only in a project you trust. claude.ai connectors (Google Drive, Claude Docs) need normal `claude`.
 
 <details>
 <summary><b>Want normal Claude back?</b> (exact steps)</summary>
@@ -388,6 +392,9 @@ danavam models                                  # models your key can use (* = c
 danavam models --search kimi                    # filter
 danavam claude nvidia -m moonshotai/kimi-k3.1-pro   # switch model, keep the saved key
 danavam claude openrouter                       # switch provider (asks for the key once)
+danavam claude groq                             # free Groq
+danavam claude google                           # free Google AI Studio
+danavam claude cloudflare                       # free Cloudflare Workers AI
 danavam claude anthropic                        # your own Anthropic key, no proxy needed
 ```
 
@@ -397,6 +404,8 @@ Saved keys are reused automatically — you only type a key the first time. To k
 |---|---|---|---|---|
 | **NVIDIA NIM** | free tier | `nvidia/nemotron-3.5-lightning-30b-a3b` | `nvapi-` | [build.nvidia.com](https://build.nvidia.com/settings/api-keys) |
 | **Groq** | free tier | `openai/gpt-oss-120b` | `gsk_` | [console.groq.com](https://console.groq.com/keys) |
+| **Google AI Studio** | free tier | `gemini-1.5-flash` | `AIza...` | [aistudio.google.com](https://aistudio.google.com/apikey) |
+| **Cloudflare Workers AI** | free tier | `@cf/meta/llama-3.1-8b-instruct` | `CF_API_TOKEN` | [dash.cloudflare.com](https://dash.cloudflare.com/profile/api-tokens) |
 | **OpenAI** | paid | `gpt-4o` | `sk-` | [platform.openai.com](https://platform.openai.com/api-keys) |
 | **OpenRouter** | paid / some free models | `openai/gpt-4o` | `sk-or-` | [openrouter.ai](https://openrouter.ai/keys) |
 | **Anthropic** | paid | `claude-sonnet-5-5` | `sk-ant-` | [console.anthropic.com](https://console.anthropic.com/settings/keys) |
@@ -414,29 +423,59 @@ danavam usage                 # same command
 danavam free --json           # for scripts
 ```
 
-Every answer also prints a short reminder once a provider is more than 50% used, for example `Groq: 60% used · 400 requests left`. The proxy warns at 50%, 60%, 70%, 80%, 90% and 95%, and shows that warning inside the answer for Claude Code and opencode too.
+Every answer also prints a short reminder once a provider is more than 50% used, for example `Groq: 60% used · 400 requests left`. The proxy warns at 50%, 60%, 70%, 80%, 90% and 95%, and shows that warning inside the answer for Claude Code and opencode too. **These warnings are Danavam's local estimates, not provider messages.** Turn them off in `limits.json` if they are noisy:
 
-| Free provider | Default daily limit (safe default) | Example free model |
+```json
+{
+  "nvidia": { "warn": false }
+}
+```
+
+| Free provider | Default daily limit (safe default) | Example free models |
 |---|---|---|
-| NVIDIA NIM | 1,000 requests and 5M tokens | `nvidia/nemotron-3.5-lightning-30b-a3b` |
-| Groq | 1,000 requests and 500K tokens | `openai/gpt-oss-120b` |
-| OpenRouter | 50 requests and 1M tokens | `meta-llama/llama-3.3-70b-instruct:free` |
-| Ollama (local) | no daily limit | `qwen2.5-coder` |
+| **Groq** | 1,000 requests/day, 30 RPM, 200K tokens/day | `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3-27b` |
+| **Google AI Studio** | 1,500+ req/day (Gemma), 200–500+ req/day (Gemini Flash/Flash-Lite) | `gemma-2-9b-it`, `gemini-1.5-flash`, `gemini-1.5-flash-8b` |
+| **Cloudflare Workers AI** | ~500–1,000+ req/day (10,000 Neurons/day) | `@cf/meta/llama-3.1-8b-instruct`, `@cf/qwen/qwen2-7b-instruct` |
+| **NVIDIA NIM** | 40 RPM (no daily cap) | `nvidia/nemotron-3.5-lightning-30b-a3b`, `nvidia/nemotron-4-340b-instruct` |
+| **OpenRouter** | 50 req/day (`:free` models) → **1,000 req/day after $10 top-up** | `meta-llama/llama-3.3-70b-instruct:free`, `google/gemma-2-9b-it:free` |
+| **Ollama (local)** | no daily limit | `qwen2.5-coder`, `llama3.1`, `nemotron-mini` |
 
 When a free limit is used up, or a model cannot answer (not available for your key, no tool support), the proxy tries the next free model in this order:
 
 ```text
-NVIDIA Nemotron → Groq GPT-OSS 120B → OpenRouter Llama 3.3 free → Ollama (local)
+NVIDIA Nemotron → Groq GPT-OSS 120B → Google AI Studio → Cloudflare Workers AI → OpenRouter Llama 3.3 free → Ollama (local)
 ```
 
 The switch is printed as `↪ Switched to …` in `danavam ask` and `danavam chat`, and the answer comes from the new model. Your conversation stays the same. If you want one provider only, set `DANAVAM_WATERFALL=off` before starting the proxy.
+
+### Pro tips for "near-unlimited" free usage
+
+**OpenRouter $10 top-up trick:** On OpenRouter, `:free` models default to 50 requests/day. A one-time $10 credit purchase (you don't need to spend it) raises the limit to **1,000 requests/day** for all `:free` models. This is the single highest-leverage step for free-tier users.
+
+**LiteLLM / OpenRouter Auto-Router fallback:** Instead of relying on one provider, add multiple free API keys (Groq, Google AI Studio, Cloudflare, GitHub Models) to **LiteLLM** (open-source) or use **OpenRouter's Auto-Router**. When one provider hits its limit, requests automatically fail over to the next — giving you **2,500–3,000+ free requests/day** with zero downtime.
+
+> **Note:** Cerebras replaced its always-free 1M token/day plan with a $5/30-day trial (card required). The providers above are better options for a fully free tier.
+
+**Provider health / circuit breaker:** models that fail repeatedly (404, 429, 500, "model not usable") are put on a short cooldown so the next request skips them and goes straight to a working model. This is automatic and never blocks a provider permanently — the model is tried again after the cooldown. Disable with `DANAVAM_HEALTH=off`.
+
+**Better token accounting (C006-C007):** When a provider doesn't return usage, Danavam now counts the system prompt, all messages, and tool schemas locally for a more accurate daily ledger. A per-request budget guard warns if a single call would use most of your remaining daily tokens.
+
+**Smarter context management (C008-C012):** Old large tool results are only pruned after crossing the 70% warning threshold. Compaction uses a single clear message with before/after token counts. Token estimates are cached per message. The system prompt and the newest user turn are always preserved, even at 95% full.
+
+**Smarter tool results (C013-C019):** Tool results are capped at 30K chars with a clear truncation marker and hint on how to get the rest (offset/limit for files, re-run with specific command for exec). Duplicate identical calls are marked, but they always run again so the result reflects the current workspace. Per-tool timeout (default 60s) returns a clear error instead of hanging. `system.read` returns line-numbered previews with `offset`/`limit` hints. `system.exec` keeps the tail where errors live. Browser tabs are reused automatically.
 
 Usage is counted on this computer in `~/.danavam/usage.json` and resets at local midnight. Change the numbers in `~/.danavam/limits.json` if your account has different limits:
 
 ```json
 {
-  "groq": { "requestsPerDay": 500 },
-  "groq:openai/gpt-oss-120b": { "requestsPerDay": 200 }
+  "groq": { "requestsPerDay": 1000 },
+  "groq:openai/gpt-oss-120b": { "requestsPerDay": 1000, "tokensPerDay": 200000 },
+  "google": { "requestsPerDay": 1500 },
+  "google:gemini-1.5-flash": { "requestsPerDay": 500 },
+  "cloudflare": { "neuronsPerDay": 10000 },
+  "nvidia": { "requestsPerMinute": 40 },
+  "openrouter": { "requestsPerDay": 50 },
+  "openrouter:paid": { "requestsPerDay": 1000 }
 }
 ```
 
@@ -444,16 +483,20 @@ Usage is counted on this computer in `~/.danavam/usage.json` and resets at local
 
 | Tool | Providers | How Danavam connects it |
 |---|---|---|
-| **Claude Code** | NVIDIA, Groq, OpenAI, OpenRouter, Anthropic | `claude danavam` profile + local proxy |
-| **Aider** | Anthropic, Groq, OpenAI, OpenRouter | `danavam launch aider` passes key + model as env vars; Aider's config files are not touched |
+| **Claude Code** | NVIDIA, Groq, Google AI Studio, Cloudflare, OpenAI, OpenRouter, Anthropic | `claude danavam` profile + local proxy |
+| **Aider** | Anthropic, Groq, Google AI Studio, Cloudflare, OpenAI, OpenRouter | `danavam launch aider` passes key + model as env vars; Aider's config files are not touched |
 | **Cursor** | Anthropic, OpenAI | prints the exact steps for Cursor's Settings → Models screen |
-| **Continue** | Anthropic, Groq, OpenAI, Ollama | prints the exact `config.yaml` snippet to paste |
+| **Continue** | Anthropic, Groq, Google AI Studio, Cloudflare, OpenAI, Ollama | prints the exact `config.yaml` snippet to paste |
 
 ```bash
 danavam aider openrouter          # then: danavam launch aider
 danavam aider groq                # free Groq key; Aider starts with groq/...
+danavam aider google              # free Google AI Studio key
+danavam aider cloudflare          # free Cloudflare Workers AI key
 danavam cursor openai             # prints the Cursor steps
 danavam continue ollama           # prints the Continue snippet (no key needed)
+danavam continue google           # free Google AI Studio key
+danavam continue cloudflare       # free Cloudflare Workers AI key
 danavam setup --tool aider        # or use the full one-command setup
 ```
 
@@ -537,6 +580,12 @@ danavam task report <id>
 `danavam task run` hands a whole change to a team of AI agents that plan it, implement it, run the project's own checks, test it in a real browser, review it and report back with evidence. Everything runs on your machine; the only network traffic is to the model provider you chose.
 
 ```bash
+# Fully autonomous: research → plan → build → verify → repeat until 100%
+danavam autopilot "build a blog with markdown posts and search"
+danavam autopilot "REST API for todos with JWT auth" -d ./my-api --auto-approve
+danavam autopilot "React dashboard with charts" --effort high --max-cycles 15
+
+# Single autonomous task (one plan → build → verify cycle)
 danavam task run "add a multiply() helper with tests" -d ./my-app
 danavam task run "fix the failing tests" --effort low
 danavam task run "add a /health endpoint" --detach      # background; follow with: danavam task logs <id> -f
@@ -570,6 +619,32 @@ danavam task report <id>
 | `--max-repairs <n>` | Auto-repair attempts (default 3) |
 | `-v, --verbose` | Show the agents' messages |
 | `--json` | Print the final result as JSON |
+
+**`danavam autopilot` options (runs until 100% or max cycles)**
+
+| Option | Meaning |
+|---|---|
+| `-d, --dir <path>` | Project folder (default: current folder) |
+| `-p, --provider <id>` | `nvidia`, `groq`, `openai`, `openrouter`, `ollama` or `anthropic` |
+| `-m, --model <id>` | Model for every agent |
+| `--effort <level>` | `low`, `medium` or `high` (default `high` for autopilot) |
+| `--max-cycles <n>` | Maximum research/build cycles (default 10) |
+| `--max-minutes <n>` | Time budget per cycle (default 60) |
+| `--auto-approve` | Approve every risky action automatically (each approval is recorded) |
+| `--no-browser` | Skip browser QA |
+| `--headed` | Show the QA browser window |
+| `-v, --verbose` | Show the agents' messages |
+| `--json` | Print the final result as JSON |
+
+**What autopilot does (repeats until 100%):**
+
+1. **RESEARCH** — searches the web for similar projects, best practices, API specs, and writes `REQUIREMENTS.md` with structured, testable requirements.
+2. **PLAN** — creates an implementation plan with acceptance criteria.
+3. **BUILD** — implements, runs the project's tests, browser QA, and parallel reviews (same as `task run`).
+4. **EVALUATE** — scores against requirements (0-100%): requirements coverage, test pass rate, browser QA, review findings, acceptance criteria.
+5. **REPEAT** — if score < 100%, gaps become the next cycle's objective.
+
+Each cycle is a full task with its own logs, approvals and report. The loop stops when the evaluator scores 100% or `--max-cycles` is reached.
 
 **What a task does**
 
@@ -636,6 +711,60 @@ Lessons are added to the agent's system prompt on later runs, so a repeated prob
 
 `--auto` creates one `self-improve` schedule (weekly, Monday 09:00). While `danavam center` or `danavam schedule daemon` is running, Danavam reads the journal at that time, picks the strongest real problem, and starts a normal engineering task in the Danavam folder to fix it. Nothing is invented when the journal has no clear signal, and risky actions wait for your approval in the Command Center unless you add `--auto-approve`.
 
+### Logging
+
+Danavam writes structured JSON logs to `~/.danavam/logs/danavam.log` (and rotated files `danavam.log.1`, `danavam.log.2`, etc.). Each entry includes a timestamp, log level, component name, message, and structured context (tool name, strategy, duration, error details, etc.).
+
+Console output is colored and human-readable by default. The log file always contains full JSON for analysis.
+
+```bash
+# View recent logs
+danavam logs -n 50
+
+# Follow live (Ctrl+C to stop)
+danavam logs -f
+
+# Filter by level
+danavam logs -l error
+```
+
+**Environment variables:**
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DANAVAM_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error`, `silent` |
+| `DANAVAM_LOG_CONSOLE` | `1` (0 in tests) | `1` = log to console, `0` = disable console output |
+| `DANAVAM_LOG_FILE` | `1` | `1` = log to file, `0` = disable file logging |
+| `DANAVAM_LOG_JSON_CONSOLE` | `0` | `1` = output structured JSON to console |
+| `DANAVAM_LOG_DIR` | `~/.danavam/logs` | Custom log directory |
+| `DANAVAM_LOG_MAX_SIZE` | `8388608` | Max log file size in bytes (8 MB) |
+| `DANAVAM_LOG_MAX_FILES` | `5` | Number of rotated log files to keep |
+
+**Example: debug mode for troubleshooting**
+
+```bash
+DANAVAM_LOG_LEVEL=debug danavam ask "run the tests"
+```
+
+**Example: production mode (file only, no console)**
+
+```bash
+DANAVAM_LOG_CONSOLE=0 DANAVAM_LOG_FILE=1 danavam proxy start
+```
+
+The log file is safe for grep/jq analysis:
+
+```bash
+# Show all tool executions
+jq 'select(.module=="smart-executor" and .tool)' ~/.danavam/logs/danavam.log
+
+# Show errors
+jq 'select(.level=="error")' ~/.danavam/logs/danavam.log
+
+# Show strategy fallbacks
+jq 'select(.message=="Falling back to next strategy")' ~/.danavam/logs/danavam.log
+```
+
 ### Approvals
 
 These actions **always** need your approval, whatever the agent or model, and are enforced in the executor that runs the tools:
@@ -666,6 +795,57 @@ danavam center --port 8000 --no-open   # another port, do not open a browser
 | `--no-scheduler` | Do not run schedules from this process |
 
 A local dashboard of tasks, approvals and schedules: start, pause, resume, cancel, retry; approve or reject requests; inspect the timeline, plan, validation results, browser QA screenshots, reviews, the diff and the report. It listens on `127.0.0.1` only, needs a random token (`~/.danavam/center-token`, passed in the link it opens), rejects other `Host` headers and cross-site requests, serves a strict Content-Security-Policy and sends no telemetry.
+
+#### Chat tab (real Claude Code in the browser)
+
+Open `danavam center`, click **Chat**, then **+ New chat**. Choose the project folder and press **Start chat**. The AI in this tab is the **Claude Code CLI installed on this machine**, not Danavam's 26-tool executor: it has Claude Code's own tools (Bash, PowerShell, Read, Write, Edit, Glob, Grep, WebFetch, WebSearch, Task/subagents and skills). It also gets Danavam's browser tools, so it can open a visible Chrome/Edge window automatically when a live test needs it. It can read and change files, run commands and browse in the folder you pick, and it keeps the conversation between messages.
+
+**What it needs**
+
+- Claude Code installed: `npm install -g @anthropic-ai/claude-code`, then check `claude --version`. On Windows the usual install puts `claude.exe` in `~/.local/bin`. Set `DANAVAM_CLAUDE_BIN` to an absolute path to use a different executable.
+- One engine auth:
+  - **Danavam settings** - uses `danavam claude <provider>` (free models through the local proxy, or a saved Anthropic API key). A saved custom `ANTHROPIC_BASE_URL` is used as-is. For the built-in proxy, it must be running (`danavam proxy start`); if it is down, this option is disabled. The local proxy token is never sent to a non-local URL.
+  - **Claude login** - your own Claude Code plan/login, without Danavam proxy variables. The Chat tab asks for a Claude model (`sonnet` by default), even if your normal `~/.claude/settings.json` points at another provider (Danavam mode can save an NVIDIA model there).
+
+The new-chat form defaults to **Safe** and to **Danavam settings** when that profile is available; otherwise it uses Claude login. A message can be up to 32,000 characters. A turn stops after 30 minutes.
+
+**Permission modes**
+
+| Mode | What it can do |
+|---|---|
+| Safe | Claude Code's normal rules. Safe reads and commands run; actions that need approval are blocked and reported in the transcript. |
+| Auto-accept edits | File edits are accepted automatically. |
+| Full access | No prompts. Any command and any file this user can access. Off by default and behind a confirmation. |
+| Plan only | Read-only planning; no changes. |
+
+Claude Code enforces these modes itself. When it blocks an action, the transcript says how many actions were blocked and which tools asked, so a silent failure is visible. Turn on **Full access** only in a folder you trust.
+
+**Browser control (visible browser)**
+
+Claude Code has no browser tool of its own, so the Chat tab also starts a small local MCP server (`lib/browser-mcp.js`) that gives it Danavam's browser tools: open a page, read it, click, type, select, hover, take screenshots, wait, switch tabs, read the console and network, change the viewport and run page JavaScript. Only browser tools are exposed this way; shell, file and task tools stay Claude Code's own. Every action happens in a **visible browser you can watch**, with the orange frame and "Danavam is controlling this tab" badge. Terminal `claude danavam` uses the same server through `~/.danavam/browser-mcp.json`, so browser tools work in the dashboard and in the terminal.
+
+- The browser opens **automatically** the first time Claude uses a browser tool. There is no setup or activation step: a visible Chrome/Edge window opens on this machine, with the Danavam overlay, and closes when the turn ends.
+- **Optional:** to use the Chrome, Edge or Brave window you already have open (your logins and extensions), run `danavam browser connect` once and tick **"Allow remote debugging for this browser instance"**, then click **Allow**. Danavam opens its own tab there and never touches your other tabs. This is only needed if you want your everyday browser profile; live tests already work without it.
+- The browser bridge is **local and provider-independent**: it works the same with **Danavam settings** (free model, Anthropic key or custom URL) and **Claude login**. The profile only chooses which model thinks; Danavam still opens and controls the browser on this machine.
+- If your installed browser cannot start, Danavam falls back to Playwright's Chromium. Headless runs (CI, servers) always use the bundled browser.
+- The chat writes `~/.danavam/chats/<id>/browser-mcp.json` before each turn. It contains the local server command, the chat folder and the permission mode, never an API key or token. Terminal `claude danavam` uses `~/.danavam/browser-mcp.json` with the same local server; its permission mode comes from `claude-mode.json` (`default` = Safe, `bypassPermissions` = Full).
+- **Safe** and **Auto-accept edits** can open pages, read content, take screenshots and inspect the page. **Click, type, select and page `eval` need Full access**, because they can submit forms or run JavaScript with your cookies. Payment clicks the executor can see (Pay, Place order, Subscribe) are always refused; `eval` is arbitrary page code, so treat Full access as full trust.
+
+**Other controls**
+
+- **Stop** ends the current turn and keeps the transcript.
+- **Delete** removes the chat (two clicks). Deleting a running chat stops it first.
+- The sidebar keeps every chat; the title is the first message.
+- `--resume` continues the same Claude Code conversation on the next message.
+- Switching chats or closing the browser does not kill a running turn. It keeps working and saves the transcript.
+
+**Where it is stored**
+
+The transcript is `~/.danavam/chats/<id>/session.json` (settings, messages, tool calls and usage). `browser-mcp.json` in the same folder is the temporary MCP config for the next turn. The Claude Code conversation itself is stored by Claude Code. A transcript is capped at about 4 MB and keeps the newest messages. The default folder is `~/.danavam/workspace`.
+
+**API (for scripts and other UIs)**
+
+`GET /api/chat/info`, `GET|POST /api/chat/sessions`, `GET|PATCH|DELETE /api/chat/sessions/:id`, `POST /api/chat/sessions/:id/messages` (server-sent events) and `POST /api/chat/sessions/:id/stop`. All need the Command Center bearer token, like every other dashboard API.
 
 ### Browser QA on its own
 
@@ -747,7 +927,7 @@ Every command has examples: run `danavam <command> --help`.
 | `danavam aider\|cursor\|continue <provider>` | Configure another tool |
 | `danavam configure` | Guided configuration for one tool |
 | `danavam launch <claude\|aider>` | Start a tool with Danavam's settings |
-| `danavam browser [status\|connect\|mode]` | Use your open Chrome/Edge/Brave, or a separate window |
+| `danavam browser [status\|connect\|mode]` | Use your open Chrome/Edge/Brave, or Danavam's automatic visible window |
 | `danavam models [-s text] [-p provider]` | List models your key can use |
 | `danavam free` (`danavam usage`) | Free models, daily limits, today's use and what is left (`--json`) |
 | `danavam tips` | Every chat command and tip, with a one-line meaning |
@@ -784,12 +964,13 @@ Every command has examples: run `danavam <command> --help`.
 | `danavam executor config` | Routing, browser, timeouts, allow/block lists |
 | `danavam executor capabilities` | What this machine can do |
 | `danavam executor context status\|config\|compact\|clear\|test` | Context-window manager |
-| `danavam team list\|show\|run\|build\|delete` | Multi-agent teams |
+| `danavam team list\|show\|run\|build\|delete\|status\|logs\|stop\|runs` | Multi-agent teams; `--rounds N` debates, `--detach` runs in the background |
 
 **Autonomous engineering**
 
 | Command | What it does |
 |---|---|
+| `danavam autopilot "<objective>" [-d dir]` | **Fully autonomous:** research → plan → build → verify → repeat until 100% |
 | `danavam task run "<objective>" [-d dir]` | Plan, implement, validate, browser-check and review a change |
 | `danavam task list` · `status <id>` · `logs <id> [-f]` · `report <id>` | Follow tasks and read their reports |
 | `danavam task pause\|resume\|cancel\|retry <id>` | Control a task |
@@ -817,17 +998,19 @@ The AI gets these tools whenever it talks through Danavam (`danavam ask`, or any
 
 | Category | Tools |
 |---|---|
-| **Browser** | `browser.navigate`, `browser.content` (text, links, form fields), `browser.extract`, `browser.click`, `browser.type`, `browser.select`, `browser.hover`, `browser.wait`, `browser.screenshot`, `browser.eval`, `browser.tabs`, `browser.close`, `browser.console` (console messages and page errors), `browser.network` (failed requests and API calls), `browser.viewport` (screen presets from 320px phones to 1920px desktops, `device: "all"` sweep, overflow + offending elements) |
+| **Browser** | `browser.navigate`, `browser.content` (text, links, form fields), `browser.extract`, `browser.click`, `browser.type`, `browser.select`, `browser.hover`, `browser.wait`, `browser.screenshot` (**returns base64 for vision models with `base64: true`**), `browser.eval`, `browser.tabs`, `browser.close`, `browser.console` (console messages and page errors), `browser.network` (failed requests and API calls), `browser.viewport` (screen presets from 320px phones to 1920px desktops, `device: "all"` sweep, overflow + offending elements) |
 | **System** | `system.exec` (foreground or `background: true`), `system.process` (list / output / kill background commands), `system.read`, `system.write`, `system.edit` (replace exact text in a file), `system.list`, `system.info` |
 | **Composite** | `composite.search_and_click`, `composite.fill_form`, `composite.scrape` (with pagination), `composite.login` |
 
-- **Browser:** a real Chromium via Playwright, one session per conversation. It is **visible by default** wherever there is a desktop (Windows, macOS, Linux with X11/Wayland) and headless in CI, over SSH and in containers; `"headless": true` in the executor config or `DANAVAM_HEADLESS=1` hides it. A visible window **fills the screen's work area** (maximized, never taller than the space above the taskbar); set `"windowMode": "viewport"` for a fixed size. `browser.viewport` tests phones, tablets and desktops and `device: "all"` checks every common screen in one call, then restores the window. It closes when the task is done (`danavam ask`), on `/exit` (chat), or after 10 idle minutes.
-- **Works in the browser you already have open:** Danavam can open its own tab in your running Chrome, Edge or Brave (your logins, extensions and window) instead of a separate window. Turn it on once with `danavam browser connect`: it opens `chrome://inspect/#remote-debugging`, where you tick **"Allow remote debugging for this browser instance"**, then click **Allow** when the browser asks. Danavam only drives the tabs it opened (and pop-ups from them): it never reads, changes or closes your other tabs, and closing Danavam's browser closes only its tabs. **It works in one tab:** `browser.navigate` and `browser.click` stay in the current tab, `browser.tabs action=new` reuses it when the URL is already open or the tab limit (4, `maxTabs`) is reached, and a released session keeps one tab for the next task and closes the extras. Without it, Danavam uses a separate window as before. `danavam browser` shows the current state; `danavam browser mode auto|attach|launch` chooses (`auto` = your browser when it allows it, else a separate window; `DANAVAM_BROWSER` does the same). `danavam browser connect --wait 120` changes how long the connect step waits for you (default 120 seconds).
+- **Browser:** the Chrome, Edge or Brave installed on this machine when Danavam can find one, otherwise Playwright's Chromium. One session per conversation. It is **visible by default** wherever there is a desktop (Windows, macOS, Linux with X11/Wayland) and headless in CI, over SSH and in containers; `"headless": true` in the executor config or `DANAVAM_HEADLESS=1` hides it. A visible window **fills the screen's work area** (maximized, never taller than the space above the taskbar); set `"windowMode": "viewport"` for a fixed size. `browser.viewport` tests phones, tablets and desktops and `device: "all"` checks every common screen in one call, then restores the window. It closes when the task is done (`danavam ask`), on `/exit` (chat), or after 10 idle minutes.
+- **Works in the browser you already have open:** Danavam can open its own tab in your running Chrome, Edge or Brave (your logins, extensions and window) instead of a separate window. Turn it on once with `danavam browser connect`: it opens `chrome://inspect/#remote-debugging`, where you tick **"Allow remote debugging for this browser instance"**, then click **Allow** when the browser asks. Danavam only drives the tabs it opened (and pop-ups from them): it never reads, changes or closes your other tabs, and closing Danavam's browser closes only its tabs. **It works in one tab:** `browser.navigate` and `browser.click` stay in the current tab, `browser.tabs action=new` reuses it when the URL is already open or the tab limit (4, `maxTabs`) is reached, and a released session keeps one tab for the next task and closes the extras. Without it, Danavam opens a separate visible Chrome/Edge window automatically, so a live browser test never needs a setup step. `danavam browser` shows the current state; `danavam browser mode auto|attach|launch` chooses (`auto` = your browser when it allows it, else a separate window; `DANAVAM_BROWSER` does the same). `danavam browser connect --wait 120` changes how long the connect step waits for you (default 120 seconds).
 - **Danavam tab icon:** a tab Danavam drives shows the Danavam icon as its favicon, with a spinning ring while Danavam is working on it, so you can find it in a full tab strip. The page's own icon comes back when Danavam hands the tab back.
 - **You can see when Danavam is in control:** in a visible browser (`headless: false`), every tab Danavam drives has a glowing orange frame, a **"Danavam is controlling this tab"** badge at the top right showing the current action (Clicking, Typing…), and a pointer that glides to each element before it is clicked or typed into. The overlay ignores your mouse, is left out of page text and screenshots, and can be turned off with `"showOverlay": false` in the executor config.
+- **Vision / image reading:** `browser.screenshot` can return the image as a base64 data URI (`base64: true`) so vision-capable models (GPT-4o, Gemini, etc.) can "see" the page. The model gets the screenshot as an image block in the tool result, not just a file path. Models without vision still get a text summary.
 - **Shell:** PowerShell on Windows (common Unix commands such as `ls`, `cat`, `pwd`, `grep`, `rm`, `mkdir`, `touch` are translated; `a && b` runs `b` only if `a` succeeded), `sh` elsewhere. Commands return `stdout`, `stderr` and the real `exitCode`, and run without opening a console window.
 - **Finished work is closed:** when a command finishes or times out, every program it started is stopped too — including windows opened with `start`, `Start-Process` or a detached child (a Windows Job Object; a process group on macOS/Linux). Servers and watchers run with `background: true`; the AI reads their output or stops them with `system.process`, and they stop when the task ends, when the proxy stops, or after 30 minutes (`backgroundMaxMs`).
 - **Claude Code delegation:** if Claude Code is installed, composite tasks can be delegated to it.
+- **Command Center Chat:** the browser Chat tab starts the installed Claude Code CLI. It runs Claude Code's own tools under Claude Code's permission mode, plus Danavam's browser tools through a local MCP server, so it can open a visible Chrome/Edge window automatically for live tests. **Full access** is a confirmed toggle. See [Chat tab](#chat-tab-real-claude-code-in-the-browser).
 - **Caller-owned tools stay caller-owned:** if a client sends its own `tools` (Claude Code, Aider…), Danavam forwards them and the client runs them with its own permission prompts.
 
 Try a tool directly:
@@ -874,17 +1057,19 @@ Start with **`danavam doctor`** — it detects most problems and prints the fix.
 |---|---|
 | `danavam: command not found` | The npm global folder isn't on `PATH`. Run `npm prefix -g`, add it (Windows) or its `bin` (macOS/Linux) to `PATH`, reopen the terminal |
 | `claude danavam` not recognised | Open a new PowerShell window or run `. $PROFILE.CurrentUserAllHosts`; anywhere else use `danavam launch claude` |
-| Proxy not running / connection refused | `danavam proxy start`, then `danavam logs` |
+| Proxy not running / connection refused | `claude danavam` now auto-starts it; or run `danavam proxy start`, then `danavam logs` |
 | "Port 8083 is in use" | Another program uses it: `DANAVAM_PORT=8090 danavam proxy start` (set `DANAVAM_PORT` permanently) |
 | 401 / "invalid token" in Danavam mode | The token changed (proxy restarted). Exit and restart `claude danavam` |
 | Key rejected | `danavam validate claude nvidia`; create a new key and run `danavam claude nvidia` |
 | Model not found (404) | `danavam models`, then `danavam claude nvidia -m <model-id>` |
 | Rate-limited (429) | Free tiers have limits; wait a minute or pick another model |
-| Browser tools unavailable | `danavam setup` (downloads Chromium) or `npx playwright install chromium` |
-| First browser start takes ~1 minute (Windows) | Antivirus scans Chromium on its first launch after install/update; later starts take ~1 s |
+| Browser tools unavailable | `danavam setup` (downloads Chromium) or `npx playwright install chromium`. In terminal Danavam mode, run `danavam claude auto on` once to refresh `claude danavam` and `~/.danavam/browser-mcp.json` |
+| Chat tab opens a separate browser window | That is normal and automatic: the chat uses the installed Chrome/Edge with a Danavam overlay. To use your everyday Chrome profile instead, run `danavam browser connect` once, tick "Allow remote debugging for this browser instance", then click Allow |
+| A browser tool says it needs Full access | Click, type, select and page `eval` are off in Safe mode. Tick **Full access** in the chat header (or start the chat with Full access) when you trust the folder and the page |
+| First browser start takes ~1 minute (Windows) | Antivirus scans the browser on its first launch after install/update; later starts take ~1 s |
 | "Path is outside the working directory" | Expected: the AI may only touch files in its folder. Run from that folder or use `danavam ask -d <folder>` |
-| `claude` uses NVIDIA, want normal Claude | `danavam claude off`, new terminal, `claude` — [details](#claude-code-normal-mode-vs-danavam-mode) |
-| `claude` says OAuth expired / weekly limit | That's normal Claude's own login/plan, not Danavam. `claude auth login`, or use `claude danavam` meanwhile |
+| `claude` uses NVIDIA, want normal Claude | Set `ANTHROPIC_MODEL=claude-opus-5` (permanent: add to PowerShell `$PROFILE`), new terminal, `claude` — [details in FAQ](#faq) |
+| `claude` says OAuth expired / weekly limit | That's normal Claude's own login/plan, not Danavam. `claude auth login`, or use `claude danavam` meanwhile. The Chat tab's Claude login also shows Claude's reset time; free Danavam settings still work |
 | Google Drive / Claude Docs missing in Danavam mode | Expected — claude.ai connectors need normal `claude` |
 | Site shows a captcha / bot check | The site's own protection; Danavam never bypasses captchas |
 | Old `danavam-proxy.bat` in your Startup folder | Left by an early test build: `danavam autostart disable` removes it (`enable` replaces it with a hidden launcher) |
@@ -909,6 +1094,7 @@ Claude Code / danavam ask / your app      (Anthropic Messages API)
 - Translates Anthropic Messages ↔ OpenAI Chat Completions: system prompts, images, tool calls, `stop_sequences`, and real Anthropic SSE streaming.
 - Runs a tool loop (up to 25 steps) for clients without tools; streaming clients receive only the final answer, never internal `tool_use` blocks. The `x-danavam-tools` response header lists the tools used.
 - Compacts long conversations before the model's limit, with a visible notice and an `x-danavam-context` header.
+- Runs a real multi-agent debate automatically when the latest user prompt clearly asks for one (see [Automatic debates](#automatic-debates-in-any-client)), then gives the final positions to the main assistant. Clear requests only; off with `DANAVAM_AUTO_TEAM=0`.
 - Maps provider errors to Anthropic error types (`authentication_error`, `rate_limit_error`, …) and aborts the upstream request when the client disconnects.
 - Endpoints: `POST /v1/messages`, `GET /v1/models`, `GET /health` (no token), `GET|POST /v1/danavam/control`, `GET /v1/tools`, `POST /v1/tools/execute`, `GET /v1/tools/capabilities`, `GET /v1/tools/history`, `GET|POST /v1/tools/config`.
 
@@ -931,6 +1117,7 @@ Any Anthropic SDK works — point `base_url` at `http://127.0.0.1:8083` and use 
 | Request field / header | Effect |
 |---|---|
 | `"danavam_tools": false` | Plain chat, no built-in tools |
+| `"danavam_auto_team": false` | Skip the automatic debate for this request (same as header `x-danavam-auto-team: off`) |
 | `"max_tool_turns": 5` | Limit tool steps (1–25, default 10) |
 | `tools: [...]` | Your own tools: returned to you as `tool_use`, never executed by Danavam |
 | `x-danavam-workdir: <dir>` | Folder the tools work in (must exist) |
@@ -945,23 +1132,135 @@ Any Anthropic SDK works — point `base_url` at `http://127.0.0.1:8083` and use 
 
 ### Executor configuration
 
-`danavam executor config` edits `~/.danavam/executor-config.json`: preferred strategy, browser (chromium/firefox/webkit), headless, browser window mode (`windowMode`: `maximized` by default, or `viewport` for a fixed size), browser tab limit per session (`maxTabs`, default 4, 1-12), `showOverlay` (the "Danavam is controlling this tab" frame and pointer in a visible browser; default on), timeouts, `backgroundMaxMs` (longest a background command may run; default 30 min), working directory, `allowedCommands` (allow-list; `/regex/` supported), `blockedCommands`, fallback behaviour, and `autoTools` (set `false` to disable built-in tools in the proxy). Apply changes with `danavam proxy restart`.
+`danavam executor config` edits `~/.danavam/executor-config.json`: preferred strategy, browser (chromium/firefox/webkit), headless, browser window mode (`windowMode`: `maximized` by default, or `viewport` for a fixed size), browser tab limit per session (`maxTabs`, default 4, 1-12), `showOverlay` (the "Danavam is controlling this tab" frame and pointer in a visible browser; default on), timeouts, `backgroundMaxMs` (longest a background command may run; default 30 min), working directory, `allowedCommands` (allow-list; `/regex/` supported), `blockedCommands`, fallback behaviour, and `autoTools` (set `false` to disable built-in tools in the proxy). It also accepts `autoTeam` (`false` disables automatic debates), `autoTeamMaxAgents` (2-5, default 3) and `autoTeamMaxRounds` (1-5). `browserExecutable` is an advanced path to Chrome, Edge or Brave for visible Chromium launches; auto-detected by default, and only known browser executables are accepted. Apply changes with `danavam proxy restart`.
 
-Context window defaults: 100,000 tokens, warning at 70 %, auto-compact at 85 %, keep 5 recent turns, strategy `smart` (also `summarize`, `trim-oldest`, `keep-recent`). Change with `danavam executor context config`.
+Context window defaults: 100,000 tokens, warning at 70 %, auto-compact at 85 %, keep 5 recent turns, strategy `smart` (also `summarize`, `mask`, `trim-oldest`, `keep-recent`). Change with `danavam executor context config`.
+
+**Compaction strategies:**
+- `smart` (default): summarizes old turns, keeps recent turns and tool call/result pairs together
+- `summarize`: same as smart but focuses on LLM-style narrative summaries
+- `mask` (new): **observation masking** — replaces old tool results with concise placeholders (e.g. `[MASKED BROWSER RESULT] 5,240 characters omitted`). Cheaper and faster than summarization; preserves tool names and key metadata. Based on JetBrains 2025 research showing 52% cost reduction with better solve rates.
+- `trim-oldest`: removes oldest complete conversation steps
+- `keep-recent`: keeps only the most recent N turns
+
+**Manual compaction:**
+- In chat: `/compact [smart|summarize|mask|trim|keep]` — compact the current session
+- CLI: `danavam compact [sessionId] --strategy <type> --target <ratio>` — compact any running session
+- API: `POST /v1/danavam/control` with `{"action": "compact", "strategy": "mask"}`
 
 ### AI teams
 
-Several AI roles work on one task in turn; each sees the task and the previous answers.
+Several AI roles work on one task in turn; each sees the task and the previous answers. Add `--rounds N` to turn it into a back-and-forth debate: every agent speaks in every round, sees every earlier round, and must agree or disagree before refining its position.
 
 ```bash
 danavam team list
 danavam team run review   --task "review src/auth.js for security bugs"
+danavam team run research --task "Redis vs PostgreSQL for caching" --rounds 3
 danavam team run feature  --task "add a /health endpoint" --model moonshotai/kimi-k3.1-pro
-danavam team run research --task "Redis vs PostgreSQL for caching" --provider openrouter
-danavam team build        # your own team: roles, provider/model/effort per agent
+danavam team build        # your own team: roles, provider/model/effort, rounds
 ```
 
-Presets: `pair`, `review`, `feature`, `debug`, `research`, `full`. They use your Danavam provider and model unless you pass `--provider`/`--model`. Teams are saved in `~/.danavam/teams/`, transcripts in `~/.danavam/sessions/`.
+Presets: `pair`, `review`, `feature`, `debug`, `research`, `full`. They use your Danavam provider and model unless you pass `--provider`/`--model`. Teams are saved in `~/.danavam/teams/`, transcripts in `~/.danavam/sessions/`. The keyless local `ollama` provider also works for a team when its daemon is running (models default to `llama3.1`; set `OLLAMA_API_URL` or `OLLAMA_HOST` to another endpoint). Provider calls made by a team are recorded in `danavam usage`.
+
+`--rounds` is 1-5 (default 1). Each round calls every agent again (3 agents × 3 rounds = 9 calls), and older answers are shortened in the prompt so a long debate still fits the model's window. The transcript keeps every round (`roundCount`, `rounds[]`, and a flat `results[]`). A saved team can set its own default rounds in `danavam team build`; `--rounds` overrides it.
+
+A team member can also use an OpenAI-compatible endpoint through the usual `GROQ_API_URL`, `OPENAI_API_URL`, `NVIDIA_API_URL`, `OPENROUTER_API_URL` or `ANTHROPIC_API_URL` override, so another gateway or local router can join the team.
+
+#### Background debates
+
+`--detach` starts the debate in a background worker and returns at once. The terminal can close; the worker keeps going.
+
+```bash
+danavam team run research --task "Redis vs PostgreSQL" --rounds 3 --detach
+danavam team status team-research-abc123
+danavam team logs   team-research-abc123 -f
+danavam team stop   team-research-abc123
+danavam team runs
+```
+
+Runs live in `~/.danavam/team-runs/<id>/` (`run.json`, `events.jsonl`, `worker.log`), and the full transcript is written to `~/.danavam/sessions/` when the run finishes. `--json` works with `--detach`, `status`, `logs` and `runs` for scripts. `team stop` marks a run stopped and ends its worker at once; a run that already finished is returned unchanged. Discussion teams are text-only. For work that edits files, runs commands and needs approvals, use `danavam task run` instead.
+
+#### Automatic debates in any client
+
+You do not need to run a command. When the latest prompt clearly asks for several independent opinions, the proxy runs a real debate first, then gives the final positions to your normal assistant as expert input. The assistant still does the work with its own tools, so code changes, file edits and approvals behave exactly as before.
+
+Clear requests trigger it, for example:
+
+- `check this 3 times`, `check it twice`, `test this 2x`
+- `do a multi-agent debate about this design`
+- `ask 3 different AI models`
+- `use the review team on this pull request`
+- `second opinion on this`
+- `from different perspectives`
+
+The answer starts with `🤝 3 agents · 2 rounds` (the counts reflect the real run). By default it uses 2 rounds and at most 3 agents. An explicit count in the prompt wins up to 5 agents and 5 rounds; `DANAVAM_AUTO_TEAM_MAX_AGENTS` / `autoTeamMaxAgents` can set a lower operator cap. The debate is cached for 30 minutes per session and per whole user turn (the text plus its recent context), so later tool turns and retries do not pay for it twice. Two identical requests that arrive together share one debate instead of starting it twice; if one client disconnects, the other keeps its answer, and the debate stops only when every waiting request is gone.
+
+This is deliberately conservative. Ordinary prompts such as `review this code` do not trigger it, code blocks are ignored, questions such as `explain multi-agent systems` are ignored, and `just one AI` / `no debate` / `use 1 agent` turn it off. Execution-style prompts like `run the tests 3 times`, `execute the script twice`, or `do 2 rounds of CI` do not trigger a debate — only clear inspection requests (`check`, `review`, `verify`, `audit`) with a count do. Debate agents are text-only: they have no tools and no approval rights.
+
+Automatic debates send the current request and a short slice of recent conversation to every provider the chosen agents use. If your main model is Anthropic and you also configured NVIDIA or Groq, that text goes to those providers too. Team calls are recorded in the same `danavam usage` ledger as normal requests. If that sharing is not acceptable, turn the feature off or lower the agent cap.
+
+**Provider selection:** Automatic debates prefer your configured free-tier models (sorted by quality) to minimize cost. The first agent uses your main provider/model when possible; remaining agents get diverse provider/model pairs from your configured keys, each with a fallback pair. If a saved team names a provider without a key on this machine, that agent falls back to the configured pool instead of failing.
+
+It works in every client that sends requests through the Danavam proxy:
+
+- Claude Code (`claude danavam` or Danavam mode)
+- `danavam ask` and `danavam chat`
+- the Command Center Chat tab
+- opencode and any Anthropic SDK client pointed at the proxy
+
+Turn it off globally with `DANAVAM_AUTO_TEAM=0` or `"autoTeam": false` in `~/.danavam/executor-config.json`. Lower the cost with `DANAVAM_AUTO_TEAM_MAX_AGENTS=2` and `DANAVAM_AUTO_TEAM_MAX_ROUNDS=2`. A single request can opt out with the header `x-danavam-auto-team: off` or `"danavam_auto_team": false` in the body. Internal title and summary requests never start a debate.
+
+##### opencode
+
+opencode speaks the Anthropic Messages API, so it can use the same proxy and gets automatic debates with no extra setup. Add a custom provider to `opencode.json` (global: `~/.config/opencode/opencode.json`, or per project). Current opencode uses `providers`, `package` and `settings`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "danavam": {
+      "name": "Danavam",
+      "package": "@opencode/ai/providers/anthropic-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8083/v1",
+        "apiKey": "{file:~/.danavam/proxy-token}"
+      },
+      "models": {
+        "claude-sonnet-5-5": {
+          "name": "Danavam (configured model)",
+          "capabilities": { "tools": true }
+        }
+      }
+    }
+  },
+  "model": "danavam/claude-sonnet-5-5"
+}
+```
+
+The `claude-sonnet-5-5` model name is a routing label: the proxy maps any `claude-*` model to the provider and model you chose in `danavam setup`. `capabilities.tools` keeps opencode's tool calls enabled. If you changed `DANAVAM_PORT`, change the URL too. Keep `/v1` in `baseURL`: the Anthropic adapter appends `/messages`. Start the proxy with `danavam proxy start` before opening opencode. Tool calls come back to opencode, which keeps its own permissions; the debate runs in the proxy before the first answer.
+
+Older opencode (V1) reads the same file but uses `provider`, `npm` and `options`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "danavam": {
+      "npm": "@ai-sdk/anthropic",
+      "name": "Danavam",
+      "options": {
+        "baseURL": "http://127.0.0.1:8083/v1",
+        "apiKey": "{file:~/.danavam/proxy-token}"
+      },
+      "models": {
+        "claude-sonnet-5-5": { "name": "Danavam (configured model)" }
+      }
+    }
+  },
+  "model": "danavam/claude-sonnet-5-5"
+}
+```
+
 
 ### Profiles, backup and restore
 
@@ -982,10 +1281,13 @@ danavam import ~/danavam-backup.json
 | `DANAVAM_PORT` | `8083` | Proxy port |
 | `DANAVAM_WORKSPACE` | `~/.danavam/workspace` | Default folder for tools |
 | `DANAVAM_HEADLESS` | visible on a desktop | `1` hides the browser, `0` shows it (the executor config's `headless` wins) |
-| `DANAVAM_BROWSER` | `auto` | `auto` \| `attach` (your open browser) \| `launch` (separate window); same as `danavam browser mode` |
+| `DANAVAM_BROWSER` | `auto` | `auto` \| `attach` (your open browser) \| `launch` (Danavam's own window); same as `danavam browser mode` |
 | `DANAVAM_CDP_URL` | detected | Local Chrome DevTools endpoint for `attach` mode |
 | `DANAVAM_CACHE_DIR` | `~/.danavam/cache` | Where the Windows process-cleanup helper is cached |
 | `DANAVAM_AUTO_TOOLS` | `1` | `0` disables built-in tools in the proxy |
+| `DANAVAM_AUTO_TEAM` | `1` | `0` disables automatic prompt-driven team debates in the proxy |
+| `DANAVAM_AUTO_TEAM_MAX_AGENTS` | `3` | Upper bound for automatic debate agents (2-5) |
+| `DANAVAM_AUTO_TEAM_MAX_ROUNDS` | `5` | Upper bound for automatic debate rounds (1-5) |
 | `DANAVAM_EXPERIENCE` | `1` | `0` disables the local experience journal and its learned hints |
 | `DANAVAM_UPSTREAM_TIMEOUT_MS` | `600000` | Provider request timeout |
 | `DANAVAM_PROXY_TOKEN` | generated | Use your own token |
@@ -996,6 +1298,13 @@ danavam import ~/danavam-backup.json
 | `DANAVAM_CONFIG_PATH` | `~/.danavam/executor-config.json` | Alternate executor config |
 | `DANAVAM_SKIP_LAUNCHER` | — | `1` = don't edit the PowerShell profile |
 | `DANAVAM_DEBUG` | — | `1` = print full error stacks |
+| `DANAVAM_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error`, `silent` |
+| `DANAVAM_LOG_CONSOLE` | `1` (0 in tests) | `1` = log to console, `0` = disable console output |
+| `DANAVAM_LOG_FILE` | `1` | `1` = log to file, `0` = disable file logging |
+| `DANAVAM_LOG_JSON_CONSOLE` | `0` | `1` = output structured JSON to console |
+| `DANAVAM_LOG_DIR` | `~/.danavam/logs` | Custom log directory |
+| `DANAVAM_LOG_MAX_SIZE` | `8388608` | Max log file size in bytes (8 MB) |
+| `DANAVAM_LOG_MAX_FILES` | `5` | Number of rotated log files to keep |
 
 Provider keys can also come from the standard `GROQ_API_KEY`, `NVIDIA_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` and `ANTHROPIC_API_KEY` variables. `GROQ_API_URL`, `NVIDIA_API_URL` and the other `*_API_URL` variables point a provider at a compatible endpoint.
 
@@ -1037,7 +1346,35 @@ Installer scripts (install Node.js if needed, then `danavam setup`): `scripts/in
 
 **Will it replace my normal `claude`?** No. `claude` stays normal; Danavam runs only with `claude danavam`.
 
-**Do I have to set up again after a reboot?** No. Settings are saved. The proxy restarts at login if you enabled autostart; otherwise `danavam ask` and `claude danavam` start it when needed (or run `danavam proxy start`).
+**How do I run normal Claude Code (with my Anthropic subscription) after installing Danavam?**
+
+After `danavam setup`, your `claude` command may be configured to use Danavam's proxy. To run normal Claude Code with your Anthropic subscription:
+
+1. **Quick fix (per session):**
+   ```bash
+   $env:ANTHROPIC_MODEL = "claude-opus-5"
+   claude
+   ```
+
+2. **Permanent fix (PowerShell):**
+   ```powershell
+   # Add to your PowerShell profile ($PROFILE)
+   $env:ANTHROPIC_MODEL = "claude-opus-5"
+   $env:CLAUDE_MODEL = "claude-opus-5"
+   ```
+   Then restart your terminal.
+
+3. **Switch back to Danavam mode:**
+   ```bash
+   # Option A: Use the wrapper (sets all proxy env vars automatically)
+   claude-danavam "your prompt"
+
+   # Option B: Use the explicit command
+   danavam claude nvidia    # or groq, openai, etc.
+   claude danavam           # runs through proxy
+   ```
+
+**Do I have to set up again after a reboot?** No. Settings are saved. The proxy restarts at login if you enabled autostart; otherwise `danavam ask` and `claude danavam` start it automatically when needed (or run `danavam proxy start` manually).
 
 **Where are my keys?** In per-tool files under your home folder (owner-only). `danavam config` lists them masked.
 
@@ -1076,6 +1413,12 @@ lib/experience.js          local experience journal, lessons and suggestions
 lib/report.js              task reports, diffs and evidence
 lib/redact.js              removes secrets from logs and reports
 lib/command-center.js      local dashboard API (+ lib/center-ui/)
+lib/chat-store.js          chat transcript and settings on disk (~/.danavam/chats)
+lib/claude-chat.js         runs the installed Claude Code CLI and parses stream-json
+lib/claude-launcher.js     the managed `claude danavam` PowerShell/cmd wrapper
+lib/chat-service.js        one live Claude turn per chat, persistence, browser events
+lib/browser-mcp.js         stdio MCP server: Danavam browser tools for Chat and `claude danavam`
+lib/browser-tools.js       Safe/Full browser tool split for Chat and `claude danavam`
 lib/scheduler.js           cron / interval / watch / git / webhook triggers
 scripts/install.*          installers (Node.js check → npm install → danavam setup)
 test/                      node:test suites (proxy, executor, security, CLI, platform, orchestration, browser QA, Command Center…)

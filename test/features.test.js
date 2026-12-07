@@ -76,6 +76,55 @@ describe('free models and the waterfall', () => {
     assert.ok(steps.some(s => s.provider === 'openrouter'));
   });
 
+  it('says the daily number is Danavam\'s estimate, not a provider message', () => {
+    const e = env();
+    freeModels.recordUsage({ provider: 'nvidia', model: 'nvidia/test', requests: 600 }, e);
+    const warning = freeModels.takeWarnings(e).find(w => w.provider === 'nvidia');
+    assert.ok(warning);
+    assert.match(warning.message, /local daily estimate/i);
+    assert.match(warning.message, /Not a provider message/i);
+    assert.strictEqual(warning.estimated, true);
+  });
+
+  it('turns the warning off with "warn": false and keeps the limits', () => {
+    const e = env();
+    fs.writeFileSync(path.join(home, 'limits.json'), JSON.stringify({
+      nvidia: { warn: false }
+    }));
+    freeModels.recordUsage({ provider: 'nvidia', requests: 900 }, e);
+    assert.strictEqual(freeModels.takeWarnings(e).length, 0);
+    const row = freeModels.report(e).providers.find(p => p.provider === 'nvidia');
+    assert.strictEqual(row.warn, false);
+    assert.strictEqual(row.requestsPerDay, 1000, 'the limit itself must stay');
+    assert.strictEqual(row.source, 'limits.json (provider)');
+  });
+
+  it('moves an exhausted provider to the end of the waterfall', () => {
+    const e = env();
+    freeModels.recordUsage({ provider: 'nvidia', requests: 1000 }, e);
+    const steps = freeModels.waterfallFor('groq', 'openai/gpt-oss-120b', {
+      env: e,
+      configured: () => true
+    });
+    assert.strictEqual(steps[0].provider, 'groq');
+    assert.strictEqual(steps[1].provider, 'openrouter', 'a healthy provider comes before an exhausted one');
+    assert.strictEqual(steps[steps.length - 1].provider, 'nvidia', 'it stays as a last resort');
+
+    const chosen = freeModels.waterfallFor('nvidia', 'nvidia/test-model', { env: e, configured: () => true });
+    assert.deepStrictEqual(chosen[0], { provider: 'nvidia', model: 'nvidia/test-model' }, 'the chosen model is still tried first');
+
+    const oldOrder = freeModels.waterfallFor('groq', 'g', { env: e, configured: () => true, skipExhausted: false });
+    assert.strictEqual(oldOrder[1].provider, 'nvidia', 'skipExhausted:false keeps the old order');
+  });
+
+  it('reports where every limit came from', () => {
+    const e = env();
+    const data = freeModels.report(e);
+    assert.strictEqual(data.estimated, true);
+    assert.match(data.note, /estimates/i);
+    assert.ok(data.providers.every(row => row.source && typeof row.estimated === 'boolean'));
+  });
+
   it('reports no warning for a local provider with no daily limit', () => {
     const e = env();
     freeModels.recordUsage({ provider: 'ollama', model: 'qwen2.5-coder', requests: 1000 }, e);

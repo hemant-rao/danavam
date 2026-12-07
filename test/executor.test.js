@@ -185,6 +185,27 @@ describe('File tool round-trip', () => {
       { path: relative },
       { sessionId: 'executor-test' }
     );
-    assert.strictEqual(read.content, content);
+    // C056: Content from files is marked as untrusted
+    assert.match(read.content, /^\[UNTRUSTED CONTENT/);
+    assert.match(read.content, /hello from danavam/);
+  });
+
+  it('re-runs an identical call instead of reusing a stale result', async () => {
+    const relative = 'cache-check.txt';
+    await executor.execute('system.write', { path: relative, content: 'first value' }, { sessionId: 'cache-test' });
+    const firstRead = await executor.execute('system.read', { path: relative }, { sessionId: 'cache-test' });
+    assert.match(firstRead.content, /first value/);
+
+    await executor.execute('system.write', { path: relative, content: 'second value' }, { sessionId: 'cache-test' });
+    const secondRead = await executor.execute('system.read', { path: relative }, { sessionId: 'cache-test' });
+    assert.match(secondRead.content, /second value/);
+    assert.strictEqual(secondRead._duplicate, true);
+
+    const command = `node -e "console.log(require('fs').readFileSync('${relative}','utf8').trim())"`;
+    const firstExec = await executor.execute('system.exec', { command }, { sessionId: 'cache-test' });
+    assert.match(firstExec.stdout, /second value/);
+    await executor.execute('system.write', { path: relative, content: 'third value' }, { sessionId: 'cache-test' });
+    const secondExec = await executor.execute('system.exec', { command }, { sessionId: 'cache-test' });
+    assert.match(secondExec.stdout, /third value/);
   });
 });

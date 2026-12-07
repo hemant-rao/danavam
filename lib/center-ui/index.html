@@ -7,15 +7,18 @@
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
+  <a href="#main" class="skip-link">Skip to main content</a>
   <header class="top">
-    <div class="brand"><span class="logo">◆</span> Danavam <span class="muted">Command Center</span></div>
-    <nav class="tabs" role="tablist">
-      <button class="tab active" data-view="tasks" role="tab">Tasks</button>
-      <button class="tab" data-view="approvals" role="tab">Approvals <span id="approvalCount" class="pill hidden">0</span></button>
-      <button class="tab" data-view="schedules" role="tab">Schedules</button>
-      <button class="tab" data-view="new" role="tab">New task</button>
+    <div class="brand"><span class="logo" aria-hidden="true">◆</span> Danavam <span class="muted">Command Center</span></div>
+    <nav class="tabs" role="tablist" aria-label="Main navigation">
+      <button class="tab active" data-view="tasks" role="tab" aria-selected="true" aria-controls="view-tasks" id="tab-tasks">Tasks</button>
+      <button class="tab" data-view="chat" role="tab" aria-selected="false" aria-controls="view-chat" id="tab-chat">Chat</button>
+      <button class="tab" data-view="approvals" role="tab" aria-selected="false" aria-controls="view-approvals" id="tab-approvals">Approvals <span id="approvalCount" class="pill hidden" aria-live="polite" aria-atomic="true">0</span></button>
+      <button class="tab" data-view="usage" role="tab" aria-selected="false" aria-controls="view-usage" id="tab-usage">Usage</button>
+      <button class="tab" data-view="schedules" role="tab" aria-selected="false" aria-controls="view-schedules" id="tab-schedules">Schedules</button>
+      <button class="tab" data-view="new" role="tab" aria-selected="false" aria-controls="view-new" id="tab-new">New task</button>
     </nav>
-    <div id="conn" class="conn">connecting…</div>
+    <div id="conn" class="conn" aria-live="polite" aria-atomic="true">connecting…</div>
   </header>
 
   <div id="tokenGate" class="gate hidden">
@@ -23,11 +26,13 @@
     <p>Open the link printed by <code>danavam center</code> (it carries a private token after <code>#token=</code>).</p>
   </div>
 
-  <main id="app">
-    <section id="view-tasks" class="view">
+  <main id="app" id="main">
+    <section id="view-tasks" class="view" role="tabpanel" aria-labelledby="tab-tasks">
       <aside class="list">
         <div class="filters">
+          <label for="search" class="visually-hidden">Search tasks</label>
           <input id="search" type="search" placeholder="Search tasks" aria-label="Search tasks">
+          <label for="stateFilter" class="visually-hidden">Filter by state</label>
           <select id="stateFilter" aria-label="Filter by state">
             <option value="">All states</option>
             <option value="RUNNING,VERIFYING,PLANNING,RECOVERING,APPROVAL_REQUIRED">Active</option>
@@ -38,42 +43,110 @@
             <option value="CANCELLED">Cancelled</option>
           </select>
         </div>
-        <ul id="taskList" class="tasks"></ul>
+        <ul id="taskList" class="tasks" role="listbox" aria-label="Task list"></ul>
       </aside>
-      <article id="detail" class="detail">
+      <article id="detail" class="detail" aria-live="polite">
         <div class="empty">Select a task to see its timeline, evidence and report.</div>
       </article>
     </section>
 
-    <section id="view-approvals" class="view hidden">
+    <section id="view-chat" class="view hidden" role="tabpanel" aria-labelledby="tab-chat">
+      <div class="chat-layout">
+        <aside class="chat-side">
+          <div class="chat-side-head">
+            <button id="newChat" class="btn primary" type="button">+ New chat</button>
+          </div>
+          <ul id="chatList" class="chat-list" role="listbox" aria-label="Chat sessions"></ul>
+          <p class="chat-side-note muted">Chats run Claude Code on this machine. Keep this dashboard link private.</p>
+        </aside>
+        <article class="chat-main">
+          <form id="chatNew" class="form chat-new hidden">
+            <h2>New chat</h2>
+            <p class="muted">The AI works inside the folder you choose. It can read and change files there, run commands on this machine, and drive a visible browser you can watch.</p>
+            <label for="chatWorkingDir">Project folder (absolute path)
+              <input id="chatWorkingDir" required placeholder="C:\projects\my-app">
+            </label>
+            <div class="row">
+              <label for="chatProfile">Engine auth
+                <select id="chatProfile"></select>
+              </label>
+              <label for="chatPermission">Permission mode
+                <select id="chatPermission"></select>
+              </label>
+            </div>
+            <p id="chatProfileHint" class="muted" aria-live="polite"></p>
+            <p id="chatBrowserHint" class="muted chat-browser-hint" aria-live="polite"></p>
+            <button type="submit" class="primary">Start chat</button>
+            <p id="chatNewResult" class="muted" aria-live="polite"></p>
+          </form>
+
+          <div id="chatPanel" class="chat-panel hidden">
+            <header class="chat-head">
+              <div class="chat-head-text">
+                <h2 id="chatTitle">Chat</h2>
+                <div id="chatMeta" class="muted mono"></div>
+              </div>
+              <div class="chat-head-actions">
+                <label class="check" for="chatFullAccess" title="Run commands and change files without asking">
+                  <input id="chatFullAccess" type="checkbox"> Full access
+                </label>
+                <button id="chatStop" class="btn danger hidden" type="button">⏹ Stop</button>
+                <button id="chatDelete" class="btn" type="button">Delete</button>
+              </div>
+            </header>
+            <div id="chatTranscript" class="chat-transcript" aria-live="polite"></div>
+            <form id="chatForm" class="chat-composer">
+              <label for="chatInput" class="visually-hidden">Message</label>
+              <textarea id="chatInput" rows="3" placeholder="Ask Danavam to inspect, change or run something…" required></textarea>
+              <div class="chat-composer-row">
+                <span id="chatStatus" class="muted" aria-live="polite"></span>
+                <button id="chatSend" class="primary" type="submit">Send</button>
+              </div>
+            </form>
+          </div>
+
+          <div id="chatEmpty" class="empty">Start a chat to work with Claude Code in a folder on this machine.</div>
+        </article>
+      </div>
+    </section>
+
+    <section id="view-approvals" class="view hidden" role="tabpanel" aria-labelledby="tab-approvals">
       <h2>Pending approvals</h2>
       <p class="muted">Deletes, pushes, publishing, deploys, destructive database commands, credential and security changes wait here until you decide. Approving asks twice.</p>
-      <div id="approvalList" class="cards"></div>
+      <div id="approvalList" class="cards" role="list" aria-label="Pending approvals"></div>
     </section>
 
-    <section id="view-schedules" class="view hidden">
+    <section id="view-usage" class="view hidden" role="tabpanel" aria-labelledby="tab-usage">
+      <h2>Free models usage & waterfall</h2>
+      <p class="muted" id="usageNote">These are Danavam's local daily estimates, not provider messages. At 100% Danavam moves to the next free model. Override in ~/.danavam/limits.json.</p>
+      <div id="usageProviders" class="cards" role="list" aria-label="Provider usage"></div>
+      <h3 class="usage-waterfall-title">Waterfall order after a limit</h3>
+      <div id="usageWaterfall" class="muted" aria-live="polite"></div>
+    </section>
+
+    <section id="view-schedules" class="view hidden" role="tabpanel" aria-labelledby="tab-schedules">
       <h2>Schedules</h2>
-      <p class="muted" id="scheduleNote"></p>
-      <div id="scheduleList" class="cards"></div>
+      <p class="muted" id="scheduleNote" aria-live="polite"></p>
+      <div id="scheduleList" class="cards" role="list" aria-label="Scheduled tasks"></div>
     </section>
 
-    <section id="view-new" class="view hidden">
+    <section id="view-new" class="view hidden" role="tabpanel" aria-labelledby="tab-new">
       <h2>Start a task</h2>
       <form id="newTask" class="form">
-        <label>Objective<textarea id="objective" rows="4" required placeholder="e.g. Add a dark-mode toggle to the settings page and test it"></textarea></label>
-        <label>Project folder (absolute path)<input id="workingDir" required placeholder="C:\projects\my-app"></label>
+        <label for="objective">Objective<textarea id="objective" rows="4" required placeholder="e.g. Add a dark-mode toggle to the settings page and test it"></textarea></label>
+        <label for="workingDir">Project folder (absolute path)<input id="workingDir" required placeholder="C:\projects\my-app"></label>
         <div class="row">
-          <label>Effort
+          <label for="effort">Effort
             <select id="effort"><option value="low">low</option><option value="medium" selected>medium</option><option value="high">high</option></select>
           </label>
           <label class="check"><input id="approvePlan" type="checkbox"> Approve the plan before changes</label>
           <label class="check"><input id="autoApprove" type="checkbox"> Auto-approve risky actions (recorded, not asked)</label>
-          <label>Browser QA
+          <label for="browser">Browser QA
             <select id="browser"><option value="">auto</option><option value="true">required</option><option value="false">off</option></select>
           </label>
         </div>
         <button type="submit" class="primary">Start task</button>
-        <p id="newResult" class="muted"></p>
+        <p id="newResult" class="muted" aria-live="polite"></p>
       </form>
     </section>
   </main>

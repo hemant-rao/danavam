@@ -103,7 +103,8 @@ before(async () => {
     NVIDIA_API_URL: `http://127.0.0.1:${PROVIDER_PORT}/v1/chat/completions`,
     NVIDIA_KEY_PATH: '',
     FORCE_COLOR: '0',
-    NO_COLOR: '1'
+    NO_COLOR: '1',
+    NODE_TEST_CONTEXT: '1'
   };
   delete env.NVIDIA_KEY_PATH;
 });

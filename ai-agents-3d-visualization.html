@@ -1,0 +1,1192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Agents 3D Visualization</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            overflow: hidden;
+            background: #0a0a0f;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        #canvas-container {
+            width: 100vw;
+            height: 100vh;
+            position: relative;
+        }
+        #ui-overlay {
+            position: fixed;
+            top: 20px;
+            left: 20px;
+            right: 20px;
+            bottom: 20px;
+            pointer-events: none;
+            z-index: 10;
+        }
+        .panel {
+            pointer-events: auto;
+            background: rgba(10, 10, 15, 0.85);
+            border: 1px solid rgba(0, 212, 255, 0.3);
+            border-radius: 12px;
+            padding: 20px;
+            backdrop-filter: blur(10px);
+            color: #e0e0e0;
+        }
+        .top-panel {
+            position: absolute;
+            top: 0;
+            left: 50%;
+            transform: translateX(-50%);
+            min-width: 300px;
+            text-align: center;
+        }
+        .side-panel {
+            position: absolute;
+            top: 50%;
+            transform: translateY(-50%);
+            width: 280px;
+            max-height: 60vh;
+            overflow-y: auto;
+        }
+        .left-panel { left: 0; }
+        .right-panel { right: 0; }
+        .bottom-panel {
+            position: absolute;
+            bottom: 0;
+            left: 50%;
+            transform: translateX(-50%);
+            min-width: 400px;
+            display: flex;
+            gap: 12px;
+            flex-wrap: wrap;
+            justify-content: center;
+        }
+        h1 {
+            font-size: 1.5rem;
+            font-weight: 600;
+            background: linear-gradient(135deg, #00d4ff, #7c3aed);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+            margin-bottom: 8px;
+        }
+        .subtitle {
+            font-size: 0.85rem;
+            color: #888;
+        }
+        .agent-list {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .agent-item {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 10px;
+            background: rgba(255,255,255,0.05);
+            border-radius: 8px;
+            cursor: pointer;
+            transition: all 0.2s;
+            border: 1px solid transparent;
+        }
+        .agent-item:hover {
+            background: rgba(0, 212, 255, 0.1);
+            border-color: rgba(0, 212, 255, 0.3);
+        }
+        .agent-item.selected {
+            border-color: #00d4ff;
+            background: rgba(0, 212, 255, 0.15);
+        }
+        .agent-color {
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            flex-shrink: 0;
+        }
+        .agent-info {
+            flex: 1;
+            text-align: left;
+        }
+        .agent-name {
+            font-weight: 500;
+            font-size: 0.9rem;
+        }
+        .agent-role {
+            font-size: 0.75rem;
+            color: #888;
+        }
+        .agent-stats {
+            display: flex;
+            gap: 16px;
+            font-size: 0.75rem;
+            color: #aaa;
+        }
+        .stat {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+        }
+        .controls {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .btn {
+            padding: 10px 20px;
+            border: none;
+            border-radius: 8px;
+            background: linear-gradient(135deg, #1a1a2e, #16213e);
+            color: #e0e0e0;
+            font-size: 0.85rem;
+            cursor: pointer;
+            transition: all 0.2s;
+            border: 1px solid rgba(255,255,255,0.1);
+        }
+        .btn:hover {
+            background: linear-gradient(135deg, #00d4ff, #7c3aed);
+            color: #0a0a0f;
+            border-color: transparent;
+        }
+        .btn.active {
+            background: linear-gradient(135deg, #00d4ff, #7c3aed);
+            color: #0a0a0f;
+        }
+        .info-panel {
+            position: absolute;
+            bottom: 80px;
+            left: 50%;
+            transform: translateX(-50%);
+            min-width: 300px;
+            max-width: 500px;
+        }
+        .connection-lines {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            z-index: 1;
+        }
+        @keyframes pulse {
+            0%, 100% { opacity: 0.3; }
+            50% { opacity: 1; }
+        }
+        .pulse {
+            animation: pulse 2s ease-in-out infinite;
+        }
+        @media (max-width: 768px) {
+            .side-panel {
+                display: none;
+            }
+            .bottom-panel {
+                flex-direction: column;
+                align-items: stretch;
+            }
+            .btn {
+                width: 100%;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div id="canvas-container"></div>
+    <div id="ui-overlay">
+        <div class="panel top-panel">
+            <h1>AI Agent Network</h1>
+            <div class="subtitle">Real-time 3D Visualization of Autonomous Agents</div>
+        </div>
+        
+        <div class="panel side-panel left-panel">
+            <h3 style="margin-bottom: 16px; color: #00d4ff; font-size: 0.9rem;">Active Agents</h3>
+            <div class="agent-list" id="agent-list"></div>
+        </div>
+        
+        <div class="panel side-panel right-panel">
+            <h3 style="margin-bottom: 16px; color: #7c3aed; font-size: 0.9rem;">Agent Details</h3>
+            <div id="agent-details">
+                <p style="color: #666; font-size: 0.85rem;">Select an agent to view details</p>
+            </div>
+        </div>
+        
+        <div class="panel bottom-panel">
+            <button class="btn" id="btn-pause" onclick="togglePause()">Pause Animation</button>
+            <button class="btn" id="btn-topology" onclick="toggleTopology()">Show Connections</button>
+            <button class="btn" id="btn-trails" onclick="toggleTrails()">Particle Trails</button>
+            <button class="btn" id="btn-focus" onclick="focusSelected()">Focus Selected</button>
+            <button class="btn" id="btn-reset" onclick="resetView()">Reset View</button>
+        </div>
+        
+        <div class="panel info-panel" id="info-panel">
+            <div id="network-stats" style="display: flex; gap: 24px; justify-content: center; flex-wrap: wrap;">
+                <div class="stat"><span>🤖</span><span>Agents: <span id="stat-agents">0</span></span></div>
+                <div class="stat"><span>🔗</span><span>Connections: <span id="stat-connections">0</span></span></div>
+                <div class="stat"><span>⚡</span><span>Tasks Active: <span id="stat-tasks">0</span></span></div>
+                <div class="stat"><span>📊</span><span>Throughput: <span id="stat-throughput">0/s</span></span></div>
+            </div>
+        </div>
+    </div>
+
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+    </script>
+    
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+        import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
+
+        // ============================================
+        // CONFIGURATION
+        // ============================================
+        const CONFIG = {
+            agentCount: 12,
+            connectionRadius: 15,
+            movementSpeed: 0.02,
+            pulseSpeed: 0.003,
+            trailLength: 30,
+            colors: {
+                planner: 0x00d4ff,
+                coder: 0x7c3aed,
+                reviewer: 0x00ff88,
+                tester: 0xff6b35,
+                researcher: 0xffd700,
+                coordinator: 0xff3366,
+                architect: 0x00b4d8,
+                optimizer: 0x9b59b6,
+                monitor: 0x00cec9,
+                deployer: 0xe17055,
+                analyst: 0x6c5ce7,
+                sentinel: 0xfd79a8
+            },
+            roles: [
+                { name: 'Planner', role: 'Task Decomposition', color: 'planner', icon: '📋' },
+                { name: 'Coder', role: 'Implementation', color: 'coder', icon: '💻' },
+                { name: 'Reviewer', role: 'Code Review', color: 'reviewer', icon: '👁️' },
+                { name: 'Tester', role: 'Quality Assurance', color: 'tester', icon: '🧪' },
+                { name: 'Researcher', role: 'Knowledge Gathering', color: 'researcher', icon: '🔬' },
+                { name: 'Coordinator', role: 'Orchestration', color: 'coordinator', icon: '🎯' },
+                { name: 'Architect', role: 'System Design', color: 'architect', icon: '🏗️' },
+                { name: 'Optimizer', role: 'Performance Tuning', color: 'optimizer', icon: '⚡' },
+                { name: 'Monitor', role: 'Observability', color: 'monitor', icon: '📈' },
+                { name: 'Deployer', role: 'Release Management', color: 'deployer', icon: '🚀' },
+                { name: 'Analyst', role: 'Data Analysis', color: 'analyst', icon: '📊' },
+                { name: 'Sentinel', role: 'Security & Safety', color: 'sentinel', icon: '🛡️' }
+            ]
+        };
+
+        // ============================================
+        // GLOBAL STATE
+        // ============================================
+        let scene, camera, renderer, composer, controls;
+        let agents = [];
+        let connections = [];
+        let particles = [];
+        let trails = [];
+        let selectedAgent = null;
+        let isPaused = false;
+        let showConnections = true;
+        let showTrails = true;
+        let time = 0;
+        let mouse = new THREE.Vector2();
+        let raycaster = new THREE.Raycaster();
+        let connectionLines = null;
+
+        // ============================================
+        // INITIALIZATION
+        // ============================================
+        function init() {
+            // Scene
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x0a0a0f);
+            scene.fog = new THREE.FogExp2(0x0a0a0f, 0.008);
+
+            // Camera
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 10, 35);
+
+            // Renderer
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            renderer.toneMappingExposure = 1.2;
+            document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+            // Controls
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.05;
+            controls.minDistance = 15;
+            controls.maxDistance = 100;
+            controls.maxPolarAngle = Math.PI / 2 - 0.05;
+
+            // Post-processing
+            setupPostProcessing();
+
+            // Create agents
+            createAgents();
+            
+            // Create environment
+            createEnvironment();
+            
+            // Create particle system
+            createParticleSystem();
+
+            // Event listeners
+            window.addEventListener('resize', onResize);
+            renderer.domElement.addEventListener('mousemove', onMouseMove);
+            renderer.domElement.addEventListener('click', onClick);
+            renderer.domElement.addEventListener('touchstart', onTouchStart, { passive: true });
+
+            // Populate UI
+            populateAgentList();
+            updateStats();
+
+            // Start animation
+            animate();
+        }
+
+        function setupPostProcessing() {
+            composer = new EffectComposer(renderer);
+            composer.addPass(new RenderPass(scene, camera));
+
+            const bloomPass = new UnrealBloomPass(
+                new THREE.Vector2(window.innerWidth, window.innerHeight),
+                0.8, 0.4, 0.6
+            );
+            bloomPass.threshold = 0.3;
+            bloomPass.strength = 0.6;
+            bloomPass.radius = 0.5;
+            composer.addPass(bloomPass);
+
+            const fxaaPass = new ShaderPass(FXAAShader);
+            fxaaPass.material.uniforms['resolution'].value.set(1 / window.innerWidth, 1 / window.innerHeight);
+            composer.addPass(fxaaPass);
+        }
+
+        // ============================================
+        // AGENT CREATION
+        // ============================================
+        function createAgents() {
+            CONFIG.roles.forEach((role, index) => {
+                const agent = createAgent(role, index);
+                agents.push(agent);
+                scene.add(agent.group);
+            });
+            
+            // Create initial connections
+            updateConnections();
+        }
+
+        function createAgent(role, index) {
+            const group = new THREE.Group();
+            const color = new THREE.Color(CONFIG.colors[role.color]);
+            
+            // Position in a sphere formation
+            const phi = Math.acos(-1 + (2 * index) / CONFIG.agentCount);
+            const theta = Math.sqrt(CONFIG.agentCount * Math.PI) * phi;
+            const radius = 12 + Math.random() * 4;
+            
+            group.position.set(
+                radius * Math.sin(phi) * Math.cos(theta),
+                (Math.random() - 0.5) * 8,
+                radius * Math.sin(phi) * Math.sin(theta)
+            );
+
+            // Core geometry - layered spheres
+            const coreGeometry = new THREE.IcosahedronGeometry(1.2, 1);
+            const coreMaterial = new THREE.MeshPhysicalMaterial({
+                color: color,
+                metalness: 0.3,
+                roughness: 0.2,
+                transmission: 0.3,
+                thickness: 0.5,
+                clearcoat: 1,
+                clearcoatRoughness: 0.1,
+                emissive: color,
+                emissiveIntensity: 0.3
+            });
+            const core = new THREE.Mesh(coreGeometry, coreMaterial);
+            core.userData = { type: 'core', agentIndex: index };
+            group.add(core);
+
+            // Outer glow shell
+            const shellGeometry = new THREE.IcosahedronGeometry(1.6, 0);
+            const shellMaterial = new THREE.MeshBasicMaterial({
+                color: color,
+                transparent: true,
+                opacity: 0.15,
+                side: THREE.BackSide
+            });
+            const shell = new THREE.Mesh(shellGeometry, shellMaterial);
+            group.add(shell);
+
+            // Orbital rings
+            const rings = [];
+            for (let i = 0; i < 3; i++) {
+                const ringGeometry = new THREE.RingGeometry(2 + i * 0.5, 2.2 + i * 0.5, 32);
+                const ringMaterial = new THREE.MeshBasicMaterial({
+                    color: color,
+                    transparent: true,
+                    opacity: 0.1,
+                    side: THREE.DoubleSide
+                });
+                const ring = new THREE.Mesh(ringGeometry, ringMaterial);
+                ring.rotation.x = -Math.PI / 2;
+                ring.rotation.z = Math.random() * Math.PI;
+                ring.userData = { rotationSpeed: (Math.random() - 0.5) * 0.005, index: i };
+                rings.push(ring);
+                group.add(ring);
+            }
+
+            // Activity particles around agent
+            const activityParticles = createActivityParticles(color, group.position.clone());
+            
+            // Data properties
+            const agentData = {
+                group,
+                core,
+                shell,
+                rings,
+                activityParticles,
+                role: role,
+                index: index,
+                basePosition: group.position.clone(),
+                targetPosition: group.position.clone(),
+                velocity: new THREE.Vector3(),
+                energy: 0.5 + Math.random() * 0.5,
+                taskLoad: Math.random(),
+                connections: [],
+                isActive: false,
+                pulsePhase: Math.random() * Math.PI * 2,
+                trailPoints: [],
+                lastTrailTime: 0
+            };
+
+            return agentData;
+        }
+
+        function createActivityParticles(color, position) {
+            const count = 20;
+            const geometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(count * 3);
+            const sizes = new Float32Array(count);
+            const alphas = new Float32Array(count);
+            const velocities = [];
+
+            for (let i = 0; i < count; i++) {
+                const radius = 1.8 + Math.random() * 1.5;
+                const phi = Math.random() * Math.PI * 2;
+                const theta = Math.acos(2 * Math.random() - 1);
+                
+                positions[i * 3] = position.x + radius * Math.sin(theta) * Math.cos(phi);
+                positions[i * 3 + 1] = position.y + radius * Math.sin(theta) * Math.sin(phi);
+                positions[i * 3 + 2] = position.z + radius * Math.cos(theta);
+                
+                sizes[i] = 0.05 + Math.random() * 0.1;
+                alphas[i] = 0.3 + Math.random() * 0.5;
+                
+                velocities.push(new THREE.Vector3(
+                    (Math.random() - 0.5) * 0.02,
+                    (Math.random() - 0.5) * 0.02,
+                    (Math.random() - 0.5) * 0.02
+                ));
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+            geometry.setAttribute('alpha', new THREE.BufferAttribute(alphas, 1));
+
+            const material = new THREE.PointsMaterial({
+                color: color,
+                size: 0.15,
+                transparent: true,
+                opacity: 0.8,
+                vertexColors: false,
+                sizeAttenuation: true
+            });
+
+            const points = new THREE.Points(geometry, material);
+            points.userData = { velocities, originalPositions: positions.slice() };
+            scene.add(points);
+
+            return { points, geometry, material, velocities };
+        }
+
+        // ============================================
+        // ENVIRONMENT
+        // ============================================
+        function createEnvironment() {
+            // Grid floor
+            const gridHelper = new THREE.GridHelper(80, 80, 0x00d4ff, 0x1a1a2e);
+            gridHelper.material.opacity = 0.15;
+            gridHelper.material.transparent = true;
+            gridHelper.position.y = -10;
+            scene.add(gridHelper);
+
+            // Ambient particles
+            const ambientCount = 500;
+            const ambientGeometry = new THREE.BufferGeometry();
+            const ambientPositions = new Float32Array(ambientCount * 3);
+            const ambientSizes = new Float32Array(ambientCount);
+            const ambientColors = new Float32Array(ambientCount * 3);
+
+            const colorOptions = [
+                new THREE.Color(0x00d4ff),
+                new THREE.Color(0x7c3aed),
+                new THREE.Color(0x00ff88),
+                new THREE.Color(0xffd700)
+            ];
+
+            for (let i = 0; i < ambientCount; i++) {
+                ambientPositions[i * 3] = (Math.random() - 0.5) * 100;
+                ambientPositions[i * 3 + 1] = (Math.random() - 0.5) * 50 - 5;
+                ambientPositions[i * 3 + 2] = (Math.random() - 0.5) * 100;
+                ambientSizes[i] = Math.random() * 0.3 + 0.1;
+                const c = colorOptions[Math.floor(Math.random() * colorOptions.length)];
+                ambientColors[i * 3] = c.r;
+                ambientColors[i * 3 + 1] = c.g;
+                ambientColors[i * 3 + 2] = c.b;
+            }
+
+            ambientGeometry.setAttribute('position', new THREE.BufferAttribute(ambientPositions, 3));
+            ambientGeometry.setAttribute('size', new THREE.BufferAttribute(ambientSizes, 1));
+            ambientGeometry.setAttribute('color', new THREE.BufferAttribute(ambientColors, 3));
+
+            const ambientMaterial = new THREE.PointsMaterial({
+                size: 0.5,
+                transparent: true,
+                opacity: 0.4,
+                vertexColors: true,
+                sizeAttenuation: true
+            });
+
+            const ambientParticles = new THREE.Points(ambientGeometry, ambientMaterial);
+            scene.add(ambientParticles);
+            scene.userData.ambientParticles = ambientParticles;
+
+            // Lights
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
+            scene.add(ambientLight);
+
+            const directionalLight = new THREE.DirectionalLight(0x00d4ff, 0.5);
+            directionalLight.position.set(20, 30, 20);
+            scene.add(directionalLight);
+
+            const directionalLight2 = new THREE.DirectionalLight(0x7c3aed, 0.3);
+            directionalLight2.position.set(-20, 20, -20);
+            scene.add(directionalLight2);
+
+            // Point lights for each agent (added dynamically)
+        }
+
+        function createParticleSystem() {
+            // Connection particles
+            const connectionParticleCount = 200;
+            const geometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(connectionParticleCount * 3);
+            const colors = new Float32Array(connectionParticleCount * 3);
+            const sizes = new Float32Array(connectionParticleCount);
+            const alphas = new Float32Array(connectionParticleCount);
+
+            for (let i = 0; i < connectionParticleCount; i++) {
+                positions[i * 3] = 0;
+                positions[i * 3 + 1] = -100;
+                positions[i * 3 + 2] = 0;
+                colors[i * 3] = 0;
+                colors[i * 3 + 1] = 0.8;
+                colors[i * 3 + 2] = 1;
+                sizes[i] = 0.1;
+                alphas[i] = 0;
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+            geometry.setAttribute('alpha', new THREE.BufferAttribute(alphas, 1));
+
+            const material = new THREE.PointsMaterial({
+                size: 0.3,
+                transparent: true,
+                opacity: 1,
+                vertexColors: true,
+                sizeAttenuation: true,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending
+            });
+
+            connectionLines = new THREE.Points(geometry, material);
+            connectionLines.userData = { 
+                particles: [],
+                maxParticles: connectionParticleCount
+            };
+            scene.add(connectionLines);
+        }
+
+        // ============================================
+        // CONNECTIONS
+        // ============================================
+        function updateConnections() {
+            connections = [];
+            for (let i = 0; i < agents.length; i++) {
+                for (let j = i + 1; j < agents.length; j++) {
+                    const dist = agents[i].group.position.distanceTo(agents[j].group.position);
+                    if (dist < CONFIG.connectionRadius) {
+                        const strength = 1 - dist / CONFIG.connectionRadius;
+                        connections.push({ from: i, to: j, strength, dist });
+                        agents[i].connections.push(j);
+                        agents[j].connections.push(i);
+                    }
+                }
+            }
+        }
+
+        // ============================================
+        // UI
+        // ============================================
+        function populateAgentList() {
+            const list = document.getElementById('agent-list');
+            list.innerHTML = '';
+            
+            agents.forEach((agent, index) => {
+                const item = document.createElement('div');
+                item.className = 'agent-item';
+                item.dataset.index = index;
+                item.onclick = () => selectAgent(index);
+                
+                const colorHex = '#' + CONFIG.colors[agent.role.color].toString(16).padStart(6, '0');
+                
+                item.innerHTML = `
+                    <div class="agent-color" style="background: ${colorHex}; box-shadow: 0 0 8px ${colorHex};"></div>
+                    <div class="agent-info">
+                        <div class="agent-name">${agent.role.icon} ${agent.role.name}</div>
+                        <div class="agent-role">${agent.role.role}</div>
+                    </div>
+                    <div class="agent-stats">
+                        <div class="stat">⚡ ${Math.round(agent.energy * 100)}%</div>
+                        <div class="stat">📦 ${Math.round(agent.taskLoad * 100)}%</div>
+                    </div>
+                `;
+                
+                list.appendChild(item);
+            });
+        }
+
+        function selectAgent(index) {
+            // Update UI
+            document.querySelectorAll('.agent-item').forEach((el, i) => {
+                el.classList.toggle('selected', i === index);
+            });
+            
+            selectedAgent = agents[index];
+            
+            // Update details panel
+            updateAgentDetails(selectedAgent);
+            
+            // Visual feedback
+            agents.forEach((a, i) => {
+                if (i === index) {
+                    a.core.material.emissiveIntensity = 1;
+                    a.shell.material.opacity = 0.4;
+                } else {
+                    a.core.material.emissiveIntensity = 0.3;
+                    a.shell.material.opacity = 0.15;
+                }
+            });
+        }
+
+        function updateAgentDetails(agent) {
+            const details = document.getElementById('agent-details');
+            const colorHex = '#' + CONFIG.colors[agent.role.color].toString(16).padStart(6, '0');
+            
+            details.innerHTML = `
+                <div style="margin-bottom: 16px;">
+                    <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 12px;">
+                        <div class="agent-color" style="background: ${colorHex}; width: 24px; height: 24px; box-shadow: 0 0 12px ${colorHex};"></div>
+                        <div>
+                            <div style="font-weight: 600; font-size: 1.1rem;">${agent.role.icon} ${agent.role.name}</div>
+                            <div style="color: #888; font-size: 0.85rem;">${agent.role.role}</div>
+                        </div>
+                    </div>
+                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+                        <div class="stat-bar">
+                            <div style="display: flex; justify-content: space-between; margin-bottom: 4px;">
+                                <span style="font-size: 0.8rem;">Energy</span>
+                                <span style="font-size: 0.8rem; color: ${colorHex};">${Math.round(agent.energy * 100)}%</span>
+                            </div>
+                            <div style="height: 6px; background: rgba(255,255,255,0.1); border-radius: 3px; overflow: hidden;">
+                                <div style="width: ${agent.energy * 100}%; height: 100%; background: ${colorHex}; border-radius: 3px; transition: width 0.3s;"></div>
+                            </div>
+                        </div>
+                        <div class="stat-bar">
+                            <div style="display: flex; justify-content: space-between; margin-bottom: 4px;">
+                                <span style="font-size: 0.8rem;">Task Load</span>
+                                <span style="font-size: 0.8rem; color: ${colorHex};">${Math.round(agent.taskLoad * 100)}%</span>
+                            </div>
+                            <div style="height: 6px; background: rgba(255,255,255,0.1); border-radius: 3px; overflow: hidden;">
+                                <div style="width: ${agent.taskLoad * 100}%; height: 100%; background: ${colorHex}; border-radius: 3px; transition: width 0.3s;"></div>
+                            </div>
+                        </div>
+                        <div class="stat-bar">
+                            <div style="display: flex; justify-content: space-between; margin-bottom: 4px;">
+                                <span style="font-size: 0.8rem;">Connections</span>
+                                <span style="font-size: 0.8rem; color: ${colorHex};">${agent.connections.length}</span>
+                            </div>
+                            <div style="height: 6px; background: rgba(255,255,255,0.1); border-radius: 3px; overflow: hidden;">
+                                <div style="width: ${Math.min(agent.connections.length / 5 * 100, 100)}%; height: 100%; background: ${colorHex}; border-radius: 3px;"></div>
+                            </div>
+                        </div>
+                        <div class="stat-bar">
+                            <div style="display: flex; justify-content: space-between; margin-bottom: 4px;">
+                                <span style="font-size: 0.8rem;">Status</span>
+                                <span style="font-size: 0.8rem; color: ${agent.isActive ? '#00ff88' : '#ffd700'};">${agent.isActive ? 'Active' : 'Idle'}</span>
+                            </div>
+                            <div style="height: 6px; background: rgba(255,255,255,0.1); border-radius: 3px; overflow: hidden;">
+                                <div style="width: ${agent.isActive ? 100 : 30}%; height: 100%; background: ${agent.isActive ? '#00ff88' : '#ffd700'}; border-radius: 3px;"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div style="font-size: 0.8rem; color: #888; line-height: 1.8;">
+                    <strong>Position:</strong> (${agent.group.position.x.toFixed(1)}, ${agent.group.position.y.toFixed(1)}, ${agent.group.position.z.toFixed(1)})<br>
+                    <strong>Velocity:</strong> ${agent.velocity.length().toFixed(3)}<br>
+                    <strong>Pulse Phase:</strong> ${agent.pulsePhase.toFixed(2)}
+                </div>
+            `;
+        }
+
+        function updateStats() {
+            const activeTasks = agents.filter(a => a.isActive).length;
+            document.getElementById('stat-agents').textContent = agents.length;
+            document.getElementById('stat-connections').textContent = connections.length;
+            document.getElementById('stat-tasks').textContent = activeTasks;
+            document.getElementById('stat-throughput').textContent = (activeTasks * 0.5 + Math.random() * 2).toFixed(1);
+        }
+
+        // ============================================
+        // ANIMATION
+        // ============================================
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            if (!isPaused) {
+                time += 0.016;
+                updateAgents();
+                updateConnections();
+                updateParticles();
+                updateEnvironment();
+                updateTrails();
+            }
+            
+            controls.update();
+            
+            // Render with post-processing
+            composer.render();
+        }
+
+        function updateAgents() {
+            agents.forEach((agent, index) => {
+                // Wandering behavior
+                const wanderForce = new THREE.Vector3(
+                    Math.sin(time * 0.5 + index) * 0.01,
+                    Math.sin(time * 0.3 + index * 2) * 0.005,
+                    Math.cos(time * 0.5 + index) * 0.01
+                );
+                
+                // Separation from other agents
+                const separation = new THREE.Vector3();
+                agents.forEach((other, j) => {
+                    if (index !== j) {
+                        const diff = new THREE.Vector3().subVectors(agent.group.position, other.group.position);
+                        const dist = diff.length();
+                        if (dist < 8 && dist > 0) {
+                            diff.normalize().divideScalar(dist);
+                            separation.add(diff);
+                        }
+                    }
+                });
+                separation.multiplyScalar(0.05);
+
+                // Attraction to center (weak)
+                const centerForce = new THREE.Vector3().subVectors(new THREE.Vector3(0, 0, 0), agent.group.position).multiplyScalar(0.0005);
+
+                // Apply forces
+                agent.velocity.add(wanderForce).add(separation).add(centerForce);
+                agent.velocity.multiplyScalar(0.95); // Damping
+                agent.velocity.clampLength(0, 0.15);
+                
+                agent.group.position.add(agent.velocity);
+
+                // Update activity particles
+                updateActivityParticles(agent);
+
+                // Pulse animation
+                agent.pulsePhase += CONFIG.pulseSpeed;
+                const pulse = Math.sin(agent.pulsePhase) * 0.1 + 1;
+                agent.core.scale.setScalar(pulse);
+                agent.shell.scale.setScalar(pulse * 1.1);
+                
+                // Ring rotation
+                agent.rings.forEach((ring, i) => {
+                    ring.rotation.z += ring.userData.rotationSpeed;
+                    ring.scale.setScalar(pulse);
+                });
+
+                // Emissive intensity based on activity
+                const baseEmissive = agent.isActive ? 0.8 : 0.3;
+                agent.core.material.emissiveIntensity = baseEmissive + Math.sin(time * 3 + index) * 0.2;
+
+                // Random task activation
+                if (Math.random() < 0.003) {
+                    agent.isActive = !agent.isActive;
+                    agent.taskLoad = agent.isActive ? 0.3 + Math.random() * 0.7 : Math.random() * 0.3;
+                }
+
+                // Task load changes
+                if (agent.isActive) {
+                    agent.taskLoad += (Math.random() - 0.5) * 0.02;
+                    agent.taskLoad = THREE.MathUtils.clamp(agent.taskLoad, 0.2, 1);
+                    agent.energy = Math.max(0.1, agent.energy - 0.0005);
+                } else {
+                    agent.energy = Math.min(1, agent.energy + 0.001);
+                }
+
+                // Trail points
+                if (showTrails && agent.group.position.distanceTo(agent.trailPoints[agent.trailPoints.length - 1] || agent.group.position) > 0.5) {
+                    agent.trailPoints.push(agent.group.position.clone());
+                    if (agent.trailPoints.length > CONFIG.trailLength) {
+                        agent.trailPoints.shift();
+                    }
+                }
+            });
+            
+            updateStats();
+        }
+
+        function updateActivityParticles(agent) {
+            const { points, geometry, velocities } = agent.activityParticles;
+            const positions = geometry.attributes.position.array;
+            const alphas = geometry.attributes.alpha.array;
+            
+            for (let i = 0; i < velocities.length; i++) {
+                positions[i * 3] += velocities[i].x;
+                positions[i * 3 + 1] += velocities[i].y;
+                positions[i * 3 + 2] += velocities[i].z;
+                
+                // Orbit around agent
+                const toCenter = new THREE.Vector3().subVectors(agent.group.position, new THREE.Vector3(
+                    positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]
+                ));
+                const dist = toCenter.length();
+                
+                if (dist > 3.5) {
+                    toCenter.normalize().multiplyScalar(0.02);
+                    velocities[i].add(toCenter);
+                } else if (dist < 1.8) {
+                    toCenter.normalize().multiplyScalar(-0.02);
+                    velocities[i].add(toCenter);
+                }
+                
+                velocities[i].multiplyScalar(0.98);
+                
+                // Pulsing alpha
+                alphas[i] = 0.3 + Math.sin(time * 2 + i) * 0.2;
+            }
+            
+            geometry.attributes.position.needsUpdate = true;
+            geometry.attributes.alpha.needsUpdate = true;
+            points.position.copy(agent.group.position);
+        }
+
+        function updateParticles() {
+            // Connection particles
+            const connParticles = connectionLines.userData;
+            const positions = connectionLines.geometry.attributes.position.array;
+            const colors = connectionLines.geometry.attributes.color.array;
+            const alphas = connectionLines.geometry.attributes.alpha.array;
+            const sizes = connectionLines.geometry.attributes.size.array;
+            
+            // Reset all
+            for (let i = 0; i < connParticles.maxParticles; i++) {
+                alphas[i] *= 0.95;
+                if (alphas[i] < 0.01) {
+                    alphas[i] = 0;
+                    positions[i * 3] = 0;
+                    positions[i * 3 + 1] = -100;
+                    positions[i * 3 + 2] = 0;
+                } else {
+                    // Move along connection
+                    const p = connParticles.particles[i];
+                    if (p) {
+                        p.progress += p.speed;
+                        if (p.progress >= 1) {
+                            p.progress = 0;
+                            p.from = p.to;
+                            // Find next connection
+                            const fromAgent = agents[p.from];
+                            if (fromAgent.connections.length > 0) {
+                                p.to = fromAgent.connections[Math.floor(Math.random() * fromAgent.connections.length)];
+                            }
+                        }
+                        const fromPos = agents[p.from].group.position;
+                        const toPos = agents[p.to].group.position;
+                        const currentPos = new THREE.Vector3().lerpVectors(fromPos, toPos, p.progress);
+                        positions[i * 3] = currentPos.x;
+                        positions[i * 3 + 1] = currentPos.y;
+                        positions[i * 3 + 2] = currentPos.z;
+                        alphas[i] = Math.sin(p.progress * Math.PI) * 0.8;
+                        sizes[i] = 0.15 + Math.sin(p.progress * Math.PI) * 0.1;
+                    }
+                }
+            }
+            
+            // Spawn new particles on active connections
+            if (showConnections && Math.random() < 0.3) {
+                const activeConnections = connections.filter(c => 
+                    agents[c.from].isActive || agents[c.to].isActive
+                );
+                if (activeConnections.length > 0) {
+                    const conn = activeConnections[Math.floor(Math.random() * activeConnections.length)];
+                    // Find free particle slot
+                    for (let i = 0; i < connParticles.maxParticles; i++) {
+                        if (alphas[i] < 0.01) {
+                            connParticles.particles[i] = {
+                                from: conn.from,
+                                to: conn.to,
+                                progress: 0,
+                                speed: 0.02 + Math.random() * 0.03
+                            };
+                            const fromColor = new THREE.Color(CONFIG.colors[agents[conn.from].role.color]);
+                            const toColor = new THREE.Color(CONFIG.colors[agents[conn.to].role.color]);
+                            const color = fromColor.clone().lerp(toColor, 0.5);
+                            colors[i * 3] = color.r;
+                            colors[i * 3 + 1] = color.g;
+                            colors[i * 3 + 2] = color.b;
+                            break;
+                        }
+                    }
+                }
+            }
+            
+            connectionLines.geometry.attributes.position.needsUpdate = true;
+            connectionLines.geometry.attributes.color.needsUpdate = true;
+            connectionLines.geometry.attributes.alpha.needsUpdate = true;
+            connectionLines.geometry.attributes.size.needsUpdate = true;
+        }
+
+        function updateEnvironment() {
+            // Rotate ambient particles
+            if (scene.userData.ambientParticles) {
+                scene.userData.ambientParticles.rotation.y += 0.0001;
+                scene.userData.ambientParticles.rotation.x += 0.00005;
+            }
+            
+            // Grid pulse
+            const grid = scene.children.find(c => c instanceof THREE.GridHelper);
+            if (grid) {
+                grid.material.opacity = 0.1 + Math.sin(time) * 0.05;
+            }
+        }
+
+        function updateTrails() {
+            // Remove old trail meshes
+            trails.forEach(trail => {
+                scene.remove(trail);
+                trail.geometry.dispose();
+                trail.material.dispose();
+            });
+            trails = [];
+            
+            if (!showTrails) return;
+            
+            agents.forEach(agent => {
+                if (agent.trailPoints.length > 2) {
+                    const curve = new THREE.CatmullRomCurve3(agent.trailPoints);
+                    const points = curve.getPoints(50);
+                    const geometry = new THREE.BufferGeometry().setFromPoints(points);
+                    
+                    const color = new THREE.Color(CONFIG.colors[agent.role.color]);
+                    const material = new THREE.LineBasicMaterial({
+                        color: color,
+                        transparent: true,
+                        opacity: 0.3,
+                        blending: THREE.AdditiveBlending
+                    });
+                    
+                    const line = new THREE.Line(geometry, material);
+                    scene.add(line);
+                    trails.push(line);
+                }
+            });
+        }
+
+        // ============================================
+        // EVENT HANDLERS
+        // ============================================
+        function onResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+            
+            const fxaaPass = composer.passes.find(p => p instanceof ShaderPass && p.material === FXAAShader);
+            if (fxaaPass) {
+                fxaaPass.material.uniforms['resolution'].value.set(1 / window.innerWidth, 1 / window.innerHeight);
+            }
+        }
+
+        function onMouseMove(event) {
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+        }
+
+        function onTouchStart(event) {
+            if (event.touches.length > 0) {
+                mouse.x = (event.touches[0].clientX / window.innerWidth) * 2 - 1;
+                mouse.y = -(event.touches[0].clientY / window.innerHeight) * 2 + 1;
+                onClick(event);
+            }
+        }
+
+        function onClick(event) {
+            raycaster.setFromCamera(mouse, camera);
+            
+            const intersects = raycaster.intersectObjects(
+                agents.flatMap(a => [a.core, a.shell, ...a.rings]),
+                true
+            );
+            
+            if (intersects.length > 0) {
+                const object = intersects[0].object;
+                const agentIndex = object.userData.agentIndex;
+                if (agentIndex !== undefined) {
+                    selectAgent(agentIndex);
+                }
+            }
+        }
+
+        // ============================================
+        // CONTROLS
+        // ============================================
+        function togglePause() {
+            isPaused = !isPaused;
+            document.getElementById('btn-pause').textContent = isPaused ? 'Resume Animation' : 'Pause Animation';
+            document.getElementById('btn-pause').classList.toggle('active', isPaused);
+        }
+
+        function toggleTopology() {
+            showConnections = !showConnections;
+            document.getElementById('btn-topology').classList.toggle('active', showConnections);
+            connectionLines.visible = showConnections;
+        }
+
+        function toggleTrails() {
+            showTrails = !showTrails;
+            document.getElementById('btn-trails').classList.toggle('active', showTrails);
+        }
+
+        function focusSelected() {
+            if (selectedAgent) {
+                const target = selectedAgent.group.position.clone();
+                target.y += 5;
+                new TWEEN.Tween(camera.position)
+                    .to({ x: target.x, y: target.y, z: target.z + 15 }, 1000)
+                    .easing(TWEEN.Easing.Quadratic.Out)
+                    .start();
+                new TWEEN.Tween(controls.target)
+                    .to({ x: selectedAgent.group.position.x, y: selectedAgent.group.position.y, z: selectedAgent.group.position.z }, 1000)
+                    .easing(TWEEN.Easing.Quadratic.Out)
+                    .start();
+            }
+        }
+
+        function resetView() {
+            new TWEEN.Tween(camera.position)
+                .to({ x: 0, y: 10, z: 35 }, 1000)
+                .easing(TWEEN.Easing.Quadratic.Out)
+                .start();
+            new TWEEN.Tween(controls.target)
+                .to({ x: 0, y: 0, z: 0 }, 1000)
+                .easing(TWEEN.Easing.Quadratic.Out)
+                .start();
+            
+            // Deselect agent
+            selectedAgent = null;
+            document.querySelectorAll('.agent-item').forEach(el => el.classList.remove('selected'));
+            agents.forEach(a => {
+                a.core.material.emissiveIntensity = 0.3;
+                a.shell.material.opacity = 0.15;
+            });
+            document.getElementById('agent-details').innerHTML = '<p style="color: #666; font-size: 0.85rem;">Select an agent to view details</p>';
+        }
+
+        // Simple tween for camera animation
+        const TWEEN = {
+            tweens: [],
+            Easing: {
+                Quadratic: { Out: (k) => k * (2 - k) }
+            },
+            Tween: class {
+                constructor(obj) { this.obj = obj; this.props = {}; this.duration = 1000; this.easing = (k) => k; this.startTime = 0; }
+                to(props, duration) { this.props = props; this.duration = duration; return this; }
+                easing(fn) { this.easing = fn; return this; }
+                start() { this.startTime = performance.now(); TWEEN.tweens.push(this); return this; }
+            },
+            update: function() {
+                const now = performance.now();
+                this.tweens = this.tweens.filter(t => {
+                    const elapsed = now - t.startTime;
+                    if (elapsed >= t.duration) {
+                        Object.assign(t.obj, t.props);
+                        return false;
+                    }
+                    const progress = t.easing(elapsed / t.duration);
+                    for (const key in t.props) {
+                        t.obj[key] = t.obj[key] + (t.props[key] - t.obj[key]) * progress;
+                    }
+                    return true;
+                });
+            }
+        };
+
+        // Override animate to include TWEEN update
+        const originalAnimate = animate;
+        animate = function() {
+            requestAnimationFrame(animate);
+            TWEEN.update();
+            
+            if (!isPaused) {
+                time += 0.016;
+                updateAgents();
+                updateConnections();
+                updateParticles();
+                updateEnvironment();
+                updateTrails();
+            }
+            
+            controls.update();
+            composer.render();
+        };
+
+        // Start
+        init();
+    </script>
+</body>
+</html>

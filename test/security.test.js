@@ -215,7 +215,9 @@ after(async () => {
 describe('Working-directory sandbox', () => {
   it('reads files inside the working directory', async () => {
     const result = await executor.execute('system.read', { path: 'inside.txt' }, { sessionId: 'sec' });
-    assert.strictEqual(result.content, 'INSIDE-CONTENT');
+    // C056: Content from files is marked as untrusted
+    assert.match(result.content, /^\[UNTRUSTED CONTENT/);
+    assert.match(result.content, /INSIDE-CONTENT/);
   });
 
   it('blocks ../ traversal when reading', async () => {
@@ -276,7 +278,9 @@ describe('Working-directory sandbox', () => {
 
     try {
       const result = await permissive.execute('system.read', { path: '../outside/outside-secret.txt' }, { sessionId: 'sec' });
-      assert.strictEqual(result.content, 'TOP-SECRET-OUTSIDE');
+      // C056: Content from files is marked as untrusted
+      assert.match(result.content, /^\[UNTRUSTED CONTENT/);
+      assert.match(result.content, /TOP-SECRET-OUTSIDE/);
     } finally {
       await permissive.closeAllSessions();
     }

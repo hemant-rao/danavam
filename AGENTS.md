@@ -38,6 +38,7 @@ Main parts:
 6. `lib/task-store.js` — task state, journal, checkpoints, approvals on disk.
 7. `lib/command-center.js` + `lib/center-ui/` — local dashboard.
 8. `lib/scheduler.js` — cron, interval, file-watch, git and webhook triggers.
+9. `lib/auto-team.js` + `lib/teams.js` — prompt-driven and manual multi-agent debates.
 
 ## Read in this order
 
@@ -62,10 +63,13 @@ npm install
 node --test test/platform.test.js     # approvals, store, scheduler, agent loop
 node --test test/context.test.js      # proxy context-window manager
 node --test test/center.test.js       # dashboard API + UI
+node --test test/center-chat.test.js  # Command Center Chat: store, parser, API
 node --test test/cli.test.js          # CLI, Claude mode, auto-approve
+node --test test/team.test.js         # multi-round team debate (mock provider)
+node --test test/auto-team.test.js    # automatic debates: detection, proxy, cache
 node --test test/orchestrator.test.js # task pipeline
 node --test test/experience.test.js   # experience journal + self-improvement
-npm test                              # full suite (slow, ~2-3 min)
+npm test                              # full suite (slow, ~6 min)
 ```
 
 Use `npm test` before a pull request. If you only changed one area, run its
@@ -90,6 +94,8 @@ test file first, then the full suite.
 | A CLI command or option | `bin/cli.js`, `lib/task-cli.js`, `lib/scheduler.js` |
 | Which actions need approval | `lib/approvals.js` |
 | How approvals are answered | `lib/approvals.js`, `lib/orchestrator.js`, `lib/tool-gateway.js` |
+| A team debate | `lib/teams.js`, `bin/cli.js` (`runTeamSession`), `lib/team-runs.js` |
+| An automatic prompt-driven debate | `lib/auto-team.js`, `proxy/server.js` (`autoTeamForRequest`) |
 | Task state or recovery | `lib/task-store.js`, `lib/orchestrator.js` |
 | An AI agent's role or tools | `lib/agents.js`, `lib/tool-registry.js`, `lib/tool-gateway.js` |
 | Prompt/context trimming | `lib/agent-loop.js` (`fitContext`) |

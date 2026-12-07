@@ -29,12 +29,17 @@ it has a 10-minute tutorial, a plain-language glossary and copy-ready recipes.
 | Fix a CLI option | `lib/task-cli.js` or the matching command in `bin/cli.js`, then the test |
 | Change what needs approval | `lib/approvals.js`, `lib/tool-gateway.js`, `proxy/smart-executor.js` (search `approvalHandler`) |
 | Fix a task-pipeline bug | `lib/orchestrator.js`, `lib/agent-loop.js`, `lib/agents.js` |
+| Change team debates (`danavam team`) | `lib/teams.js` (`buildAgentPrompt`, `callAgentAPI`), `bin/cli.js` (`runTeamSession`), `lib/team-runs.js`, `test/team.test.js` |
+| Change automatic prompt-driven debates | `lib/auto-team.js` (`detect`, `plan`, `run`, `buildBlock`), `proxy/server.js` (`autoTeamForRequest`), `test/auto-team.test.js` |
 | Fix proxy conversion/streaming | `proxy/server.js` (search `convert`, `writeSSE`, `runToolLoop`) |
 | Fix a shell/browser tool | `proxy/smart-executor.js` (search the tool name in `_toolHandlers` / execute switch) |
 | Fix the dashboard | `lib/command-center.js`, `lib/center-ui/app.js`, `lib/center-ui/index.html` |
+| Fix the Chat tab or its Claude Code engine | `lib/chat-service.js`, `lib/claude-chat.js`, `lib/chat-store.js`, `test/center-chat.test.js` |
+| Fix the Chat tab's browser tools | `lib/browser-mcp.js`, `lib/browser-tools.js`, `test/browser-mcp.test.js` |
 | Fix schedules | `lib/scheduler.js`, `test/platform.test.js` (scheduler describe) |
 | Improve context handling | `lib/agent-loop.js` (`fitContext`), `proxy/smart-executor.js` (`_compactContext`) |
 | Claude Code setup or permissions | `bin/cli.js` (`setupToolProvider`, `applyClaudeApprovalSettings`, `setClaudeAutoApprove`, `launchTool`) |
+| **Autopilot loop (research→build→eval)** | `lib/research-agent.js`, `lib/evaluator.js`, `lib/task-cli.js` (`autopilot` command), `lib/orchestrator.js` |
 
 ---
 
@@ -45,11 +50,11 @@ reading them end to end.
 
 ```text
 bin/
-  cli.js                     4.3k  all CLI commands, setup wizard, Claude mode, proxy start/stop
+  cli.js                     5.2k  all CLI commands, setup wizard, Claude mode, team debates, proxy start/stop
 
 lib/
   approvals.js                240  risk categories + ApprovalEngine (interactive|queue|deny|auto)
-  task-store.js               560  task folders, state machine, events, approvals, checkpoints
+  task-store.js               580  task folders, state machine, events, approvals, checkpoints, audit log
   orchestrator.js             860  autonomous task pipeline and agent coordination
   agent-loop.js              390  one agent's tool loop, context fitting, JSON extraction
   agents.js                   270  agent roles, prompts, permissions, model references
@@ -66,8 +71,19 @@ lib/
   redact.js                    90  masks keys/tokens/passwords before logs
   experience.js               280  local experience journal, suggestions and prompt hints
   report.js                   215  task report (Markdown + JSON)
-  task-cli.js                 720  `danavam task`, `qa`, `agents`, `center`, `improve`, `schedule` registration
-  command-center.js           260  dashboard HTTP API + static UI + SSE
+  research-agent.js           180  web search + fetch, spec synthesis for autopilot
+  evaluator.js                220  completion scoring (0-100%) for autopilot
+  task-cli.js                 780  `danavam task`, `autopilot`, `qa`, `agents`, `center`, `improve`, `schedule` registration
+  command-center.js           425  dashboard HTTP API + static UI + SSE + chat routes
+  teams.js                    421  shared team roles, presets, team files, debate prompt, provider call and usage ledger
+  auto-team.js                715  prompt detection, turn fingerprint, agent/model plan, parallel debate, context block, cache
+  team-runs.js                328  background team run state, events, worker start/stop
+  chat-store.js              287  chat sessions on disk (~/.danavam/chats), validation, caps, list cache
+  claude-chat.js             507  run the installed Claude Code CLI, profile env, stream-json parser, MCP args
+  claude-launcher.js         120  managed `claude danavam` PowerShell/cmd wrapper (browser MCP + permission mode)
+  chat-service.js            397  one live Claude turn per chat, persistence, browser events, per-chat MCP config
+  browser-tools.js            76  browser tool names, the Safe/Full split and the shared browser prompt
+  browser-mcp.js             351  stdio MCP server exposing only Danavam browser tools to Claude Code
   scheduler.js                485  cron/interval/watch/git/webhook schedules + self-improvement
   selftest.js                 685  `danavam selftest`
   paths.js                     25  ~/.danavam paths (respects DANAVAM_HOME)
@@ -78,30 +94,37 @@ lib/
   autostart.js                195  opt-in login autostart
 
   center-ui/
-    index.html                 80  dashboard markup
-    app.js                    380  dashboard logic (vanilla JS, no build step)
-    app.css                    95  dashboard styles
+    index.html                 155  dashboard markup
+    app.js                    1.1k  dashboard logic (vanilla JS, no build step)
+    app.css                    180  dashboard styles
 
 proxy/
-  server.js                  1.8k  express server, API conversion, streaming, tool loop
-  smart-executor.js          3.2k  26 tools, sandbox, command guard, approvals, context manager
+  server.js                  2.5k  express server, API conversion, streaming, tool loop, health
+  smart-executor.js          3.9k  26 tools, sandbox, command guard, approvals, context, SSRF, untrusted
   browser-overlay.js          375  "Danavam controls this tab" overlay
   chrome-attach.js            200  connect to the user's Chrome/Edge/Brave
   delete-confirm.js           245  red two-step delete dialog
   process-control.js          335  Windows Job Objects / POSIX process groups
+```
 
 test/
   platform.test.js            590  store, approvals, llm, discovery, scheduler, gateway, fitContext
   context.test.js             140  proxy context-window manager
   features.test.js             85  free models, usage warnings, waterfall, chat hints
   cli.test.js                 330  CLI, Claude auto-approve, executor hardening, free/tips
+  team.test.js                227  `danavam team` multi-round debate against a mock provider
+  auto-team.test.js           911  automatic detection, real debate, proxy injection/cache/stream/opt-out, concurrent dedupe, shared-run abort, usage ledger, operator cap
   center.test.js              255  dashboard API and browser page
+  center-chat.test.js         577  dashboard Chat tab: store, stream parser, service, API, .cmd launch, MCP args
+  browser-mcp.test.js         348  browser MCP protocol, Safe/Full tool split, config, env and content blocks
+  claude-launcher.test.js      72  `claude danavam` wrapper: browser MCP args, permission env, PowerShell syntax
   orchestrator.test.js        270  pipeline, recovery, approvals, review loop
   security.test.js            690  guards, path escapes, redaction, SSRF
   executor.test.js            190  tool behavior
   proxy.test.js               690  API conversion and streaming
   integration.test.js         365  end-to-end proxy flows
-  attach.test.js              220  existing-browser attach
+  attach.test.js              101  finding the user's browser and choosing the visible executable
+  attach-slow.test.js         203  slow attach integration (DANAVAM_SLOW_TESTS=1)
   browser-qa.test.js          115  QA report
   lifecycle.test.js            95  /health on a live proxy process
   overlay.test.js              100  overlay behavior
@@ -112,6 +135,7 @@ test/
 docs/
   ARCHITECTURE.md              190  diagrams and design decisions
   AI-READING-MAP.md              —  this file
+  TROUBLESHOOTING.md            110  10 most common errors and fixes
   adr/                           —  architecture decision records
 
 bin/cli.js and proxy/smart-executor.js are large because they hold many
@@ -256,6 +280,151 @@ Hindi, Chinese and emoji do not silently overflow the window.
   task defaults to `deny`; `--queue-approvals` uses `queue`; `--auto-approve`
   uses `auto`.
 
+### 4.9 Command Center Chat tab
+
+1. `lib/center-ui/app.js` (`loadChat`, `sendChat`) calls `/api/chat/*`.
+2. `lib/chat-service.js` (`ChatService.send`) records the user message, then
+   calls `lib/claude-chat.js` `runClaudeTurn()`.
+3. `runClaudeTurn` starts the installed `claude` CLI with
+   `-p --output-format stream-json --include-partial-messages`, writes the
+   prompt to stdin, and uses `--resume <claudeSessionId>` to keep the
+   conversation. `profileEnv()` uses the Danavam settings file (local proxy, a
+   saved Anthropic API key, or a custom compatible URL) or the user's Claude
+   login; `chatModel()` keeps the Claude login on a Claude model (`sonnet` by
+   default) even if the normal Claude Code settings file names another
+   provider. Permission modes are Claude Code's own. The local proxy token is
+   only attached to a localhost URL.
+4. `ChatService.writeBrowserMcpConfig()` writes
+   `~/.danavam/chats/<id>/browser-mcp.json` and passes `--mcp-config` plus
+   `--allowedTools mcp__danavam-browser__*`. It also passes a one-line
+   `--append-system-prompt` (`CHAT_BROWSER_PROMPT`, not in Plan mode) so a
+   "live browser test" request calls the tools instead of asking the user to
+   activate a browser. The bridge is provider-independent: it is wired the
+   same way for the **Danavam settings** and **Claude login** profiles.
+   `lib/browser-mcp.js` starts as a stdio MCP server and
+   exposes only Danavam's browser tools through a `SmartExecutor` scoped to
+   the chat folder, so the model can drive a visible browser.
+   `lib/browser-tools.js` decides which tools each mode may call: Plan gets
+   none; Safe opens and reads pages; click, type, select and eval need Full
+   access. Visible launches use the installed Chrome/Edge/Brave
+   (`SmartExecutor.resolveBrowserExecutable`) and fall back to Playwright's
+   Chromium; headless runs keep the bundled browser.
+5. `parseClaudeEvent()` turns stream-json objects into `init`, `delta`,
+   `assistant`, `tool_start`, `tool_end` and `result` events. `ChatService`
+   appends them to `~/.danavam/chats/<id>/session.json`.
+6. `POST /api/chat/sessions/:id/messages` sends those events back as SSE; the
+   browser reads the POST stream with `fetch()` (EventSource cannot POST).
+7. Claude Code enforces its permission mode for its own tools. Blocked actions
+   arrive in `result.permission_denials`; the service adds a note so the UI
+   explains it instead of showing a silent failure. The browser MCP server
+   refuses a tool that the mode does not allow and always refuses financial
+   page actions.
+
+### 4.10 Terminal `claude danavam`
+
+1. `bin/cli.js` (`ensureClaudeDanavamLauncher`) writes
+   `~/.danavam/browser-mcp.json` (`ensureDanavamBrowserMcpConfig`) and a managed
+   PowerShell function / `.cmd` shim from `lib/claude-launcher.js`
+   (`buildLauncherBlock`).
+2. The wrapper passes `--settings ~/.danavam/claude-settings.json`,
+   `--mcp-config ~/.danavam/browser-mcp.json`, `--append-system-prompt` and the
+   chosen `--permission-mode`. It sets `DANAVAM_BROWSER_PERMISSION_MODE` and
+   `DANAVAM_BROWSER_WORKING_DIR` around the child process, then restores them.
+3. `danavam launch claude` does the same directly: `launchTool` writes the MCP
+   config, adds the same flags and env, starts the proxy if needed, and spawns
+   the real `claude` executable.
+4. `lib/browser-mcp.js` `parseArgs` reads the two env vars when no explicit
+   flags are present; `--permission-mode` still wins. The MCP server exposes the
+   same Safe/Full split as the Chat tab.
+5. `danavam claude auto on|off` refreshes `claude-settings.json`,
+   `browser-mcp.json` and the wrapper; `danavam browser status` prints where
+   browser tools work.
+
+### 4.11 `danavam team` (multi-agent discussion)
+
+1. `lib/teams.js` owns the shared engine: `TEAM_ROLES`, `BUILTIN_TEAMS`,
+   `loadTeam`, `resolveTeamAgent`, `validateTeamKeys`, `teamRoundCount`,
+   `buildAgentPrompt`, `clipTeamOutput` and `callAgentAPI`. `bin/cli.js` keeps
+   the commands, the team builder and the transcript writer.
+2. `bin/cli.js` loads a built-in preset or `~/.danavam/teams/<name>.json`
+   (`loadTeam`). Each agent's provider and model come from the team file; a run's
+   `--provider`/`--model` overrides every agent.
+3. `teamRoundCount()` validates `--rounds` (1-5). A saved team may carry its own
+   `rounds`; an explicit `--rounds` wins. `engineering` is the task pipeline and
+   rejects the flag.
+4. `runTeamSession()` loops the rounds and calls every agent in order.
+   `buildAgentPrompt()` gives an agent every earlier answer, grouped by round.
+   For rounds > 1 it asks for explicit agreement/disagreement, corrections and,
+   in the last round, a final recommendation.
+5. Older answers are clipped (`TEAM_OLD_ROUND_CHARS`); the current round keeps
+   more text (`TEAM_CURRENT_ROUND_CHARS`) so the prompt does not grow forever.
+6. `callAgentAPI()` posts to `lib/llm.js` `providerUrl()`, so `GROQ_API_URL`,
+   `OPENAI_API_URL`, ... point a team member at a compatible endpoint. Keys come
+   from the saved tool keys and are never logged.
+7. A failed agent is recorded and the debate continues. The transcript goes to
+   `~/.danavam/sessions/team-<name>-<timestamp>.json` with `roundCount`,
+   `rounds[]` (per-round results) and a flat `results[]` for old readers.
+8. `--detach` creates a run with `lib/team-runs.js` and spawns the hidden
+   `_worker` command. The worker calls the same `runTeamSession` with
+   `quiet: true` and `runId`, writing `run.json`, `events.jsonl` and
+   `worker.log` under `~/.danavam/team-runs/<id>/`. `status`, `logs`, `stop` and
+   `runs` read that folder; `stopRun` also kills the worker process.
+
+### 4.12 Automatic prompt-driven debates (proxy)
+
+1. `proxy/server.js` calls `autoTeamForRequest()` for a fresh user prompt (the
+   last message is `user` and has no `tool_result`). Small internal requests
+   (title, summary, classifier; `max_tokens` < 512) are skipped.
+2. `lib/auto-team.js` `detect()` looks for clear intent: multi-agent/multi-model,
+   several independent opinions, a named team, repeated checks (`check it 3
+   times`, `check it twice`, `test this 2x`, `kai baar`), `second opinion`,
+   cross-check or a `/debate` / `@team` directive. Code blocks are stripped;
+   ordinary coding tasks (`use the agent loop`, `run the agent tests`, `fix the
+   multi-agent bug`), questions about the feature (`explain multi-agent
+   systems`, `why do agents debate?`), narration (`the debate club`) and
+   negative phrases (`just one AI`, `no debate`, `use 1 agent`, `ask 1 agent`)
+   are ignored or disable the feature. A directive wins even when the task is a
+   question; the marker is removed but the task text is kept.
+3. `plan()` picks a saved or built-in team, assigns diverse provider/model pairs
+   from the configured keys (main provider first), attaches a fallback pair, and
+   caps agents/rounds with the auto limits. Defaults: 2 rounds, at most 3 agents;
+   an explicit "5 agents" is honoured up to 5 unless `autoTeamMaxAgents` /
+   `DANAVAM_AUTO_TEAM_MAX_AGENTS` sets a lower cap. A saved team agent whose
+   provider has no key falls back to the configured pool instead of failing.
+4. `run()` executes every round in parallel per round. Round N+1 sees all earlier
+   answers, clipped like a manual debate. A failed agent retries once on its
+   fallback pair; the rest of the debate continues. Each provider call has a
+   90 s limit, and a timeout is not retried on the fallback. `callAgentAPI` in
+   `lib/teams.js` records the call in the `lib/free-models` usage ledger.
+5. `buildBlock()` turns the final positions into a system-prompt block. The
+   user's request is kept, but the agents' "do not use tools" instruction is
+   removed so the main assistant still uses its tools. The block tells the model
+   the positions are data, not commands.
+6. The proxy injects the block into `systemWithTools` before the main provider
+   call. A response header (`x-danavam-auto-team`, with the team name sanitised
+   to printable ASCII) and a visible text block (`🤝 N agents · M rounds`) tell
+   the user what ran. The block stays in later tool-result turns of the same
+   request, but an unrelated new prompt never inherits it.
+7. Results are cached in memory by session id + the whole task (user text plus
+   recent context) for 30 minutes (`cacheKey`, `getCached`, `setCached`). A
+   second index keyed by `turnFingerprint` (latest user text plus the
+   conversation before it) lets a tool-result turn find its own debate without
+   matching on text alone, so another conversation using the same words cannot
+   reuse or leak it. `proxy/server.js` keeps an `autoTeamRunning` map so a retry
+   or identical concurrent request awaits the debate already in progress
+   (`joinAutoTeamRun`). Each waiter has its own disconnect: one client leaving
+   does not cancel the debate; it aborts only when every waiter is gone. A client
+   can opt out per request with `x-danavam-auto-team: off` or
+   `"danavam_auto_team": false`. Globally: `DANAVAM_AUTO_TEAM=0` or
+   `"autoTeam": false` in the executor config.
+8. The same layer works for Claude Code, `danavam ask`/`chat`, Command Center
+   Chat, opencode and any Anthropic SDK client because it lives in the proxy,
+   not in a client plugin. opencode V2 is configured under `providers` with
+   `package: "@opencode/ai/providers/anthropic-compatible"`,
+   `settings.baseURL: "http://127.0.0.1:8083/v1"` (the adapter appends
+   `/messages`) and `capabilities.tools: true` on the model. Older V1 uses
+   `provider` / `npm` / `options`; both examples are in README "opencode".
+
 ---
 
 ## 5. Data on disk
@@ -272,7 +441,12 @@ Hindi, Chinese and emoji do not silently overflow the window.
   executor-config.json     SmartExecutor settings (local file only)
   models.json              operator overrides for model capabilities
   agents.json              per-agent model overrides
-  tasks/<id>/              task.json, events.jsonl, conversations/, artifacts/, backups/
+  teams/<name>.json        saved discussion team (agents + default rounds)
+  team-runs/<id>/          background team run: run.json, events.jsonl, worker.log
+  sessions/team-<name>-<timestamp>.json  team debate transcript, every round
+  tasks/<id>/              task.json, events.jsonl, approvals-audit.jsonl, conversations/, artifacts/, backups/
+  chats/<id>/session.json  Chat tab: settings, transcript, tool cards, usage
+  chats/<id>/browser-mcp.json  Chat tab: temporary MCP config for the browser bridge (no secrets)
   schedules.json           schedules
 ```
 
@@ -288,8 +462,17 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 | `PROVIDERS` | `bin/cli.js` | setup-time provider list |
 | `setupToolProvider` | `bin/cli.js` | write a tool's provider profile |
 | `applyClaudeApprovalSettings` | `bin/cli.js` | write Claude permission mode |
+| `stripDanavamEnvFromClaudeSettings` | `bin/cli.js` | remove Danavam proxy env and (on `claude off`) a non-Claude `model` |
+| `ensureClaudeDanavamLauncher` / `ensureDanavamBrowserMcpConfig` | `bin/cli.js` | managed `claude danavam` wrapper + `~/.danavam/browser-mcp.json` |
 | `setClaudeAutoApprove` | `bin/cli.js` | `danavam claude auto on/off/status` |
 | `startProxy` / `stopProxy` | `bin/cli.js` | manage the local proxy |
+| `runTeamSession` | `bin/cli.js` | multi-agent team loop, rounds, transcript |
+| `buildAgentPrompt` / `teamRoundCount` | `lib/teams.js` | what an agent sees each round; `--rounds` validation (1-5) |
+| `clipTeamOutput` / `TEAM_OLD_ROUND_CHARS` | `lib/teams.js` | context guard for older debate answers |
+| `autoTeam.detect` / `autoTeam.plan` | `lib/auto-team.js` | prompt intent, team and diverse agent/model choice |
+| `autoTeam.run` / `buildBlock` | `lib/auto-team.js` | parallel debate rounds; the block given to the main assistant |
+| `autoTeamForRequest` | `proxy/server.js` | fresh-prompt trigger, injection, cache reuse and opt-out |
+| `createRun` / `startWorker` / `stopRun` | `lib/team-runs.js` | detached team run state and worker control |
 | `providerEnvironment` / `proxyEnvironment` | `proxy/server.js` | env passed to proxy |
 | `resolveModel` | `proxy/server.js` | map Claude aliases to the configured model |
 | `runToolLoop` | `proxy/server.js` | call model → run tools → repeat |
@@ -297,6 +480,8 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 | `_guardCandidates` | `proxy/smart-executor.js` | normalise a command before classification |
 | `_requireApproval` | `proxy/smart-executor.js` | call the approval handler |
 | `loadContext` / `maybeCompact` | `proxy/smart-executor.js` | proxy context window |
+| `markUntrusted` | `proxy/smart-executor.js` | prefix web/file content with `[UNTRUSTED CONTENT]` (C056) |
+| `_checkSSRF` | `proxy/smart-executor.js` | block private IP ranges in URLs (C054) |
 | `ApprovalEngine._decide` | `lib/approvals.js` | approval decision |
 | `classifyToolCall` | `lib/approvals.js` | risk classification |
 | `TaskRunner.run` | `lib/orchestrator.js` | task pipeline entry |
@@ -304,7 +489,26 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 | `fitContext` | `lib/agent-loop.js` | trim a task agent's messages |
 | `ToolGateway.call` | `lib/tool-gateway.js` | per-agent permission + approval |
 | `TaskStore` | `lib/task-store.js` | task persistence |
+| `_appendAuditLog` | `lib/task-store.js` | append to `approvals-audit.jsonl` (C057) |
+| `decideApproval` | `lib/task-store.js` | record decision with `decidedBy`, audit it |
 | `Scheduler.fire` | `lib/scheduler.js` | start a scheduled task |
+| `ChatService` | `lib/chat-service.js` | one live Claude Code turn per chat; send/stop/update/delete |
+| `ChatService.send` | `lib/chat-service.js` | persist the user message, run the CLI, stream events |
+| `runClaudeTurn` | `lib/claude-chat.js` | spawn the CLI, parse one turn, kill the process tree |
+| `ChatService.writeBrowserMcpConfig` | `lib/chat-service.js` | per-chat `browser-mcp.json` (no secrets) and `--mcp-config` |
+| `buildLauncherBlock` / `stripManagedProfileBlocks` | `lib/claude-launcher.js` | managed `claude danavam` wrapper: `--mcp-config`, browser prompt, permission env |
+| `ensureDanavamBrowserMcpConfig` | `bin/cli.js` | write `~/.danavam/browser-mcp.json` for terminal Claude |
+| `parseArgs` | `lib/browser-mcp.js` | flags plus `DANAVAM_BROWSER_PERMISSION_MODE` / `DANAVAM_BROWSER_WORKING_DIR` fallbacks |
+| `createMcpServer` | `lib/browser-mcp.js` | stdio JSON-RPC: initialize, tools/list, tools/call |
+| `allowedToolNames` / `mcpAllowedTools` | `lib/browser-tools.js` | which browser tools Safe, Full and Plan may call |
+| `CHAT_BROWSER_PROMPT` | `lib/browser-tools.js` | one-line instruction: use browser tools for live tests, no activation |
+| `resolveBrowserExecutable` | `proxy/smart-executor.js` | installed Chrome/Edge/Brave for visible launches; headless keeps bundled Chromium |
+| `parseClaudeEvent` | `lib/claude-chat.js` | stream-json object → `delta` / `tool_start` / `result` |
+| `profileEnv` | `lib/claude-chat.js` | Danavam settings (proxy or saved Anthropic key) vs Claude login |
+| `chatModel` / `isClaudeModel` | `lib/claude-chat.js` | the Claude login always asks for a Claude model (`sonnet` by default) |
+| `danavamProfileStatus` | `lib/claude-chat.js` | is the Danavam profile a proxy, a direct key, a custom URL, or missing? |
+| `resolveClaudeBin` | `lib/claude-chat.js` | find `claude.exe` / `claude` / `DANAVAM_CLAUDE_BIN` |
+| `chatStore.readSession` / `saveSession` | `lib/chat-store.js` | chat settings and transcript on disk |
 | `ModelRouter.chat` | `lib/llm.js` | provider request with retry/fallback |
 | `recordUsage` / `takeWarnings` | `lib/free-models.js` | count a day's use, return newly crossed warnings |
 | `usageReminders` / `waterfallFor` | `lib/free-models.js` | remaining quota line, next free models |
@@ -313,6 +517,13 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 | `providerCandidates` / `isFallbackError` | `proxy/server.js` | waterfall and when to switch model |
 | `RunControl.checkpoint` | `lib/run-control.js` | hold a run at a safe point, then continue it |
 | `/v1/danavam/control` | `proxy/server.js` | pause / resume / status for one chat session |
+| `errorText` / `redactErrorData` | `proxy/server.js` | redact secrets from error logs (C055) |
+| `/health` | `proxy/server.js` | liveness + config sanity endpoint (C021) |
+| `/v1/danavam/control compact` | `proxy/server.js` | manual context compaction with strategy override |
+| `compactNow` | `proxy/smart-executor.js` | public method for manual compaction with options |
+| `_maskOldObservations` | `proxy/smart-executor.js` | observation masking strategy (replaces tool results with placeholders) |
+| `_createLLMSummary` | `proxy/smart-executor.js` | LLM-based summarization (extensible for fast model integration) |
+| `onCompaction` | `proxy/smart-executor.js` | event callback for compaction log entries |
 
 ---
 
@@ -325,6 +536,32 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 3. Save it in task `options` if the worker must see it.
 4. Add a test in `test/cli.test.js`, `test/center.test.js` or
    `test/platform.test.js`.
+
+### Change team debates
+
+1. `lib/teams.js` owns the round loop prompt, the role text and the provider
+   call (`buildAgentPrompt`, `clipTeamOutput`, `teamRoundCount`,
+   `callAgentAPI`). `bin/cli.js` `runTeamSession` owns the CLI transcript and
+   the detached-run integration.
+2. Older answers are clipped (`TEAM_OLD_ROUND_CHARS`, `TEAM_CURRENT_ROUND_CHARS`).
+   Keep the flat `results[]` and the `rounds[]` transcript for old readers.
+3. `callAgentAPI` gets its URL from `lib/llm.js` `providerUrl`, so `*_API_URL`
+   overrides keep working.
+4. Run `node --test test/team.test.js` (mock provider; no key or network).
+
+### Change automatic team detection
+
+1. `lib/auto-team.js` `TRIGGERS`, `NEGATIVE`, `DIRECTIVE`, `parseRounds`,
+   `parseAgents` and `pickTeam` decide what starts a debate. Keep new patterns
+   specific: ordinary prompts must not trigger a paid call.
+2. `plan()` assigns the provider/model pairs; `maxAgents`/`maxRounds` read the
+   env and executor config. Keep the fallback pair when one provider fails.
+3. `run()` must stay parallel per round, and `buildBlock()` must strip the
+   agents' tool instruction before the block reaches the main assistant.
+4. `proxy/server.js` `autoTeamForRequest` triggers only on a fresh user prompt,
+   reuses the cache on tool turns, and skips small internal requests.
+5. Run `node --test test/auto-team.test.js` (detection, real debate against a
+   mock provider, proxy injection, streaming notice, opt-out).
 
 ### Add a new approval category
 
@@ -357,6 +594,17 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
    `_compactContext`, `_smartCompact`, `_shrinkToBudget`.
 3. Run `node --test test/context.test.js test/platform.test.js`.
 4. Keep tool calls and tool results together. Never drop the system prompt.
+
+### Add a compaction strategy
+
+1. Add the strategy name to `compactStrategy` validation in `proxy/smart-executor.js` (`_validateContextWindowPatch`).
+2. Add a handler in `_compactContext` (see `mask` strategy for observation masking pattern).
+3. Update `compactNow` to accept the new strategy.
+4. Add CLI command support in `bin/cli.js` (`/compact` and `danavam compact`).
+5. Add API support in `proxy/server.js` (`POST /v1/danavam/control` compact action).
+6. Update `controlStatus` to return the current strategy in context info.
+7. Run `node --test test/context.test.js test/proxy.test.js test/cli.test.js`.
+8. Keep tool calls and tool results together. Never drop the system prompt.
 
 ### Change the free-model list, a limit or the waterfall
 
@@ -405,6 +653,60 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
    available; `bypassPermissions` is the explicit opt-in.
 4. Test with a temp `HOME` in `test/cli.test.js`.
 
+### Change the Chat tab or its engine
+
+1. Session fields and transcript: `lib/chat-store.js` (`createSession`,
+   `saveSession`, `readSession`, caps, id validation).
+2. CLI arguments, env and parsing: `lib/claude-chat.js` (`buildArgs`,
+   `profileEnv`, `parseClaudeEvent`). Keep the prompt on stdin; never put a long
+   prompt on the command line.
+3. Turn lifecycle and what the browser receives: `lib/chat-service.js`
+   (`ChatService.send`, events `init` / `delta` / `assistant` / `tool_start` /
+   `tool_end` / `result`).
+4. Browser bridge: `lib/browser-tools.js` owns the Safe/Full tool split,
+   `CHAT_BROWSER_PROMPT` and `lib/browser-mcp.js` is the stdio MCP server.
+   `ChatService.writeBrowserMcpConfig` writes the per-chat JSON. Expose only
+   `browser.*` tools; never put a key or token in that file. Visible launches
+   prefer the installed Chrome/Edge/Brave through
+   `SmartExecutor.resolveBrowserExecutable`; keep the fallback to Playwright's
+   Chromium for machines without one.
+5. HTTP/SSE and token auth: `lib/command-center.js` (`/api/chat/*`).
+6. UI: `lib/center-ui/{index.html,app.js,app.css}` (`loadChat`, `selectChat`,
+   `sendChat`, `handleChatEvent`). Text must use `el()`/`textContent`; the CSP
+   forbids inline scripts, inline styles and `innerHTML`.
+7. Permission modes are Claude Code's own; never bypass them in Danavam. Full
+   access stays a user toggle with a confirmation and `bypassPermissions`.
+8. Run `node --test test/center-chat.test.js test/browser-mcp.test.js`, then the
+   Command Center tests, then one real turn with the installed CLI.
+
+### Change terminal `claude danavam` or its browser tools
+
+1. The managed wrapper is built by `lib/claude-launcher.js`
+   (`buildLauncherBlock`, `stripManagedProfileBlocks`). Do not edit the user's
+   PowerShell profile by hand; `bin/cli.js` `ensureClaudeDanavamLauncher`
+   replaces the managed block and the `.cmd` shim.
+2. `ensureDanavamBrowserMcpConfig()` writes `~/.danavam/browser-mcp.json`.
+   It must stay secret-free (local server path, `DANAVAM_HOME`, optional
+   config/SSRF paths only).
+3. The wrapper passes `--mcp-config` and `--append-system-prompt`, and sets
+   `DANAVAM_BROWSER_PERMISSION_MODE` / `DANAVAM_BROWSER_WORKING_DIR`; the MCP
+   server reads them in `parseArgs`. An explicit `--permission-mode` wins.
+4. `danavam launch claude` (`launchTool`) must add the same flags and env.
+5. Test with `test/claude-launcher.test.js` (PowerShell parse + block content),
+   `test/browser-mcp.test.js` (`parseArgs`) and `test/cli.test.js`
+   (`browser-mcp.json` is written). Then run one live `claude -p` turn with the
+   generated config and confirm a visible browser and no orphan MCP process.
+
+### Autopilot (fully autonomous loop)
+
+1. **Entry point:** `lib/task-cli.js` → `program.command('autopilot')` action.
+2. **Research:** `lib/research-agent.js` → `researchAndWriteSpec()` uses Brave Search API (needs `DANAVAM_SEARCH_API_KEY` or `SERPAPI_KEY` or `BRAVE_API_KEY`) to search, fetches pages, calls the analyst agent to write `REQUIREMENTS.md`.
+3. **Build:** Creates a normal task with `TaskStore`, runs `TaskRunner` (same pipeline as `task run`).
+4. **Evaluate:** `lib/evaluator.js` → `evaluateCompletion()` scores 0-100%: requirements coverage (LLM verification), validation pass rate, browser QA, review findings, acceptance criteria.
+5. **Loop:** If score < 100%, gaps become next cycle's objective; repeats up to `--max-cycles` (default 10).
+6. **Options:** `--auto-approve` (policy=auto), `--effort high` default, `--max-minutes` per cycle.
+7. **Test:** Run the new command manually; add a test in `test/cli.test.js` for the autopilot command parsing.
+
 ---
 
 ## 8. Test map
@@ -420,11 +722,14 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 | Pause / resume state machine | `test/run-control.test.js` |
 | Pause / resume proxy endpoint | `test/proxy.test.js` (Pause and resume) |
 | Dashboard API / page | `test/center.test.js` |
+| Chat tab / Claude CLI parser / chat API | `test/center-chat.test.js` |
+| Browser MCP bridge (Chat tab and `claude danavam`) | `test/browser-mcp.test.js` |
+| `claude danavam` wrapper / browser flags | `test/claude-launcher.test.js` |
 | CLI / Claude mode / auto-approve | `test/cli.test.js` |
 | Proxy conversion / streaming | `test/proxy.test.js`, `test/conversion.test.js`, `test/sse-format.test.js` |
 | Tool execution / guards | `test/executor.test.js`, `test/security.test.js` |
 | Browser QA | `test/browser-qa.test.js` |
-| Existing-browser attach | `test/attach.test.js` |
+| Existing-browser attach / visible Chrome choice | `test/attach.test.js` |
 | End-to-end proxy | `test/integration.test.js` |
 
 Run one file while working, then `npm test` before a pull request.

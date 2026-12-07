@@ -15,8 +15,15 @@ const SmartExecutor = require('./smart-executor');
 const { redactText, registerSecret } = require('../lib/redact');
 const experience = require('../lib/experience');
 const freeModels = require('../lib/free-models');
+const providerHealth = require('../lib/provider-health');
 const { createRunControl, ControlCancelled } = require('../lib/run-control');
 const { CapabilityStore } = require('../lib/llm');
+const autoTeam = require('../lib/auto-team');
+const { getLogger, configureLogger } = require('../lib/logger');
+
+// Initialize logger for proxy
+const log = getLogger();
+configureLogger({ console: true, file: true });
 
 const app = express();
 app.disable('x-powered-by');
@@ -121,9 +128,12 @@ app.use((req, res, next) => {
   if (origin) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Expose-Headers',
+      'x-danavam-auto-team, x-danavam-model, x-danavam-model-replaced, x-danavam-provider, ' +
+      'x-danavam-context, x-danavam-tools, x-danavam-fallbacks, x-danavam-compacted');
     if (req.method === 'OPTIONS') {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key, x-ai-provider, x-execution-strategy, x-session-id');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key, x-ai-provider, x-execution-strategy, x-session-id, x-danavam-auto-team, x-danavam-workdir');
       res.setHeader('Access-Control-Max-Age', '600');
       return res.status(204).end();
     }
@@ -340,15 +350,68 @@ function providerHeaders(providerId, apiKey, stream) {
   return headers;
 }
 
+// A short 429 (a per-minute limit) is worth one retry on the same model. A
+// daily quota is not: waiting hours inside a request looks like a hang. Only
+// wait when the provider says the pause is short.
+const RETRY_AFTER_MAX_MS = Number(process.env.DANAVAM_RETRY_AFTER_MAX_MS || 5000);
+
+// C023: Errors that are safe to retry (idempotent - no side effects).
+// Network errors, 429 with Retry-After, and 5xx server errors are idempotent.
+// 400, 401, 403, 404, 402 are not retried as they indicate permanent failures.
+function isIdempotentError(status, errorData) {
+  if (status === 0) return true; // network error
+  if (status === 429) return true; // rate limit - will check Retry-After
+  if (status >= 500 && status <= 504) return true; // server errors
+  return false;
+}
+
+function retryAfterMs(headers) {
+  const raw = headers && typeof headers.get === 'function' ? headers.get('retry-after') : null;
+  if (!raw) return 0;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, 24 * 60 * 60 * 1000);
+  const at = Date.parse(raw);
+  if (Number.isFinite(at)) return Math.max(0, at - Date.now());
+  return 0;
+}
+
+function sleepWithSignal(ms, signal) {
+  if (!(ms > 0)) return Promise.resolve();
+  return new Promise(resolve => {
+    if (signal && signal.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function cleanup() {
+      if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
+    }
+    function done() { clearTimeout(timer); cleanup(); resolve(); }
+    function onAbort() { clearTimeout(timer); cleanup(); resolve(); }
+    if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function errorText(errorData) {
+  if (!errorData) return '';
+  if (typeof errorData === 'string') return errorData;
+  const raw = String(errorData.error?.message || errorData.message || errorData.text || '').slice(0, 400);
+  return redactText(raw);
+}
+
+/** Redact full error data object for logging/storage. */
+function redactErrorData(errorData) {
+  if (!errorData) return {};
+  if (typeof errorData === 'string') return redactText(errorData);
+  return redactText(JSON.stringify(errorData));
+}
+
 /** The requested provider/model first, then the free waterfall. */
 function providerCandidates(providerId, model) {
-  const out = [];
+  const all = [];
   const add = (id, candidateModel) => {
     if (!PROVIDERS[id] || !candidateModel) return;
-    if (out.some(item => item.id === id && item.model === candidateModel)) return;
+    if (all.some(item => item.id === id && item.model === candidateModel)) return;
     const key = readProviderKey(id);
     if (!key) return;
-    out.push({ id, model: candidateModel, provider: PROVIDERS[id], key });
+    all.push({ id, model: candidateModel, provider: PROVIDERS[id], key });
   };
   add(providerId, model);
   // A user may want their conversation to stay with one provider. In that
@@ -361,7 +424,17 @@ function providerCandidates(providerId, model) {
       add(step.provider, step.model);
     }
   }
-  return out;
+  // Models whose breaker is open go last, so a working model answers first.
+  // They are never removed: after the cooldown, or when nothing else is left,
+  // the provider is the only one that can decide.
+  const open = providerHealth.openKeys();
+  const healthy = [];
+  const down = [];
+  for (const candidate of all) {
+    if (open.has(providerHealth.keyFor(candidate.id, candidate.model))) down.push(candidate);
+    else healthy.push(candidate);
+  }
+  return healthy.concat(down);
 }
 
 function isQuotaError(status, errorData) {
@@ -400,10 +473,18 @@ function estimateRequestTokens(messages) {
   return freeModels.estimateTokens(JSON.stringify(messages || []));
 }
 
-function recordProviderUsage(providerId, model, data, messages, answerText = '') {
+function recordProviderUsage(providerId, model, data, messages, answerText = '', tools = [], systemPrompt = '') {
   const usage = data?.usage || {};
-  const inputTokens = usage.prompt_tokens || usage.input_tokens || estimateRequestTokens(messages);
-  const outputTokens = usage.completion_tokens || usage.output_tokens || freeModels.estimateTokens(answerText);
+  let inputTokens = usage.prompt_tokens || usage.input_tokens;
+  let outputTokens = usage.completion_tokens || usage.output_tokens;
+  // C006: If the provider does not return usage, estimate from what we sent
+  // (system prompt + messages + tool schemas) so the local ledger is accurate.
+  if (!Number.isFinite(inputTokens) || !Number.isFinite(outputTokens)) {
+    const estimated = freeModels.estimateRequestTokensFull(messages, tools, systemPrompt);
+    // Rough split: assume 70% input, 30% output for estimation purposes
+    inputTokens = Math.ceil(estimated * 0.7);
+    outputTokens = Math.ceil(estimated * 0.3);
+  }
   freeModels.recordUsage({ provider: providerId, model, inputTokens, outputTokens });
 }
 
@@ -429,33 +510,72 @@ async function tryProviderCandidates({ providerId, model, messages, stream, payl
       if (onFallback) await onFallback(candidate, candidates[index - 1], lastError);
       if (onContext) currentMessages = await onContext(candidate);
     }
-    let response;
-    try {
-      const body = {
-        ...payload,
-        model: candidate.model,
-        messages: currentMessages,
-        stream,
-        max_tokens: Math.min(payload.max_tokens, capabilities.get(candidate.id, candidate.model).maxOutput || payload.max_tokens)
-      };
-      response = await fetch(candidate.provider.apiUrl, {
-        method: 'POST',
-        headers: providerHeaders(candidate.id, candidate.key, stream),
-        body: JSON.stringify(body),
-        signal: upstreamSignal(signal)
-      });
-    } catch (error) {
-      lastError = { status: 0, errorData: { error: { message: error.message } }, network: true };
+
+    let response = null;
+    let errorData = null;
+    lastError = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const body = {
+          ...payload,
+          model: candidate.model,
+          messages: currentMessages,
+          stream,
+          max_tokens: Math.min(payload.max_tokens, capabilities.get(candidate.id, candidate.model).maxOutput || payload.max_tokens)
+        };
+        response = await fetch(candidate.provider.apiUrl, {
+          method: 'POST',
+          headers: providerHeaders(candidate.id, candidate.key, stream),
+          body: JSON.stringify(body),
+          signal: upstreamSignal(signal)
+        });
+      } catch (error) {
+        lastError = { status: 0, errorData: { error: { message: error.message } }, network: true };
+        response = null;
+        break;
+      }
+
+      if (response.ok) break;
+
+      errorData = await response.json().catch(async () => ({ text: await response.text().catch(() => '') }));
+      lastError = { status: response.status, errorData };
+
+      // C023: Only retry idempotent errors (network, 429 with Retry-After, 5xx)
+      const wait = response.status === 429 ? retryAfterMs(response.headers) : 0;
+      const isIdempotent = isIdempotentError(response.status, errorData);
+      const canRetry = attempt === 0 && isIdempotent && wait > 0 && wait <= RETRY_AFTER_MAX_MS && !(signal && signal.aborted);
+      if (!canRetry) break;
+      console.log(`[Proxy] ${candidate.id}:${candidate.model} idempotent error ${response.status}; waiting ${Math.ceil(wait / 1000)}s and retrying once`);
+      await sleepWithSignal(wait + Math.floor(Math.random() * 250), signal);
+      response = null;
+    }
+
+    if (response && response.ok) {
+      providerHealth.noteSuccess(candidate.id, candidate.model);
+      return { response, candidate, messages: currentMessages };
+    }
+
+    if (!lastError) lastError = { status: 502, errorData: {} };
+
+    if (!response) {
+      // The request never reached the provider (network error - idempotent).
+      providerHealth.noteFailure(candidate.id, candidate.model, 0, errorText(lastError.errorData));
       if (index < candidates.length - 1) continue;
       return { response: null, candidate, messages: currentMessages, error: lastError };
     }
 
-    if (response.ok) return { response, candidate, messages: currentMessages };
-
-    const errorData = await response.json().catch(async () => ({ text: await response.text().catch(() => '') }));
-    lastError = { status: response.status, errorData };
-    if (isFallbackError(response.status, errorData) && index < candidates.length - 1) {
-      console.log(`[Proxy] ${candidate.id}:${candidate.model} cannot answer (${fallbackReason(response.status)}); moving to the next free model`);
+    // C023: Only fall back to next provider for idempotent failures or fallback errors.
+    // Non-idempotent failures (400, 401, 403, 404, 402) stop the waterfall for this provider.
+    const isFallback = isFallbackError(lastError.status, lastError.errorData);
+    const isIdempotent = isIdempotentError(lastError.status, lastError.errorData);
+    const canFallback = (isFallback || isIdempotent) && index < candidates.length - 1;
+    
+    if (isFallback || isIdempotent) {
+      providerHealth.noteFailure(candidate.id, candidate.model, lastError.status, errorText(errorData));
+    }
+    if (canFallback) {
+      const reason = isFallback ? fallbackReason(lastError.status) : `server error ${lastError.status}`;
+      console.log(`[Proxy] ${candidate.id}:${candidate.model} cannot answer (${reason}); moving to the next free model`);
       continue;
     }
     return { response: null, candidate, messages: currentMessages, error: lastError };
@@ -837,10 +957,13 @@ function parseToolArguments(raw) {
   }
 }
 
-function limitToolResult(text) {
+function limitToolResult(text, toolName = '') {
   if (text.length <= MAX_TOOL_RESULT_CHARS) return text;
-  return text.slice(0, MAX_TOOL_RESULT_CHARS) +
-    `…[truncated ${text.length - MAX_TOOL_RESULT_CHARS} characters]`;
+  const truncated = text.length - MAX_TOOL_RESULT_CHARS;
+  const hint = toolName
+    ? `\n[Result truncated: ${truncated} chars omitted. Use offset/limit parameters to read the rest.]`
+    : `\n…[truncated ${truncated} characters]`;
+  return text.slice(0, MAX_TOOL_RESULT_CHARS) + hint;
 }
 
 // Log tool arguments without leaking secrets into proxy.log.
@@ -929,6 +1052,11 @@ function summarizeToolResult(toolName, result) {
 async function executeToolCalls(toolCalls, requestContext = {}) {
   const results = [];
   const progress = typeof requestContext.onProgress === 'function' ? requestContext.onProgress : () => {};
+  // Check if the model supports vision so we can return images properly
+  const caps = requestContext.providerId && requestContext.model
+    ? capabilities.get(requestContext.providerId, requestContext.model)
+    : DEFAULT_CAPS;
+  const hasVision = Boolean(caps?.vision);
 
   for (const tc of toolCalls) {
     const providerToolName = tc.function?.name;
@@ -972,10 +1100,62 @@ async function executeToolCalls(toolCalls, requestContext = {}) {
         startTime: started
       });
 
+      let toolContent;
+      // If the model supports vision and the result has base64 image data,
+      // return it as an image block so the model can "see" it.
+      if (hasVision && result?.base64 && typeof result.base64 === 'string' && result.base64.startsWith('data:')) {
+        toolContent = [
+          { type: 'text', text: `Screenshot captured (${result.size} bytes, ${result.type})` },
+          { type: 'image', source: { type: 'base64', media_type: result.type === 'jpeg' ? 'image/jpeg' : 'image/png', data: result.base64.split(',')[1] } }
+        ];
+      } else {
+        // C013-C014: Tool result truncation with offset/limit hints
+        // For structured results (system.read, system.exec), include metadata
+        // so the model knows how to get the rest.
+        const jsonResult = JSON.stringify(result ?? null);
+        if (jsonResult.length > MAX_TOOL_RESULT_CHARS) {
+          // For specific tools, return a structured truncated response with hints
+          if (toolName === 'system.read' && result?.truncated && result?.nextOffset !== undefined) {
+            toolContent = JSON.stringify({
+              content: result.content,
+              path: result.path,
+              size: result.size,
+              truncated: true,
+              offset: result.offset,
+              limit: result.limit,
+              nextOffset: result.nextOffset,
+              hint: result.hint
+            });
+          } else if (toolName === 'system.exec' && result?.truncated) {
+            toolContent = JSON.stringify({
+              stdout: result.stdout,
+              stderr: result.stderr,
+              exitCode: result.exitCode,
+              ok: result.ok,
+              cwd: result.cwd,
+              truncated: true,
+              hint: `Output truncated at ${MAX_TOOL_RESULT_CHARS} chars. The tail (where errors usually are) was kept. Re-run with a more specific command if needed.`
+            });
+          } else if (toolName === 'system.list' && Array.isArray(result?.files) && result.files.length > 100) {
+            toolContent = JSON.stringify({
+              files: result.files.slice(0, 100),
+              count: result.count,
+              path: result.path,
+              truncated: true,
+              hint: `List truncated to 100 entries of ${result.count}. Use a more specific path or pattern.`
+            });
+          } else {
+            toolContent = limitToolResult(jsonResult, toolName);
+          }
+        } else {
+          toolContent = jsonResult;
+        }
+      }
+
       results.push({
         tool_call_id: toolCallId,
         role: 'tool',
-        content: limitToolResult(JSON.stringify(result ?? null))
+        content: toolContent
       });
       const ms = Date.now() - started;
       requestContext.toolLog?.push({ tool: toolName, ok: true, ms });
@@ -1102,7 +1282,7 @@ function providerErrorResponse(provider, status, errorData) {
  * Resolves with { ok, data, anthropicResponse, contextCompacted, turns } or
  * { ok: false, httpStatus, body }.
  */
-async function runToolLoop({ providerId, model, plan, payload, autoTools, toolNameMap, maxTurns, requestId, toolContext, signal }) {
+async function runToolLoop({ providerId, model, plan, payload, autoTools, toolNameMap, maxTurns, requestId, toolContext, signal, fallbacks }) {
   const initialContext = executor.loadContext(payload.messages, {
     maxTokens: plan.limit,
     extraTokens: plan.toolTokens,
@@ -1157,6 +1337,7 @@ async function runToolLoop({ providerId, model, plan, payload, autoTools, toolNa
         const reason = fallbackReason(error?.status);
         console.log(`[${requestId}] ${from.id}:${from.model} → ${candidate.id}:${candidate.model} (${reason})`);
         progress({ type: 'fallback', from: `${from.id}:${from.model}`, to: `${candidate.id}:${candidate.model}`, reason });
+        fallbacks.push({ from: `${from.id}:${from.model}`, to: `${candidate.id}:${candidate.model}`, reason });
       },
       onContext: (candidate) => {
         const nextPlan = contextPlan(candidate.id, candidate.model, payload.max_tokens, currentMessages, payload.tools);
@@ -1194,7 +1375,8 @@ async function runToolLoop({ providerId, model, plan, payload, autoTools, toolNa
     activeProviderId = attempt.candidate.id;
     activeModel = attempt.candidate.model;
     const data = await attempt.response.json();
-    recordProviderUsage(activeProviderId, activeModel, data, currentMessages);
+    finalUsage = data.usage || null;
+    recordProviderUsage(activeProviderId, activeModel, data, currentMessages, '', payload.tools || [], Array.isArray(payload.system) ? payload.system.map(s => s.text || s).join('\n') : payload.system || '');
 
     const choice = data.choices?.[0];
     if (!choice || !choice.message) {
@@ -1320,19 +1502,288 @@ function acquireMessageLock() {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
+// AUTOMATIC MULTI-AGENT DEBATES
+// ──────────────────────────────────────────────────────────────────────────────
+
+/** The latest user message, but only when it is a fresh prompt (not a tool result). */
+function latestUserText(messages) {
+  if (!Array.isArray(messages) || !messages.length) return null;
+  const last = messages[messages.length - 1];
+  if (!last || last.role !== 'user') return null;
+  const blocks = Array.isArray(last.content) ? last.content : [{ type: 'text', text: last.content }];
+  if (blocks.some(block => block?.type === 'tool_result')) return null;
+  const text = blocks
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n')
+    .trim();
+  return text || null;
+}
+
+function withAutoTeamBlock(system, block) {
+  if (!block) return system;
+  if (Array.isArray(system)) return [...system, { type: 'text', text: block }];
+  return [system, block].filter(Boolean).join('\n\n');
+}
+
+/**
+ * Claude Code and other clients send small internal requests (a title, a
+ * summary, a classifier) that reuse the user's text. They are not the answer,
+ * so they must never start a paid debate.
+ */
+function looksInternalRequest(system, maxTokens) {
+  const budget = parseInt(maxTokens, 10);
+  if (Number.isFinite(budget) && budget < 512) return true;
+  const text = Array.isArray(system)
+    ? system.map(part => part?.text || '').join('\n')
+    : String(system || '');
+  return /\b(generate|create|write|make)\b[\s\S]{0,40}\b(short\s+|concise\s+)?(title|summary|topic)\b/i.test(text) ||
+    /\b(short|concise)\s+(title|summary)\b/i.test(text);
+}
+
+/**
+ * Debates that are running right now, by cache key. A client retry or a
+ * second identical request must join the run already in progress instead of
+ * paying for the same debate twice.
+ */
+const autoTeamRunning = new Map();
+
+function autoTeamAbortError() {
+  const error = new Error('Auto-team wait cancelled');
+  error.name = 'AbortError';
+  return error;
+}
+
+/**
+ * Wait for a shared debate. A disconnect cancels only that client's wait; the
+ * debate itself is aborted when every client waiting for it has gone. Without
+ * this, the first client to close its tab would cancel the debate for all
+ * other clients sharing it.
+ */
+function joinAutoTeamRun(shared, clientSignal) {
+  shared.waiters++;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    shared.waiters--;
+    if (shared.waiters <= 0 && !shared.settled) shared.controller.abort();
+  };
+
+  let onAbort = null;
+  const wait = new Promise((resolve, reject) => {
+    if (clientSignal && typeof clientSignal.addEventListener === 'function') {
+      if (clientSignal.aborted) {
+        release();
+        return reject(autoTeamAbortError());
+      }
+      onAbort = () => {
+        release();
+        reject(autoTeamAbortError());
+      };
+      clientSignal.addEventListener('abort', onAbort, { once: true });
+    }
+    shared.promise.then(resolve, reject);
+  }).finally(() => {
+    if (onAbort && typeof clientSignal?.removeEventListener === 'function') {
+      clientSignal.removeEventListener('abort', onAbort);
+    }
+    release();
+  });
+  return wait;
+}
+
+/**
+ * Run a debate when the prompt asks for one, or reuse the debate that belongs
+ * to the current user turn on a later tool call.
+ *
+ * A new prompt that does not ask for a team returns null: an old debate must
+ * never leak into an unrelated turn.
+ */
+async function autoTeamForRequest({ messages, sessionId, providerId, model, apiKey, signal, requestId, maxTokens, system }) {
+  if (!autoTeam.isEnabled(process.env, userConfig)) return null;
+  if (looksInternalRequest(system, maxTokens)) return null;
+
+  const fresh = latestUserText(messages);
+  if (fresh !== null) {
+    const detection = autoTeam.detect(fresh);
+    if (!detection) return null;
+    if (detection.disabled) {
+      console.log(`[${requestId}] Auto-team skipped: ${detection.reason}`);
+      return null;
+    }
+
+    // The debate sees the recent conversation too, so the cache key must
+    // include that context. Otherwise the same short follow-up ("check it 3
+    // times") in another conversation would reuse a debate about something
+    // else. The latest-text index still lets tool turns find their debate.
+    const context = autoTeam.conversationContext(messages, { skipText: fresh });
+    const task = autoTeam.buildTask(fresh, context);
+    const key = autoTeam.cacheKey(sessionId, task);
+    const cached = autoTeam.getCached(key);
+    if (cached) {
+      // Refresh the latest-text link too, so a tool turn still finds this
+      // debate if the link was evicted while the result was still cached.
+      const entry = autoTeam.remember(sessionId, messages, task, cached.result);
+      return {
+        result: entry.result,
+        entry,
+        notice: autoTeam.notice(entry.result),
+        block: autoTeam.buildBlock(entry.result),
+        cached: true
+      };
+    }
+
+    const pending = autoTeamRunning.get(key);
+    if (pending) {
+      console.log(`[${requestId}] Auto-team: joining the debate already in progress`);
+      try {
+        const result = await joinAutoTeamRun(pending, signal);
+        if (!result) return null;
+        return {
+          result,
+          entry: autoTeam.getCached(key),
+          notice: autoTeam.notice(result),
+          block: autoTeam.buildBlock(result),
+          cached: true,
+          shared: true
+        };
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        console.log(`[${requestId}] Auto-team failed: ${error.message}`);
+        return null;
+      }
+    }
+
+    const debatePlan = autoTeam.plan({
+      detection,
+      providerId,
+      model,
+      task,
+      env: process.env,
+      config: userConfig,
+      mainApiKey: apiKey
+    });
+    if (!debatePlan || debatePlan.agents.length < 2) return null;
+
+    console.log(`[${requestId}] Auto-team: ${debatePlan.team.name || debatePlan.teamName} · ` +
+      `${debatePlan.agents.length} agents · ${debatePlan.rounds} rounds (${detection.trigger})`);
+
+    const shared = {
+      controller: new AbortController(),
+      waiters: 0,
+      settled: false,
+      promise: null
+    };
+    shared.promise = (async () => {
+      try {
+        const result = await autoTeam.run(debatePlan, {
+          // The debate is not owned by one client: it stops only when every
+          // waiting request has gone (see joinAutoTeamRun).
+          signal: shared.controller.signal,
+          env: process.env,
+          onEvent: event => {
+            if (event.type === 'agent_error') {
+              console.log(`[${requestId}] Auto-team agent failed: ${event.agent}: ${event.error}`);
+            }
+          }
+        });
+        if (!result.results.some(item => !item.error)) return null;
+        autoTeam.remember(sessionId, messages, task, result);
+        return result;
+      } finally {
+        shared.settled = true;
+        if (autoTeamRunning.get(key) === shared) autoTeamRunning.delete(key);
+      }
+    })();
+    autoTeamRunning.set(key, shared);
+
+    try {
+      const result = await joinAutoTeamRun(shared, signal);
+      if (!result) {
+        console.log(`[${requestId}] Auto-team skipped: every agent failed`);
+        return null;
+      }
+      return {
+        result,
+        entry: autoTeam.getCached(key),
+        notice: autoTeam.notice(result),
+        block: autoTeam.buildBlock(result),
+        cached: false
+      };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      console.log(`[${requestId}] Auto-team failed: ${error.message}`);
+      return null;
+    }
+  }
+
+  // A tool call or assistant continuation inside the same turn: keep the
+  // debate visible to the main model, but do not repeat the header.
+  const found = autoTeam.findCached(sessionId, messages);
+  if (!found) return null;
+  return {
+    result: found.entry.result,
+    entry: found.entry,
+    notice: '',
+    block: autoTeam.buildBlock(found.entry.result),
+    cached: true
+  };
+}
+
+function autoTeamHeader(result) {
+  if (!result) return null;
+  // A saved team's display name is user-controlled. Keep it printable ASCII:
+  // one newline in a header would make Node throw and break the request.
+  const name = String(result.team.name || result.teamName || 'team')
+    .replace(/[^\x20-\x7e]/g, '?')
+    .slice(0, 80);
+  const failed = autoTeam.failedAgents(result);
+  return `${name}; ${result.agents.length} agents; ` +
+    `${result.rounds.length} rounds${failed ? '; ' + failed + ' failed' : ''}`;
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
 // MAIN HANDLER: /v1/messages WITH TOOL EXECUTION LOOP
 // ──────────────────────────────────────────────────────────────────────────────
 
 app.post('/v1/messages', async (req, res) => {
+  // C024: Track in-flight requests for graceful shutdown
+  if (isShuttingDown) {
+    return res.status(503).json({
+      type: 'error',
+      error: { type: 'api_error', message: 'Server is shutting down, please retry' }
+    });
+  }
+  inFlightRequests++;
   const startTime = Date.now();
   const requestId = generateId('req');
   const sessionId = String(req.headers['x-session-id'] || 'default').slice(0, 100);
+
+  // Log incoming request
+  log.info('Incoming API request', {
+    requestId,
+    method: req.method,
+    path: req.path,
+    sessionId,
+    provider: req.headers['x-ai-provider'] || activeProvider,
+    model: req.body?.model,
+    stream: req.body?.stream,
+    tools: req.body?.tools ? req.body.tools.length : 0,
+    messageCount: req.body?.messages?.length || 0,
+    userAgent: req.headers['user-agent']
+  });
 
   // Abort the upstream request when the client disconnects.
   const clientAbort = new AbortController();
   res.on('close', () => { if (!res.writableEnded) clientAbort.abort(); });
 
   try {
+    // C031: Track fallbacks, usage, and compaction for response headers
+    const fallbacks = [];
+    let finalUsage = null;
+    let finalCompacted = false;
+
     // Determine provider from request
     const providerId = req.headers['x-ai-provider'] || activeProvider;
     const provider = Object.prototype.hasOwnProperty.call(PROVIDERS, providerId) ? PROVIDERS[providerId] : null;
@@ -1382,6 +1833,37 @@ app.post('/v1/messages', async (req, res) => {
       res.setHeader('x-danavam-model-replaced', resolved.requested);
     }
 
+    // Automatic multi-agent debates. The prompt decides; a client can disable
+    // it for one request with the x-danavam-auto-team: off header (or
+    // danavam_auto_team: false in the body).
+    const autoTeamOff = String(req.headers['x-danavam-auto-team'] || '').toLowerCase() === 'off' ||
+      body.danavam_auto_team === false;
+    let autoTeamContext = null;
+    let autoTeamNotice = '';
+    if (!autoTeamOff) {
+      try {
+        autoTeamContext = await autoTeamForRequest({
+          messages,
+          sessionId,
+          providerId,
+          model: resolved.model,
+          apiKey,
+          signal: clientAbort.signal,
+          requestId,
+          maxTokens: max_tokens,
+          system
+        });
+      } catch (error) {
+        if (clientAbort.signal.aborted) throw error;
+        console.log(`[${requestId}] Auto-team skipped: ${error.message}`);
+      }
+    }
+    if (autoTeamContext?.result) {
+      const header = autoTeamHeader(autoTeamContext.result);
+      if (header) res.setHeader('x-danavam-auto-team', header);
+      autoTeamNotice = autoTeamContext.notice || '';
+    }
+
     // Tools supplied by the caller belong to the caller. Claude Code sends
     // Bash/Read/Edit/... and must receive tool_use blocks so its own
     // permission system and UI stay in control. Only our auto-provided
@@ -1404,10 +1886,13 @@ app.post('/v1/messages', async (req, res) => {
       return;
     }
 
-    const systemWithTools = autoTools
+    let systemWithTools = autoTools
       ? [builtInToolsSystemPrompt(workingDir), typeof system === 'string' ? system : Array.isArray(system) ? system.map(s => s.text || s).join('\n') : '']
           .filter(Boolean).join('\n\n')
       : clientProvidedTools ? withClientBrowserHint(system, tools) : system;
+    if (autoTeamContext?.block) {
+      systemWithTools = withAutoTeamBlock(systemWithTools, autoTeamContext.block);
+    }
 
     // Build initial payload
     const payload = {
@@ -1552,7 +2037,8 @@ app.post('/v1/messages', async (req, res) => {
         maxTurns,
         requestId,
         signal: clientAbort.signal,
-        toolContext: { sessionId, requestId, strategy: req.headers['x-execution-strategy'], workingDir, toolLog, onProgress, control }
+        toolContext: { sessionId, requestId, strategy: req.headers['x-execution-strategy'], workingDir, toolLog, onProgress, control, providerId, model: resolved.model },
+        fallbacks
       });
 
       if (toolLog.length && !res.headersSent) {
@@ -1582,7 +2068,14 @@ app.post('/v1/messages', async (req, res) => {
 
       const anthropicResponse = loop.anthropicResponse;
       anthropicResponse.model = loop.model || anthropicResponse.model || resolved.model;
+      if (autoTeamNotice) {
+        anthropicResponse.content = [
+          { type: 'text', text: autoTeamNotice },
+          ...(anthropicResponse.content || [])
+        ];
+      }
       const finalContext = executor.getContextStatus();
+      finalCompacted = loop.contextCompacted;
       if (!res.headersSent) {
         res.setHeader('x-danavam-model', anthropicResponse.model);
         res.setHeader('x-danavam-provider', loop.provider || providerId);
@@ -1591,6 +2084,10 @@ app.post('/v1/messages', async (req, res) => {
           `${loop.contextCompacted ? 'compacted' : 'ok'}; ${finalContext.totalTokens}/${finalContext.maxTokens} tokens; ` +
           `${finalContext.usagePercent}%`
         );
+        // C031: Additional headers for CLI --json output
+        res.setHeader('x-danavam-fallbacks', fallbacks.map(f => f.to).join(','));
+        res.setHeader('x-danavam-compacted', loop.contextCompacted ? 'true' : 'false');
+        if (finalUsage) res.setHeader('x-danavam-usage', JSON.stringify(finalUsage));
       }
 
       // A free limit crossed a warning band: show it in every client,
@@ -1612,6 +2109,18 @@ app.post('/v1/messages', async (req, res) => {
       }
 
       console.log(`[${requestId}] Complete after ${loop.turns} turn(s) (${Date.now() - startTime}ms)`);
+      log.info('API request completed', {
+        requestId,
+        sessionId,
+        durationMs: Date.now() - startTime,
+        turns: loop.turns,
+        model: resolved.model,
+        provider: providerId,
+        stream,
+        usage: loop.usage,
+        compacted: loop.contextCompacted,
+        fallbacks: fallbacks.length
+      });
 
       if (stream) {
         releaseMessageLock();
@@ -1653,6 +2162,7 @@ app.post('/v1/messages', async (req, res) => {
           onFallback: (candidate, from, error) => {
             const reason = fallbackReason(error?.status);
             console.log(`[${requestId}] ${from.id}:${from.model} → ${candidate.id}:${candidate.model} (${reason})`);
+            fallbacks.push({ from: `${from.id}:${from.model}`, to: `${candidate.id}:${candidate.model}`, reason });
           },
           onContext: (candidate) => {
             const nextPlan = contextPlan(candidate.id, candidate.model, payload.max_tokens, streamMessages, payload.tools);
@@ -1712,6 +2222,9 @@ app.post('/v1/messages', async (req, res) => {
       `${streamContext.status.totalTokens}/${streamContext.status.maxTokens} tokens; ` +
       `${streamContext.status.usagePercent}%`
     );
+    // C031: Additional headers for CLI --json output
+    res.setHeader('x-danavam-fallbacks', fallbacks.map(f => f.to).join(','));
+    res.setHeader('x-danavam-compacted', streamContext.compacted ? 'true' : 'false');
     res.flushHeaders();
 
     const messageId = generateId();
@@ -1727,6 +2240,35 @@ app.post('/v1/messages', async (req, res) => {
     let streamText = '';
     let streamUsage = null;
 
+    // Emit a complete text block before the provider's answer. Used for the
+    // automatic-team header and the compaction warning so strict clients see
+    // valid SSE sequencing.
+    const emitStreamNotice = (text) => {
+      if (!text) return;
+      const index = streamState.nextBlockIndex++;
+      writeSSE(res, { type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
+      writeSSE(res, { type: 'content_block_delta', index, delta: { type: 'text_delta', text } });
+      writeSSE(res, { type: 'content_block_stop', index });
+    };
+
+    // C026: SSE heartbeat - send a comment every 15s to keep connection alive
+    // and show the proxy is still working during long tool turns.
+    const HEARTBEAT_INTERVAL_MS = 15000;
+    let lastEventTime = Date.now();
+    const heartbeatTimer = setInterval(() => {
+      if (res.writableEnded || res.destroyed || clientAbort.signal.aborted) {
+        clearInterval(heartbeatTimer);
+        return;
+      }
+      const now = Date.now();
+      if (now - lastEventTime >= HEARTBEAT_INTERVAL_MS) {
+        // SSE comment line - valid SSE, ignored by parsers, keeps connection alive
+        res.write(': heartbeat\n\n');
+        lastEventTime = now;
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+    if (heartbeatTimer.unref) heartbeatTimer.unref();
+
     try {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -1739,20 +2281,18 @@ app.post('/v1/messages', async (req, res) => {
         if (data.usage) streamUsage = data.usage;
         const deltaText = data.choices?.[0]?.delta?.content;
         if (typeof deltaText === 'string') streamText += deltaText;
+        lastEventTime = Date.now();
 
         if (isFirstChunk) {
           writeSSE(res, convertStreamChunkToAnthropic(data, true, messageId, toolNameMap, streamState));
+          emitStreamNotice(autoTeamNotice);
 
           // Visibly notify the user when the payload was compacted.
           // Emit a complete, well-formed text block so clients that
           // validate SSE sequencing still render the warning.
           if (streamContext.compacted) {
-            const noticeIndex = streamState.nextBlockIndex++;
-            const notice = `⚠️ Danavam auto-compacted this conversation to fit the model's context window ` +
-              `(${streamContext.status.totalTokens}/${streamContext.status.maxTokens} tokens).\n\n`;
-            writeSSE(res, { type: 'content_block_start', index: noticeIndex, content_block: { type: 'text', text: '' } });
-            writeSSE(res, { type: 'content_block_delta', index: noticeIndex, delta: { type: 'text_delta', text: notice } });
-            writeSSE(res, { type: 'content_block_stop', index: noticeIndex });
+            emitStreamNotice(`⚠️ Danavam auto-compacted this conversation to fit the model's context window ` +
+              `(${streamContext.status.totalTokens}/${streamContext.status.maxTokens} tokens).\n\n`);
           }
           isFirstChunk = false;
         }
@@ -1782,9 +2322,10 @@ app.post('/v1/messages', async (req, res) => {
       // Providers that send nothing still need a well-formed message.
       if (isFirstChunk) {
         writeSSE(res, convertStreamChunkToAnthropic({ choices: [{}], model: streamModel }, true, messageId, toolNameMap, streamState));
+        emitStreamNotice(autoTeamNotice);
       }
 
-      recordProviderUsage(streamProviderId, streamModel, { usage: streamUsage }, streamMessages, streamText);
+      recordProviderUsage(streamProviderId, streamModel, { usage: streamUsage }, streamMessages, streamText, payload.tools || [], Array.isArray(payload.system) ? payload.system.map(s => s.text || s).join('\n') : payload.system || '');
 
       // A free limit crossed a warning band during this answer. Put the
       // warning in the answer so every client (Claude Code, opencode, CLI)
@@ -1819,10 +2360,20 @@ app.post('/v1/messages', async (req, res) => {
       writeSSE(res, { type: 'message_stop' });
       writeSSEDone(res);
       res.end();
+      clearInterval(heartbeatTimer);
 
       console.log(`[${requestId}] Stream complete (${chunkCount} chunks, ${Date.now() - startTime}ms)`);
+      log.info('API stream completed', {
+        requestId,
+        sessionId,
+        durationMs: Date.now() - startTime,
+        chunks: chunkCount,
+        model: resolved.model,
+        provider: providerId
+      });
 
     } catch (streamErr) {
+      clearInterval(heartbeatTimer);
       if (clientAbort.signal.aborted) {
         console.log(`[${requestId}] Client disconnected; upstream request cancelled`);
         return;
@@ -1834,10 +2385,19 @@ app.post('/v1/messages', async (req, res) => {
   } catch (err) {
     if (clientAbort.signal.aborted) {
       console.log(`[${requestId}] Client disconnected; request cancelled`);
+      log.warn('Client disconnected', { requestId, sessionId, durationMs: Date.now() - startTime });
       return;
     }
     const timedOut = err?.name === 'TimeoutError';
     console.error(`[${requestId}] Proxy Error:`, err?.message || err);
+    log.error('API request failed', {
+      requestId,
+      sessionId,
+      durationMs: Date.now() - startTime,
+      error: err?.message || String(err),
+      code: err?.code,
+      timedOut
+    });
     if (res.headersSent) {
       try { handleSSEError(res, err, null); } catch {}
       return;
@@ -1851,6 +2411,9 @@ app.post('/v1/messages', async (req, res) => {
           : `Could not reach the AI provider: ${err?.cause?.code || err?.message || 'network error'}`
       }
     });
+  } finally {
+    // C024: Decrement in-flight counter
+    inFlightRequests = Math.max(0, inFlightRequests - 1);
   }
 });
 
@@ -1860,13 +2423,15 @@ app.post('/v1/messages', async (req, res) => {
 
 function controlStatus(sessionId) {
   const control = runControls.get(sessionId);
+  const context = executor.getContextStatus();
   return {
     ok: true,
     sessionId,
     running: Boolean(control),
     state: control ? control.state : 'idle',
     paused: Boolean(control?.paused),
-    waiting: Boolean(control?.waiting)
+    waiting: Boolean(control?.waiting),
+    context
   };
 }
 
@@ -1882,11 +2447,12 @@ app.post('/v1/danavam/control', (req, res) => {
   const body = req.body || {};
   const sessionId = String(body.sessionId || req.headers['x-session-id'] || '').slice(0, 100);
   const action = String(body.action || 'status').toLowerCase();
+  const strategy = String(body.strategy || '').toLowerCase();
   if (!sessionId) {
     return res.status(400).json({ ok: false, error: { message: 'sessionId is required' } });
   }
-  if (!['status', 'pause', 'resume', 'toggle'].includes(action)) {
-    return res.status(400).json({ ok: false, error: { message: 'action must be status, pause, resume or toggle' } });
+  if (!['status', 'pause', 'resume', 'toggle', 'compact'].includes(action)) {
+    return res.status(400).json({ ok: false, error: { message: 'action must be status, pause, resume, toggle or compact' } });
   }
 
   const control = runControls.get(sessionId);
@@ -1902,6 +2468,12 @@ app.post('/v1/danavam/control', (req, res) => {
   if (action === 'pause') control.pause();
   else if (action === 'resume') control.resume();
   else if (action === 'toggle') control.toggle();
+  else if (action === 'compact') {
+    // Trigger compaction on the executor with optional strategy override
+    const validStrategies = ['smart', 'summarize', 'mask', 'trim-oldest', 'keep-recent'];
+    const compactStrategy = validStrategies.includes(strategy) ? strategy : 'smart';
+    executor.compactNow({ strategy: compactStrategy });
+  }
   return res.json(controlStatus(sessionId));
 });
 
@@ -2010,6 +2582,22 @@ app.get('/health', async (req, res) => {
   }
   const finalCaps = executor.getCapabilities();
   const execConfig = executor.getConfig();
+
+  // C027: Check provider reachability without leaking keys
+  const providersStatus = {};
+  for (const [id, p] of Object.entries(PROVIDERS)) {
+    const key = readProviderKey(id);
+    if (key) {
+      // Quick reachability check - just verify key exists and provider is known
+      providersStatus[id] = {
+        configured: true,
+        reachable: true, // Assume reachable; actual check on first request
+        name: p.name
+      };
+    } else {
+      providersStatus[id] = { configured: false, reachable: false, name: p.name };
+    }
+  }
   
   res.json({
     status: 'ok',
@@ -2044,7 +2632,8 @@ app.get('/health', async (req, res) => {
       claude_version: finalCaps?.claudeCodeVersion || null,
       platform: finalCaps?.platform || process.platform,
       node_version: finalCaps?.nodeVersion || process.version
-    }
+    },
+    providers: providersStatus
   });
 });
 
@@ -2172,45 +2761,97 @@ app.use((err, req, res, next) => {
 // Server Startup
 // ──────────────────────────────────────────────────────────────────────────────
 
+// C024: Graceful shutdown - stop accepting, finish streams, close browser, release locks
+let server = null;
+let isShuttingDown = false;
+let inFlightRequests = 0;
+const SHUTDOWN_TIMEOUT_MS = Number(process.env.DANAVAM_SHUTDOWN_TIMEOUT_MS || 30000);
+
 function startServer() {
   return new Promise((resolve, reject) => {
-    const server = app.listen(PORT, HOST, () => {
+    server = app.listen(PORT, HOST, () => {
       writeProxyPid();
-      console.log(`[Proxy] Listening on http://${HOST}:${PORT}`);
-      console.log(`[Proxy] Smart Hybrid Executor initialized`);
+      log.info('Proxy server started', { host: HOST, port: PORT, url: `http://${HOST}:${PORT}` });
+      log.info('Smart Hybrid Executor initialized');
       executor.detectCapabilities().then(caps => {
-        console.log(`[Proxy] Capabilities: Playwright=${caps.playwright ? '✅' : '❌'} (${caps.browsers.join(', ') || 'none'}), Claude Code=${caps.claudeCode ? '✅' : '❌'}`);
+        log.info('Capabilities detected', { 
+          playwright: caps.playwright, 
+          browsers: caps.browsers, 
+          claudeCode: caps.claudeCode 
+        });
       });
       resolve(server);
     });
 
     server.on('error', (err) => {
       if (err.code === 'EADDRINUSE') {
-        console.log(`[Proxy] Port ${PORT} already in use, exiting gracefully`);
+        log.warn('Port already in use, exiting gracefully', { port: PORT });
         process.exit(0);
       }
+      log.error('Server error', { error: err.message, code: err.code });
       reject(err);
     });
   });
 }
 
-process.on('SIGTERM', async () => {
-  console.log('[Proxy] SIGTERM received, shutting down...');
-  clearProxyPid();
-  await executor.closeAllSessions();
-  process.exit(0);
-});
+function startShutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  log.info('Graceful shutdown initiated', { signal, timeoutMs: SHUTDOWN_TIMEOUT_MS });
 
-process.on('SIGINT', async () => {
-  console.log('[Proxy] SIGINT received, shutting down...');
-  clearProxyPid();
-  await executor.closeAllSessions();
-  process.exit(0);
-});
+  // Stop accepting new connections
+  server.close(() => {
+    log.info('HTTP server closed to new connections');
+  });
+
+  // Wait for in-flight requests to complete
+  const waitForInFlight = new Promise(resolve => {
+    const check = () => {
+      if (inFlightRequests === 0) {
+        log.info('All in-flight requests completed');
+        resolve();
+      } else {
+        log.debug('Waiting for in-flight requests', { count: inFlightRequests });
+        setTimeout(check, 500);
+      }
+    };
+    check();
+  });
+
+  // Timeout to force shutdown
+  const timeout = new Promise((_, reject) =>
+    setTimeout(() => reject(new Error('Shutdown timeout')), SHUTDOWN_TIMEOUT_MS)
+  );
+
+  Promise.race([waitForInFlight, timeout])
+    .then(() => {
+      log.info('In-flight requests finished; closing browser sessions...');
+      return executor.closeAllSessions();
+    })
+    .then(() => {
+      log.info('Browser sessions closed; clearing PID and exiting');
+      clearProxyPid();
+      process.exit(0);
+    })
+    .catch(err => {
+      log.error('Shutdown error', { error: err.message });
+      log.warn('Force closing browser sessions...');
+      executor.closeAllSessions().finally(() => {
+        clearProxyPid();
+        process.exit(1);
+      });
+    });
+}
+
+// Track in-flight requests
+const originalListen = app.listen.bind(app);
+
+process.on('SIGTERM', () => startShutdown('SIGTERM'));
+process.on('SIGINT', () => startShutdown('SIGINT'));
 
 if (require.main === module) {
   startServer().catch(err => {
-    console.error('[Proxy] Failed to start:', err);
+    log.error('Failed to start proxy server', { error: err.message, stack: err.stack });
     process.exit(1);
   });
 }

@@ -190,7 +190,7 @@ describe('Command Center page in a real browser', () => {
 describe('CLI: new commands and backward compatibility', () => {
   const CLI = path.join(__dirname, '..', 'bin', 'cli.js');
   const danavam = args => {
-    const r = spawnSync(process.execPath, [CLI, ...args], { env: { ...env, FORCE_COLOR: '0', NO_COLOR: '1' }, encoding: 'utf8', timeout: 60000, input: '' });
+    const r = spawnSync(process.execPath, [CLI, ...args], { env: { ...env, FORCE_COLOR: '0', NO_COLOR: '1', NODE_TEST_CONTEXT: '1' }, encoding: 'utf8', timeout: 60000, input: '' });
     return { code: r.status, out: (r.stdout || '') + (r.stderr || '') };
   };
 

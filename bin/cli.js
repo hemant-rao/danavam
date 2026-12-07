@@ -23,6 +23,16 @@ const ora = require('ora').default;
 const pkg = require('../package.json');
 const freeModels = require('../lib/free-models');
 const hints = require('../lib/hints');
+const browserTools = require('../lib/browser-tools');
+const claudeLauncher = require('../lib/claude-launcher');
+const { isClaudeModel } = require('../lib/claude-chat');
+const teamRuns = require('../lib/team-runs');
+const teams = require('../lib/teams');
+const { getLogger, configureLogger } = require('../lib/logger');
+
+// Initialize logger early
+const log = getLogger();
+configureLogger({ console: true, file: true });
 
 const PROXY_PORT = (() => {
   const port = parseInt(process.env.DANAVAM_PORT || '8083', 10);
@@ -173,41 +183,8 @@ const proxyPidPath = path.join(globalConfigDir, 'proxy.pid');
 const proxyLogPath = path.join(globalConfigDir, 'proxy.log');
 const danavamClaudeSettingsPath = path.join(globalConfigDir, 'claude-settings.json');
 const danavamClaudeModePath = path.join(globalConfigDir, 'claude-mode.json');
-const DANAVAM_PROFILE_START = '# >>> danavam claude mode >>>';
-const DANAVAM_PROFILE_END = '# <<< danavam claude mode <<<';
-// Blocks written by earlier builds (the project was once called "danav"). They
-// define `function claude` too, so they must be replaced, not treated as a
-// foreign wrapper; otherwise `claude danavam` reaches Claude as a prompt.
-const LEGACY_PROFILE_MARKERS = [
-  ['# >>> danav claude mode >>>', '# <<< danav claude mode <<<']
-];
-
-// Remove every Danavam-managed block (current and legacy) from a profile script.
-// Returns the remaining content, where the first block was, and how many were removed.
-function stripManagedProfileBlocks(content) {
-  const blocks = [];
-  for (const [startMarker, endMarker] of [[DANAVAM_PROFILE_START, DANAVAM_PROFILE_END], ...LEGACY_PROFILE_MARKERS]) {
-    let from = 0;
-    for (;;) {
-      const start = content.indexOf(startMarker, from);
-      if (start === -1) break;
-      const endAt = content.indexOf(endMarker, start);
-      if (endAt === -1) break;
-      blocks.push({ start, end: endAt + endMarker.length });
-      from = endAt + endMarker.length;
-    }
-  }
-  if (blocks.length === 0) return { content, at: -1, removed: 0 };
-  blocks.sort((a, b) => a.start - b.start);
-  let out = '';
-  let pos = 0;
-  for (const b of blocks) {
-    out += content.slice(pos, b.start);
-    pos = b.end;
-  }
-  out += content.slice(pos);
-  return { content: out, at: blocks[0].start, removed: blocks.length };
-}
+const danavamBrowserMcpPath = path.join(globalConfigDir, 'browser-mcp.json');
+const stripManagedProfileBlocks = claudeLauncher.stripManagedProfileBlocks;
 
 function printBanner() {
   console.log(chalk.cyan.bold('\n╔═════════════════════════════════════════════════════════╗'));
@@ -370,6 +347,37 @@ function writeDanavamClaudeMode(mode) {
   }
 }
 
+/**
+ * Write the MCP config that gives terminal `claude danavam` the same browser
+ * tools as the Chat tab. The file has no secrets: only the local server path
+ * and the Danavam home.
+ */
+function ensureDanavamBrowserMcpConfig() {
+  const env = { DANAVAM_HOME: globalConfigDir };
+  for (const key of ['DANAVAM_CONFIG_PATH', 'DANAVAM_CDP_URL', 'DANAVAM_SSRF_GUARD', 'DANAVAM_ALLOW_LOCALHOST']) {
+    if (typeof process.env[key] === 'string' && process.env[key]) env[key] = process.env[key];
+  }
+  const config = {
+    mcpServers: {
+      [browserTools.MCP_SERVER_NAME]: {
+        command: process.execPath,
+        args: [path.join(__dirname, '..', 'lib', 'browser-mcp.js')],
+        env
+      }
+    }
+  };
+  try {
+    if (!fs.existsSync(globalConfigDir)) fs.mkdirSync(globalConfigDir, { recursive: true });
+    fs.writeFileSync(danavamBrowserMcpPath, JSON.stringify(config, null, 2), { mode: 0o600 });
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(danavamBrowserMcpPath, 0o600); } catch {}
+    }
+    return danavamBrowserMcpPath;
+  } catch {
+    return null;
+  }
+}
+
 // Older Danavam releases wrote the proxy env into ~/.claude/settings.json.
 function isDanavamProxyUrl(value) {
   if (typeof value !== 'string') return false;
@@ -378,29 +386,37 @@ function isDanavamProxyUrl(value) {
 }
 
 // Remove only the values Danavam owns so normal `claude` is restored.
-function stripDanavamEnvFromClaudeSettings() {
+// `clearForeignModel` is for `danavam claude off`: a non-Claude model left in
+// the normal settings file (for example an NVIDIA id) makes normal Claude fail
+// with `not_found_error`, so the explicit restore also removes it.
+function stripDanavamEnvFromClaudeSettings({ clearForeignModel = false } = {}) {
   const settings = readToolSettings('claude');
-  const env = settings.env;
-  if (!env) return false;
-
   let changed = false;
-  const localProxy = isDanavamProxyUrl(env.ANTHROPIC_BASE_URL);
 
-  if (localProxy) {
-    delete env.ANTHROPIC_BASE_URL;
-    delete env.ANTHROPIC_AUTH_TOKEN;
-    delete env.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
-    if (!env.ANTHROPIC_API_KEY) delete env.ANTHROPIC_MODEL;
-    changed = true;
-  } else if (env.ANTHROPIC_AUTH_TOKEN === 'nvidia-local-proxy') {
-    delete env.ANTHROPIC_AUTH_TOKEN;
+  if (clearForeignModel && typeof settings.model === 'string' && !isClaudeModel(settings.model)) {
+    delete settings.model;
     changed = true;
   }
 
-  if (changed) {
+  const env = settings.env;
+  if (env) {
+    const localProxy = isDanavamProxyUrl(env.ANTHROPIC_BASE_URL);
+
+    if (localProxy) {
+      delete env.ANTHROPIC_BASE_URL;
+      delete env.ANTHROPIC_AUTH_TOKEN;
+      delete env.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
+      if (!env.ANTHROPIC_API_KEY) delete env.ANTHROPIC_MODEL;
+      changed = true;
+    } else if (env.ANTHROPIC_AUTH_TOKEN === 'nvidia-local-proxy') {
+      delete env.ANTHROPIC_AUTH_TOKEN;
+      changed = true;
+    }
+
     if (Object.keys(env).length === 0) delete settings.env;
-    writeToolSettings('claude', settings);
   }
+
+  if (changed) writeToolSettings('claude', settings);
   return changed;
 }
 
@@ -433,15 +449,15 @@ function restoreNormalClaude() {
   printBanner();
   console.log(chalk.cyan('🔄  Restoring normal Claude Code...\n'));
 
-  const changed = stripDanavamEnvFromClaudeSettings();
+  const changed = stripDanavamEnvFromClaudeSettings({ clearForeignModel: true });
   if (changed) {
-    console.log(chalk.green('✅  Removed Danavam proxy variables from ~/.claude/settings.json'));
+    console.log(chalk.green('✅  Removed Danavam settings from ~/.claude/settings.json'));
     console.log(chalk.gray('    Normal `claude` will use your own Anthropic login and settings.'));
     const danavamCommand = process.platform === 'win32' ? 'claude danavam' : 'danavam launch claude';
     console.log(chalk.gray('    Danavam mode is still configured: ') + chalk.cyan(danavamCommand));
   } else {
     console.log(chalk.green('✅  Normal Claude is already active.'));
-    console.log(chalk.gray('    ~/.claude/settings.json has no Danavam proxy variables.'));
+    console.log(chalk.gray('    ~/.claude/settings.json has no Danavam proxy variables or foreign model.'));
   }
 
   const shellVars = getDanavamEnvInCurrentShell();
@@ -486,48 +502,17 @@ function getPowerShellProfilePath() {
 }
 
 function ensureClaudeDanavamLauncher() {
+  const mcpConfig = ensureDanavamBrowserMcpConfig();
   if (process.platform !== 'win32') {
-    return { installed: false, reason: 'windows-only' };
+    return { installed: false, reason: 'windows-only', mcpConfig };
   }
 
   const profilePath = getPowerShellProfilePath();
-  if (!profilePath) return { installed: false, reason: 'no-profile' };
+  if (!profilePath) return { installed: false, reason: 'no-profile', mcpConfig };
 
-  const block = [
-    DANAVAM_PROFILE_START,
-    '# Managed by Danavam. `claude` stays normal; `claude danavam` uses the local proxy.',
-    'function claude {',
-    "    $danavamSettings = Join-Path $HOME '.danavam\\claude-settings.json'",
-    "    $danavamMode = Join-Path $HOME '.danavam\\claude-mode.json'",
-    '    $claudeExe = (Get-Command claude.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source',
-    '    if (-not $claudeExe) {',
-    '        $claudeExe = (Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source',
-    '    }',
-    '    if (-not $claudeExe) {',
-    "        Write-Error 'Claude Code executable not found in PATH.'",
-    '        return',
-    '    }',
-    "    if ($args.Count -gt 0 -and $args[0] -eq 'danavam') {",
-    '        $rest = @($args | Select-Object -Skip 1)',
-    '        $permissionMode = $null',
-    '        if (Test-Path $danavamMode) {',
-    '            try {',
-    '                $mode = Get-Content $danavamMode -Raw | ConvertFrom-Json',
-    "                if ($mode.autoApprove -eq $true) { if ($mode.provider -eq 'anthropic') { $permissionMode = 'auto' } else { $permissionMode = 'bypassPermissions' } }",
-    "                elseif ($mode.autoApprove -eq $false) { $permissionMode = 'default' }",
-    '            } catch { }',
-    '        }',
-    '        if ($permissionMode) {',
-    '            & $claudeExe --settings $danavamSettings --permission-mode $permissionMode @rest',
-    '        } else {',
-    '            & $claudeExe --settings $danavamSettings @rest',
-    '        }',
-    '    } else {',
-    '        & $claudeExe @args',
-    '    }',
-    '}',
-    DANAVAM_PROFILE_END
-  ].join('\n');
+  const block = claudeLauncher.buildLauncherBlock({
+    browserPrompt: browserTools.CHAT_BROWSER_PROMPT
+  });
 
   let content = '';
   if (fs.existsSync(profilePath)) {
@@ -541,7 +526,7 @@ function ensureClaudeDanavamLauncher() {
     content = (before ? before + '\n\n' : '') + block + '\n' + (after ? '\n' + after : '');
   } else {
     if (/^\s*function\s+claude\b/m.test(content) || /^\s*Set-Alias\s+claude\b/m.test(content)) {
-      return { installed: false, reason: 'existing-claude-wrapper', profilePath };
+      return { installed: false, reason: 'existing-claude-wrapper', profilePath, mcpConfig };
     }
     content = content.replace(/\s+$/, '') + (content.trim() ? '\n\n' : '') + block + '\n';
   }
@@ -557,15 +542,30 @@ function ensureClaudeDanavamLauncher() {
     const command = claudeExe === 'claude' ? 'claude' : `"${claudeExe}"`;
     // Bake the explicit choice into the shim too. `--permission-mode` wins
     // over any project or managed settings file.
-    const permissionMode = claudePermissionMode(readDanavamClaudeMode());
-    const modeArg = permissionMode ? ' --permission-mode ' + permissionMode : '';
-    fs.writeFileSync(
-      cmdPath,
-      `@echo off\r\n${command} --settings "%USERPROFILE%\\.danavam\\claude-settings.json"${modeArg} %*\r\n`
-    );
+    const chosenMode = claudePermissionMode(readDanavamClaudeMode());
+    const modeArg = chosenMode ? ' --permission-mode ' + chosenMode : '';
+    const browserMode = chosenMode || 'default';
+    const mcpArg = mcpConfig
+      ? ` --mcp-config "%USERPROFILE%\\.danavam\\browser-mcp.json" --append-system-prompt "${browserTools.CHAT_BROWSER_PROMPT}"`
+      : '';
+    const lines = [
+      '@echo off',
+      `set "DANAVAM_BROWSER_PERMISSION_MODE=${browserMode}"`,
+      'set "DANAVAM_BROWSER_WORKING_DIR=%CD%"',
+      'REM Ensure the local proxy is running',
+      'curl -s -m 3 http://127.0.0.1:8083/health >nul 2>nul',
+      'if errorlevel 1 (',
+      '    echo Starting Danavam proxy...',
+      '    danavam proxy start >nul 2>nul',
+      '    timeout /t 2 /nobreak >nul',
+      ')',
+      `${command} --settings "%USERPROFILE%\\.danavam\\claude-settings.json"${modeArg}${mcpArg} %*`,
+      ''
+    ];
+    fs.writeFileSync(cmdPath, lines.join('\r\n'));
   }
 
-  return { installed: true, profilePath };
+  return { installed: true, profilePath, mcpConfig };
 }
 
 // Remove the `claude danavam` PowerShell function and the cmd shim.
@@ -1034,7 +1034,13 @@ const DANAVAM_PROXY_ENV_KEYS = [
   'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL', 'ENABLE_TOOL_SEARCH',
   'CLAUDE_CODE_AUTO_MODE_SERVER', 'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'ANTHROPIC_API_KEY'
 ];
-const DANAVAM_MODE_ALLOW = ['mcp__browse__*', 'mcp__browse__execute', 'mcp__browse__status', 'mcp__browse__tabs'];
+const DANAVAM_MODE_ALLOW = [
+  'mcp__danavam-browser__*',
+  'mcp__browse__*',
+  'mcp__browse__execute',
+  'mcp__browse__status',
+  'mcp__browse__tabs'
+];
 
 /**
  * Write the permission mode Danavam wants in its own Claude settings file.
@@ -1113,6 +1119,7 @@ async function setClaudeAutoApprove(action = 'on') {
   applyClaudeApprovalSettings(settings, mode.provider, on);
   writeDanavamClaudeSettings(settings);
   writeDanavamClaudeMode({ ...mode, autoApprove: on, updatedAt: new Date().toISOString() });
+  ensureDanavamBrowserMcpConfig();
   if (process.env.DANAVAM_SKIP_LAUNCHER !== '1') ensureClaudeDanavamLauncher();
 
   if (on) {
@@ -1212,6 +1219,7 @@ async function setupToolProvider(toolId, providerId, apiKey, model, autoRun, { q
     }
 
     stripDanavamEnvFromClaudeSettings();
+    ensureDanavamBrowserMcpConfig();
     const launcher = process.env.DANAVAM_SKIP_LAUNCHER === '1'
       ? { installed: false, reason: 'skipped' }
       : ensureClaudeDanavamLauncher();
@@ -1221,6 +1229,7 @@ async function setupToolProvider(toolId, providerId, apiKey, model, autoRun, { q
     if (!quiet) {
       console.log(chalk.cyan('    claude        ') + chalk.gray('→ normal Claude Code (untouched)'));
       console.log(chalk.cyan('    claude danavam  ') + chalk.gray('→ Claude Code through Danavam'));
+      console.log(chalk.cyan('    browser tools   ') + chalk.gray('→ automatic in the Chat tab and `claude danavam`'));
       console.log(chalk.gray('    Back to normal any time: ') + chalk.bold('danavam claude off'));
       console.log(chalk.gray('    Stop permission prompts: ') + chalk.bold('danavam claude auto'));
       if (launcher.installed) {
@@ -1329,6 +1338,7 @@ async function launchTool(toolId, danavamMode = false) {
 
   const useDanavamMode = danavamMode && toolId === 'claude';
   const args = useDanavamMode ? ['--settings', danavamClaudeSettingsPath] : [];
+  const childEnv = { ...process.env };
 
   if (useDanavamMode) {
     const settings = readDanavamClaudeSettings();
@@ -1337,6 +1347,14 @@ async function launchTool(toolId, danavamMode = false) {
     // an explicit `danavam claude auto` choice reliable.
     const permissionMode = claudePermissionMode(mode);
     if (permissionMode) args.push('--permission-mode', permissionMode);
+    // The same browser bridge the Chat tab uses. It is optional: without the
+    // config file, Claude Code still starts with its own tools.
+    const mcpConfig = ensureDanavamBrowserMcpConfig();
+    if (mcpConfig) {
+      args.push('--mcp-config', mcpConfig, '--append-system-prompt', browserTools.CHAT_BROWSER_PROMPT);
+      childEnv.DANAVAM_BROWSER_PERMISSION_MODE = permissionMode || 'default';
+      childEnv.DANAVAM_BROWSER_WORKING_DIR = process.cwd();
+    }
     if (isDanavamProxyUrl(settings.env?.ANTHROPIC_BASE_URL)) {
       const result = await startProxy(PROXY_PORT, mode?.provider || currentProxyProvider());
       if (!result.success) throw new DanavamError(result.message);
@@ -1347,8 +1365,8 @@ async function launchTool(toolId, danavamMode = false) {
   // shell only to resolve .cmd shims (arguments are quoted).
   const exe = toolId === 'claude' && process.platform === 'win32' ? getClaudeExecutable() : null;
   const child = exe && /\.exe$/i.test(exe)
-    ? spawn(exe, args, { stdio: 'inherit' })
-    : spawn(shellCommandLine(tool.cliCommand, args), { stdio: 'inherit', shell: true });
+    ? spawn(exe, args, { stdio: 'inherit', env: childEnv })
+    : spawn(shellCommandLine(tool.cliCommand, args), { stdio: 'inherit', shell: true, env: childEnv });
 
   await new Promise((resolve, reject) => {
     child.on('error', () => reject(new DanavamError('Could not launch "' + tool.cliCommand + '". Install it: ' + tool.installHint)));
@@ -1534,9 +1552,10 @@ async function installChromium() {
 }
 
 async function runSetup(options = {}) {
-  printBanner();
-  const interactive = process.stdin.isTTY && !options.yes;
-  const step = (n, total, text) => console.log(chalk.cyan.bold(`\n[${n}/${total}] `) + chalk.bold(text));
+  const dryRun = options.dryRun === true;
+  if (!dryRun) printBanner();
+  const interactive = process.stdin.isTTY && !options.yes && !dryRun;
+  const step = (n, total, text) => console.log(chalk.cyan.bold(`\n[${n}/${total}] `) + chalk.bold(text) + (dryRun ? chalk.gray(' (dry-run)') : ''));
   const TOTAL = 6;
 
   // 1. System check
@@ -1545,9 +1564,9 @@ async function runSetup(options = {}) {
   if (major < 22 || (major === 22 && minor < 13)) {
     throw new DanavamError('Node.js 22.13 or newer is required (you have ' + process.version + '). Download it from https://nodejs.org');
   }
-  console.log(chalk.green('  ✔ ') + 'Node.js ' + process.version + ' on ' + os.type() + ' ' + os.arch());
+  console.log((dryRun ? chalk.blue('  → ') : chalk.green('  ✔ ')) + 'Node.js ' + process.version + ' on ' + os.type() + ' ' + os.arch());
   const claudeInstalled = Boolean(getClaudeExecutable());
-  console.log((claudeInstalled ? chalk.green('  ✔ ') : chalk.gray('  • ')) + 'Claude Code ' + (claudeInstalled ? 'found' : 'not found (optional: npm install -g @anthropic-ai/claude-code)'));
+  console.log((claudeInstalled ? (dryRun ? chalk.blue('  → ') : chalk.green('  ✔ ')) : chalk.gray('  • ')) + 'Claude Code ' + (claudeInstalled ? 'found' : 'not found (optional: npm install -g @anthropic-ai/claude-code)'));
 
   // 2. Provider, key and model
   step(2, TOTAL, 'AI provider and API key');
@@ -1578,22 +1597,24 @@ async function runSetup(options = {}) {
 
   let apiKey = interactive && !options.key ? await askForKey(providerId) : await resolveApiKey(providerId, options.key, { prompt: false });
   if (provider.keyPrefix && !apiKey) {
-    throw new DanavamError('No API key. Get one at ' + provider.keyUrl + ' and run:\n   danavam setup --provider ' + providerId + ' --key <your-key>\n   (or set the DANAVAM_API_KEY environment variable)');
+    throw new DanavamError('No API key. Get one at ' + provider.keyUrl + ' and run `danavam setup` again.\n   (or set the DANAVAM_API_KEY environment variable)');
   }
   if (provider.keyPrefix && !validateKey(provider.keyPrefix, apiKey)) {
     throw new DanavamError('That does not look like a ' + provider.name + ' key (it should start with "' + provider.keyPrefix + '").');
   }
-  console.log(chalk.green('  ✔ ') + provider.name + (provider.keyPrefix ? ' key ' + maskKey(apiKey) : ''));
+  console.log((dryRun ? chalk.blue('  → ') : chalk.green('  ✔ ')) + provider.name + (provider.keyPrefix ? ' key ' + maskKey(apiKey) : ''));
 
   let model = options.model;
   if (!model && interactive) model = await chooseModel(providerId, readDanavamClaudeMode()?.provider === providerId ? readDanavamClaudeMode()?.model : null);
   model = model || provider.defaultModel;
-  console.log(chalk.green('  ✔ ') + 'Model ' + model);
+  console.log((dryRun ? chalk.blue('  → ') : chalk.green('  ✔ ')) + 'Model ' + model);
 
   // 3. Verify the key
   step(3, TOTAL, 'Verifying the key with ' + provider.name);
   if (options.verify === false || !provider.keyPrefix) {
-    console.log(chalk.gray('  • skipped'));
+    console.log(dryRun ? chalk.blue('  → ') + 'key verification' : chalk.gray('  • skipped'));
+  } else if (dryRun) {
+    console.log(chalk.blue('  → ') + 'would verify key with ' + provider.name);
   } else {
     const spinner = ora('Contacting ' + provider.name + '...').start();
     const check = await validateKeyWithAPI(providerId, apiKey, model);
@@ -1610,9 +1631,11 @@ async function runSetup(options = {}) {
   // 4. Browser engine
   step(4, TOTAL, 'Browser engine for automation');
   if (options.browser === false) {
-    console.log(chalk.gray('  • skipped (--no-browser)'));
+    console.log(dryRun ? chalk.blue('  → ') + 'skip browser' : chalk.gray('  • skipped (--no-browser)'));
   } else if (chromiumInstalled()) {
-    console.log(chalk.green('  ✔ ') + 'Chromium is installed');
+    console.log((dryRun ? chalk.blue('  → ') : chalk.green('  ✔ ')) + 'Chromium is installed');
+  } else if (dryRun) {
+    console.log(chalk.blue('  → ') + 'would download Chromium (~150 MB)');
   } else {
     console.log(chalk.gray('  Downloading Chromium (one time, ~150 MB)...'));
     await installChromium();
@@ -1621,38 +1644,57 @@ async function runSetup(options = {}) {
 
   // 5. Configure the tool and start the proxy
   step(5, TOTAL, 'Configuring ' + tool.name + ' and the local proxy');
-  await setupToolProvider(toolId, providerId, apiKey, model, false, { quiet: true });
-  if (PROXY_PROVIDERS.includes(providerId) && toolId !== 'claude') {
-    // Store the key where the proxy reads it and start the proxy for `danavam ask`.
-    writeProviderKey('claude', providerId, apiKey);
-  }
-  if (PROXY_PROVIDERS.includes(providerId)) {
-    const started = await startProxy(PROXY_PORT, providerId);
-    if (!started.success) throw new DanavamError(started.message);
-    console.log(chalk.green('  ✔ ') + 'Proxy running on ' + PROXY_URL + chalk.gray(' (token-protected, loopback only)'));
+  if (dryRun) {
+    console.log(chalk.blue('  → ') + 'would write tool config for ' + tool.name);
+    if (PROXY_PROVIDERS.includes(providerId) && toolId !== 'claude') {
+      console.log(chalk.blue('  → ') + 'would store proxy key for ' + provider.name);
+    }
+    if (PROXY_PROVIDERS.includes(providerId)) {
+      console.log(chalk.blue('  → ') + 'would start proxy on ' + PROXY_URL);
+    } else {
+      console.log(chalk.blue('  → ') + provider.name + ' does not need the proxy');
+    }
+    let autostart = options.autostart;
+    if (autostart === undefined && interactive && PROXY_PROVIDERS.includes(providerId)) {
+      autostart = false; // default in dry-run
+    }
+    if (autostart) console.log(chalk.blue('  → ') + 'would enable autostart');
   } else {
-    console.log(chalk.gray('  • ' + provider.name + ' does not need the proxy. `danavam ask` works with NVIDIA, Groq, OpenAI or OpenRouter keys.'));
-  }
+    await setupToolProvider(toolId, providerId, apiKey, model, false, { quiet: true });
+    if (PROXY_PROVIDERS.includes(providerId) && toolId !== 'claude') {
+      // Store the key where the proxy reads it and start the proxy for `danavam ask`.
+      writeProviderKey('claude', providerId, apiKey);
+    }
+    if (PROXY_PROVIDERS.includes(providerId)) {
+      const started = await startProxy(PROXY_PORT, providerId);
+      if (!started.success) throw new DanavamError(started.message);
+      console.log(chalk.green('  ✔ ') + 'Proxy running on ' + PROXY_URL + chalk.gray(' (token-protected, loopback only)'));
+    } else {
+      console.log(chalk.gray('  • ' + provider.name + ' does not need the proxy. `danavam ask` works with NVIDIA, Groq, OpenAI or OpenRouter keys.'));
+    }
 
-  let autostart = options.autostart;
-  if (autostart === undefined && interactive && PROXY_PROVIDERS.includes(providerId)) {
-    const { enable } = await inquirer.prompt([{
-      type: 'confirm',
-      name: 'enable',
-      message: 'Start the proxy automatically when you log in?',
-      default: false
-    }]);
-    autostart = enable;
-  }
-  if (autostart) {
-    const result = require('../lib/autostart').enable();
-    console.log(chalk.green('  ✔ ') + 'Autostart enabled' + chalk.gray(' (' + result.file + ')'));
+    let autostart = options.autostart;
+    if (autostart === undefined && interactive && PROXY_PROVIDERS.includes(providerId)) {
+      const { enable } = await inquirer.prompt([{
+        type: 'confirm',
+        name: 'enable',
+        message: 'Start the proxy automatically when you log in?',
+        default: false
+      }]);
+      autostart = enable;
+    }
+    if (autostart) {
+      const result = require('../lib/autostart').enable();
+      console.log(chalk.green('  ✔ ') + 'Autostart enabled' + chalk.gray(' (' + result.file + ')'));
+    }
   }
 
   // 6. Self-test
   step(6, TOTAL, 'Testing everything on this machine');
   if (options.test === false) {
-    console.log(chalk.gray('  • skipped (--no-test)'));
+    console.log(dryRun ? chalk.blue('  → ') + 'skip self-test' : chalk.gray('  • skipped (--no-test)'));
+  } else if (dryRun) {
+    console.log(chalk.blue('  → ') + 'would run self-test');
   } else {
     const { summary } = await runSelfTestCommand({ browser: options.browser !== false, compact: true });
     if (summary.fail > 0) {
@@ -1662,9 +1704,13 @@ async function runSetup(options = {}) {
     }
   }
 
-  console.log(chalk.green.bold('\n🎉  Danavam is ready.\n'));
-  if (toolId !== 'claude') printToolInstructions(toolId);
-  printNextSteps();
+  if (!dryRun) {
+    console.log(chalk.green.bold('\n🎉  Danavam is ready.\n'));
+    if (toolId !== 'claude') printToolInstructions(toolId);
+    printNextSteps();
+  } else {
+    console.log(chalk.cyan.bold('\n✓  Dry-run complete. No changes were made.\n'));
+  }
 }
 
 // ─── danavam selftest ──────────────────────────────────────────────────
@@ -1891,7 +1937,20 @@ async function runAsk(promptParts, options) {
     }
     const data = await res.json().catch(() => ({}));
     const tools = (res.headers.get('x-danavam-tools') || '').split(',').filter(Boolean);
-    console.log(JSON.stringify({ status: res.status, model: res.headers.get('x-danavam-model'), tools, response: data }, null, 2));
+    // C031: Include usage, fallbacks, compaction info
+    const usage = res.headers.get('x-danavam-usage');
+    const fallbacks = res.headers.get('x-danavam-fallbacks');
+    const compacted = res.headers.get('x-danavam-compacted');
+    console.log(JSON.stringify({
+      status: res.status,
+      model: res.headers.get('x-danavam-model'),
+      provider: res.headers.get('x-danavam-provider'),
+      tools,
+      usage: usage ? JSON.parse(usage) : null,
+      fallbacks: fallbacks ? fallbacks.split(',').filter(Boolean) : [],
+      compacted: compacted === 'true',
+      response: data
+    }, null, 2));
     if (!res.ok) process.exitCode = 1;
     return;
   }
@@ -2104,6 +2163,8 @@ async function runChat(options) {
     '  /usage           free models, daily limits and what is left today',
     '  /free            same as /usage',
     '  /tips            every hint again',
+    '  /context         show context window usage and compaction status',
+    '  /compact [type]  manually compact context (smart|mask|summarize|trim|keep)',
     '  /close           close the browser and background commands (the chat continues)',
     '  /clear           start a new conversation and close the browser',
     '  /exit            quit (also Ctrl+D, or Ctrl+C twice)',
@@ -2180,6 +2241,82 @@ async function runChat(options) {
     console.log(chalk.green('Effort set to ') + effort + '\n');
   };
 
+  const showContextStatus = async (sessionId) => {
+    try {
+      const res = await fetch(PROXY_URL + '/v1/danavam/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getProxyToken() },
+        body: JSON.stringify({ sessionId, action: 'status' }),
+        signal: AbortSignal.timeout(5000)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data.context) {
+        console.log(chalk.bold('\nContext Window Status:'));
+        console.log('  Enabled:     ' + (data.context.enabled ? chalk.green('Yes') : chalk.red('No')));
+        console.log('  Usage:       ' + chalk.cyan(data.context.usagePercent + '%') + ' (' + data.context.totalTokens + ' / ' + data.context.maxTokens + ' tokens)');
+        console.log('  Messages:    ' + data.context.messageCount);
+        console.log('  Compactions: ' + data.context.compactCount + (data.context.lastCompactAt ? ' (last: ' + new Date(data.context.lastCompactAt).toLocaleTimeString() + ')' : ''));
+        console.log('  Strategy:    ' + data.context.strategy);
+        console.log('  Thresholds:  warning ' + Math.round(data.context.warningThreshold * 100) + '% → compact ' + Math.round(data.context.compactThreshold * 100) + '%');
+        if (data.context.model) console.log('  Model:       ' + data.context.model + ' (' + (data.context.provider || 'unknown') + ')');
+        console.log('');
+      } else {
+        console.log(chalk.gray('No context info available (proxy may not be running a task).\n'));
+      }
+    } catch (err) {
+      console.log(chalk.yellow('Could not fetch context status: ' + err.message + '\n'));
+    }
+  };
+
+  const compactContext = async (sessionId, arg) => {
+    const validStrategies = ['smart', 'summarize', 'mask', 'trim', 'keep'];
+    const strategy = arg ? arg.toLowerCase() : 'smart';
+    const mappedStrategy = strategy === 'trim' ? 'trim-oldest' : strategy === 'keep' ? 'keep-recent' : strategy;
+    
+    if (!validStrategies.includes(strategy)) {
+      console.log(chalk.yellow('Invalid strategy: ' + strategy) + chalk.gray(' (use: smart, summarize, mask, trim, keep)\n'));
+      return;
+    }
+    
+    try {
+      // First, get current status to show before/after
+      const statusRes = await fetch(PROXY_URL + '/v1/danavam/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getProxyToken() },
+        body: JSON.stringify({ sessionId, action: 'status' }),
+        signal: AbortSignal.timeout(5000)
+      });
+      const statusData = await statusRes.json().catch(() => ({}));
+      const beforeTokens = statusData.context?.totalTokens || 0;
+      const beforeMsgs = statusData.context?.messageCount || 0;
+      
+      // Send compaction request
+      const res = await fetch(PROXY_URL + '/v1/danavam/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getProxyToken() },
+        body: JSON.stringify({ sessionId, action: 'compact', strategy: mappedStrategy }),
+        signal: AbortSignal.timeout(30000)
+      });
+      const data = await res.json().catch(() => ({}));
+      
+      if (data.ok && data.context) {
+        const afterTokens = data.context.totalTokens;
+        const afterMsgs = data.context.messageCount;
+        const savings = beforeTokens > 0 ? Math.round((1 - afterTokens / beforeTokens) * 100) : 0;
+        const msgReduction = beforeMsgs - afterMsgs;
+        
+        console.log(chalk.green('\n✔ Context compacted using ') + chalk.cyan(mappedStrategy) + chalk.green(' strategy'));
+        console.log('  Tokens:  ' + beforeTokens + ' → ' + afterTokens + ' (' + savings + '% reduction)');
+        console.log('  Messages: ' + beforeMsgs + ' → ' + afterMsgs + ' (' + msgReduction + ' removed)');
+        console.log('  Compactions: ' + data.context.compactCount + '\n');
+      } else {
+        console.log(chalk.yellow('Compaction may not have run: ') + (data.error?.message || 'no context window active') + '\n');
+      }
+    } catch (err) {
+      console.log(chalk.red('Compaction failed: ' + err.message + '\n'));
+    }
+  };
+
   rl.setPrompt(chalk.cyan('❯ '));
   prompt();
 
@@ -2201,6 +2338,12 @@ async function runChat(options) {
       else if (command === 'usage' || command === 'free') console.log(freeModels.formatReport({ chalk }) + '\n');
       else if (command === 'tips') console.log(hints.formatHintList() + '\n');
       else if (command === 'settings') showSettings();
+      else if (command === 'context') {
+        await showContextStatus(sessionId);
+      }
+      else if (command === 'compact') {
+        await compactContext(sessionId, arg);
+      }
       else if (command === 'close') {
         await closeAgentSession(sessionId);
         console.log(chalk.gray('Browser and background commands closed. The conversation continues.\n'));
@@ -2294,6 +2437,7 @@ program
   .option('--no-browser', 'Skip the Chromium download (browser tools will be unavailable)')
   .option('--no-verify', 'Do not test the key against the provider')
   .option('--no-test', 'Skip the self-test at the end')
+  .option('--dry-run', 'Show what would be done without making changes')
   .option('-y, --yes', 'Never prompt; use defaults and saved values')
   .addHelpText('after', examples([
     'danavam setup                                   # guided, asks a few questions',
@@ -2301,7 +2445,8 @@ program
     'echo nvapi-xxxx | danavam setup --key - --yes   # key from stdin (not saved in shell history)',
     'danavam setup --provider openai --model gpt-4o',
     'danavam setup --tool aider --provider openrouter',
-    'danavam setup --no-browser                      # skip the Chromium download'
+    'danavam setup --no-browser                      # skip the Chromium download',
+    'danavam setup --dry-run                         # preview changes without applying'
   ]))
   .action(async (options) => {
     await runSetup(options);
@@ -2424,6 +2569,21 @@ for (const [toolId, tool] of Object.entries(TOOLS)) {
         return;
       }
 
+      if (toolId === 'claude' && providerId === 'status') {
+        const settings = readDanavamClaudeSettings();
+        const hasEnv = process.env.ANTHROPIC_BASE_URL || process.env.ANTHROPIC_AUTH_TOKEN;
+        console.log(chalk.bold('Claude Code Mode:'));
+        console.log('  Normal (Anthropic): ' + (hasEnv ? chalk.yellow('OVERRIDDEN by env vars') : chalk.green('ACTIVE')));
+        console.log('  Danavam (proxy):    ' + (settings && Object.keys(settings.env || {}).length ? chalk.green('CONFIGURED') : chalk.gray('not configured')));
+        if (hasEnv) {
+          console.log(chalk.gray('\n  Active env vars:'));
+          if (process.env.ANTHROPIC_BASE_URL) console.log(chalk.gray('    ANTHROPIC_BASE_URL=' + process.env.ANTHROPIC_BASE_URL));
+          if (process.env.ANTHROPIC_AUTH_TOKEN) console.log(chalk.gray('    ANTHROPIC_AUTH_TOKEN=***'));
+          if (process.env.ANTHROPIC_MODEL) console.log(chalk.gray('    ANTHROPIC_MODEL=' + process.env.ANTHROPIC_MODEL));
+        }
+        return;
+      }
+
       if (toolId === 'claude' && ['auto', 'auto-approve', 'approvals'].includes(providerId)) {
         await setClaudeAutoApprove(apiKey || 'on');
         return;
@@ -2467,6 +2627,77 @@ program
   .description('Show configured tools, keys and proxy state')
   .action(async () => {
     await showStatus();
+  });
+
+program
+  .command('compact')
+  .description('Manually compact the context window for a running session')
+  .argument('[sessionId]', 'Session ID (default: current chat session)')
+  .option('-s, --strategy <type>', 'Compaction strategy: smart|summarize|mask|trim|keep', 'smart')
+  .option('--target <ratio>', 'Target token ratio after compaction (0.15-0.9)', '0.55')
+  .addHelpText('after', examples([
+    'danavam compact                   # compact current session with smart strategy',
+    'danavam compact --strategy mask   # use observation masking (cheaper, faster)',
+    'danavam compact --target 0.5      # compact more aggressively',
+    'danavam compact my-session-id     # compact a specific session'
+  ]))
+  .action(async (sessionId, options) => {
+    const validStrategies = ['smart', 'summarize', 'mask', 'trim', 'keep'];
+    const strategy = options.strategy?.toLowerCase();
+    if (!validStrategies.includes(strategy)) {
+      throw new DanavamError('Invalid strategy: ' + strategy + '\n   Choose one of: ' + validStrategies.join(', '));
+    }
+    const mappedStrategy = strategy === 'trim' ? 'trim-oldest' : strategy === 'keep' ? 'keep-recent' : strategy;
+    const targetRatio = Math.min(0.9, Math.max(0.15, parseFloat(options.target) || 0.55));
+    
+    const sid = sessionId || 'danavam-chat-' + process.pid;
+    
+    // Check if proxy is running
+    const health = await fetchProxyHealth();
+    if (!health) {
+      throw new DanavamError('Proxy is not running. Start it with: danavam proxy start');
+    }
+    
+    console.log(chalk.cyan('Compacting context for session: ') + sid);
+    console.log(chalk.gray('Strategy: ') + mappedStrategy + chalk.gray(' · Target ratio: ') + targetRatio);
+    
+    try {
+      // Get status first
+      const statusRes = await fetch(PROXY_URL + '/v1/danavam/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getProxyToken() },
+        body: JSON.stringify({ sessionId: sid, action: 'status' }),
+        signal: AbortSignal.timeout(5000)
+      });
+      const statusData = await statusRes.json().catch(() => ({}));
+      const beforeTokens = statusData.context?.totalTokens || 0;
+      const beforeMsgs = statusData.context?.messageCount || 0;
+      
+      // Trigger compaction
+      const res = await fetch(PROXY_URL + '/v1/danavam/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getProxyToken() },
+        body: JSON.stringify({ sessionId: sid, action: 'compact', strategy: mappedStrategy }),
+        signal: AbortSignal.timeout(30000)
+      });
+      const data = await res.json().catch(() => ({}));
+      
+      if (data.ok && data.context) {
+        const afterTokens = data.context.totalTokens;
+        const afterMsgs = data.context.messageCount;
+        const savings = beforeTokens > 0 ? Math.round((1 - afterTokens / beforeTokens) * 100) : 0;
+        const msgReduction = beforeMsgs - afterMsgs;
+        
+        console.log(chalk.green('\n✔ Context compacted successfully'));
+        console.log('  Tokens:  ' + beforeTokens + ' → ' + afterTokens + ' (' + savings + '% reduction)');
+        console.log('  Messages: ' + beforeMsgs + ' → ' + afterMsgs + ' (' + msgReduction + ' removed)');
+        console.log('  Compactions: ' + data.context.compactCount);
+      } else {
+        console.log(chalk.yellow('\n⚠ Compaction may not have run: ') + (data.error?.message || 'no context window active'));
+      }
+    } catch (err) {
+      throw new DanavamError('Compaction failed: ' + err.message);
+    }
   });
 
 const proxyCommand = program
@@ -2770,15 +3001,19 @@ program
   .description('Diagnose problems and print the fix for each one')
   .option('-o, --online', 'Also test each saved key against its provider')
   .option('-v, --verbose', 'Same as --online (kept for compatibility)')
-  .addHelpText('after', examples(['danavam doctor', 'danavam doctor --online']))
+  .option('--json', 'Machine-readable report with exit code (0=ok, 1=issues, 2=error)')
+  .addHelpText('after', examples(['danavam doctor', 'danavam doctor --online', 'danavam doctor --json']))
   .action(async (options) => {
-    printBanner();
+    if (!options.json) printBanner();
     const fixes = [];
+    const checks = [];
+    const addCheck = (name, status, message, fix) => checks.push({ name, status, message, fix });
     const col = (label) => (label + ' ').padEnd(23);
-    const ok = (label, value) => console.log('  ' + chalk.green('✔') + ' ' + col(label) + (value ? chalk.gray(value) : ''));
-    const bad = (label, value, fix) => { console.log('  ' + chalk.red('✖') + ' ' + col(label) + chalk.red(value || '')); if (fix) fixes.push(fix); };
-    const warn = (label, value, fix) => { console.log('  ' + chalk.yellow('!') + ' ' + col(label) + chalk.yellow(value || '')); if (fix) fixes.push(fix); };
+    const ok = (label, value) => { console.log('  ' + chalk.green('✔') + ' ' + col(label) + (value ? chalk.gray(value) : '')); addCheck(label, 'ok', value || '', null); };
+    const bad = (label, value, fix) => { console.log('  ' + chalk.red('✖') + ' ' + col(label) + chalk.red(value || '')); addCheck(label, 'error', value || '', fix); if (fix) fixes.push(fix); };
+    const warn = (label, value, fix) => { console.log('  ' + chalk.yellow('!') + ' ' + col(label) + chalk.yellow(value || '')); addCheck(label, 'warn', value || '', fix); if (fix) fixes.push(fix); };
 
+    // ── System ─────────────────────────────────────────────────────────
     console.log(chalk.bold('System'));
     const [major, minor] = process.versions.node.split('.').map(Number);
     if (major > 22 || (major === 22 && minor >= 13)) ok('Node.js', process.version);
@@ -2788,6 +3023,69 @@ program
     const claudeExe = getClaudeExecutable();
     if (claudeExe) ok('Claude Code', 'found');
     else warn('Claude Code', 'not installed (optional)', 'npm install -g @anthropic-ai/claude-code');
+
+    // A non-Claude model in ~/.claude/settings.json makes normal `claude` fail
+    // with `not_found_error`. Danavam mode keeps its own model, so the explicit
+    // `danavam claude off` can safely clear it.
+    try {
+      const normal = readToolSettings('claude');
+      const normalModel = typeof normal.model === 'string' ? normal.model.trim() : '';
+      if (normalModel && !isClaudeModel(normalModel)) {
+        warn('Normal Claude model', normalModel + ' (not a Claude model)', 'danavam claude off   (clears it; Danavam mode stays)');
+      } else if (normalModel) {
+        ok('Normal Claude model', normalModel);
+      }
+    } catch { /* not fatal */ }
+
+    // C029: Disk space check
+    try {
+      const { execSync } = require('child_process');
+      const homeDir = process.env.HOME || process.env.USERPROFILE || os.homedir();
+      const freeBytes = process.platform === 'win32'
+        ? Number(execSync('wmic logicaldisk get freespace,caption').toString().match(/C:\s+(\d+)/)?.[1] || '0')
+        : Number(execSync('df -k ' + homeDir).toString().split('\n')[1].split(/\s+/)[3]) * 1024;
+      const freeGB = (freeBytes / 1024 / 1024 / 1024).toFixed(1);
+      if (freeBytes > 2 * 1024 * 1024 * 1024) ok('Disk space', freeGB + ' GB free');
+      else warn('Disk space', freeGB + ' GB free (low)', 'Free up disk space');
+    } catch {
+      warn('Disk space', 'could not check');
+    }
+
+    // C029: Clock skew check (compare with NTP if online)
+    if (options.online) {
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 3000);
+        const res = await fetch('https://worldtimeapi.org/api/timezone/Etc/UTC', { signal: controller.signal });
+        clearTimeout(timeout);
+        if (res.ok) {
+          const data = await res.json();
+          const remoteMs = new Date(data.datetime).getTime();
+          const localMs = Date.now();
+          const skewMs = Math.abs(remoteMs - localMs);
+          if (skewMs < 5000) ok('Clock sync', Math.round(skewMs) + ' ms offset');
+          else warn('Clock sync', Math.round(skewMs / 1000) + ' s offset (may cause auth failures)', 'Sync system clock (NTP)');
+        }
+      } catch {
+        warn('Clock sync', 'could not check (offline?)');
+      }
+    }
+
+    // C029: Stale lock file check
+    try {
+      const lockPath = path.join(os.homedir(), '.danavam', 'proxy.pid');
+      if (fs.existsSync(lockPath)) {
+        const pid = parseInt(fs.readFileSync(lockPath, 'utf8'), 10);
+        let alive = false;
+        try { process.kill(pid, 0); alive = true; } catch {}
+        if (alive) ok('Proxy lock', 'held by running process (pid ' + pid + ')');
+        else warn('Proxy lock', 'stale pid file (pid ' + pid + ' not running)', 'danavam proxy restart   (clears stale lock)');
+      } else {
+        ok('Proxy lock', 'no stale lock file');
+      }
+    } catch {
+      warn('Proxy lock', 'could not check');
+    }
 
     console.log(chalk.bold('\nAPI keys'));
     const allKeys = getAllStoredKeys();
@@ -2873,15 +3171,34 @@ program
     const auto = require('../lib/autostart').status();
     if (auto.legacy) warn('Old startup script', auto.legacy, 'danavam autostart disable   (removes the danavam 1.0.0 startup .bat)');
 
-    console.log();
-    if (fixes.length === 0) {
-      console.log(chalk.green.bold('🎉 Everything looks good.') + chalk.gray(' Run `danavam selftest` for a full live test.'));
-    } else {
-      console.log(chalk.yellow.bold('Fix these:'));
-      [...new Set(fixes)].forEach((fix, i) => console.log('  ' + (i + 1) + '. ' + chalk.bold(fix)));
-      process.exitCode = 1;
+    if (!options.json) {
+      console.log();
+      if (fixes.length === 0) {
+        console.log(chalk.green.bold('🎉 Everything looks good.') + chalk.gray(' Run `danavam selftest` for a full live test.'));
+      } else {
+        console.log(chalk.yellow.bold('Fix these:'));
+        [...new Set(fixes)].forEach((fix, i) => console.log('  ' + (i + 1) + '. ' + chalk.bold(fix)));
+        process.exitCode = 1;
+      }
+      console.log(chalk.gray('\n' + healthy + '/' + allKeys.length + ' keys OK'));
     }
-    console.log(chalk.gray('\n' + healthy + '/' + allKeys.length + ' keys OK'));
+
+    // C028: JSON output with exit code
+    if (options.json) {
+      const hasErrors = checks.some(c => c.status === 'error');
+      const hasWarnings = checks.some(c => c.status === 'warn');
+      console.log(JSON.stringify({
+        ok: !hasErrors,
+        timestamp: new Date().toISOString(),
+        checks,
+        summary: {
+          ok: checks.filter(c => c.status === 'ok').length,
+          warn: checks.filter(c => c.status === 'warn').length,
+          error: checks.filter(c => c.status === 'error').length
+        }
+      }, null, 2));
+      process.exitCode = hasErrors ? 1 : (hasWarnings ? 0 : 0);
+    }
   });
 
 function parseToolProvider(target) {
@@ -3804,12 +4121,12 @@ async function showExecutorCapabilities() {
 
 // ─── danavam browser ───────────────────────────────────────────────────
 // Where browser work happens: a Danavam tab in the user's own open browser,
-// or Danavam's separate window.
+// or Danavam's own visible window (the installed Chrome/Edge when found).
 
 const BROWSER_MODE_HELP = {
-  auto: 'a new tab in your open Chrome/Edge/Brave when it allows it, else a separate window',
+  auto: 'a new tab in your open Chrome/Edge/Brave when it allows it, else Danavam\'s own window',
   attach: 'only your open browser (asks you to turn it on otherwise)',
-  launch: 'always a separate Danavam browser window'
+  launch: 'always Danavam\'s own window (installed Chrome/Edge when found)'
 };
 
 async function showBrowserStatus() {
@@ -3823,6 +4140,10 @@ async function showBrowserStatus() {
   console.log('  Window: ' + chalk.cyan(windowMode) + chalk.gray(windowMode === 'maximized'
     ? '  (fills the screen\'s work area)'
     : `  (fixed ${config.viewport?.width || 1280}×${config.viewport?.height || 720})`));
+  const executable = SmartExecutor.resolveBrowserExecutable(config.browserExecutable);
+  console.log('  Browser: ' + chalk.cyan(executable ? path.basename(executable) : 'Playwright Chromium') +
+    chalk.gray(executable ? '  (installed; opens automatically)' : '  (bundled; opens automatically)'));
+  console.log('  Works with: ' + chalk.cyan('Command Center Chat') + chalk.gray(' (Claude login or Danavam settings) and ') + chalk.cyan('claude danavam'));
   if (config.cdpUrl) console.log('  Endpoint: ' + chalk.cyan(config.cdpUrl));
   const found = chromeAttach.findDebuggableBrowsers();
   let ready = 0;
@@ -3833,10 +4154,11 @@ async function showBrowserStatus() {
       chalk.gray(open ? '  remote debugging on (port ' + target.port + ')' : '  not running (old port file)'));
   }
   if (ready === 0 && !config.cdpUrl) {
-    console.log(chalk.yellow('\n  No open browser lets Danavam in yet, so tasks use a separate window.'));
-    console.log(chalk.gray('  Run ') + chalk.bold('danavam browser connect') + chalk.gray(' to work in a tab of the browser you already use.'));
+    console.log(chalk.yellow('\n  No open browser lets Danavam in, so it opens its own visible window automatically.'));
+    console.log(chalk.gray('  Nothing to set up: a live browser test works as soon as you ask for one.'));
+    console.log(chalk.gray('  Optional: run ') + chalk.bold('danavam browser connect') + chalk.gray(' to use your everyday browser profile.'));
   } else if (mode === 'launch') {
-    console.log(chalk.gray('\n  Mode is "launch", so Danavam still uses its own window. ') + chalk.bold('danavam browser mode auto') + chalk.gray(' switches.'));
+    console.log(chalk.gray('\n  Mode is "launch", so Danavam uses its own window (installed Chrome/Edge when found). ') + chalk.bold('danavam browser mode auto') + chalk.gray(' switches.'));
   } else {
     console.log(chalk.green('\n  Ready: Danavam opens its own tab in your browser.'));
     console.log(chalk.gray('  Its tab shows the Danavam icon (spinning while it works), an orange frame and a "Danavam is controlling this tab" badge.'));
@@ -3896,15 +4218,15 @@ async function connectUserBrowser({ wait = 120 } = {}) {
 
 program
   .command('browser')
-  .description('🌐 Work in a tab of your own open Chrome/Edge/Brave (or a separate window)')
+  .description('🌐 Work in a tab of your own open Chrome/Edge/Brave, or in Danavam\'s automatic window')
   .argument('[action]', 'status | connect | mode', 'status')
   .argument('[value]', 'For mode: auto | attach | launch')
   .option('--wait <seconds>', 'How long `connect` waits for you', '120')
   .addHelpText('after', examples([
     'danavam browser                 # where browser tasks run now',
-    'danavam browser connect         # turn on "use my open Chrome" (one-time, click Allow)',
-    'danavam browser mode auto       # your browser when possible, else a separate window',
-    'danavam browser mode launch     # always a separate Danavam window'
+    'danavam browser connect         # optional: use your open Chrome profile (one-time, click Allow)',
+    'danavam browser mode auto       # your browser when possible, else Danavam\'s own window',
+    'danavam browser mode launch     # always Danavam\'s own window (installed Chrome/Edge)'
   ]))
   .action(async (action, value, options) => {
     if (action === 'status') return showBrowserStatus();
@@ -4007,87 +4329,23 @@ PowerShell needs the inner quotes escaped:
 
 const TEAMS_DIR = path.join(globalConfigDir, 'teams');
 
-const TEAM_ROLES = {
-  architect: { name: 'Architect', desc: 'System design, APIs, data models, tech decisions', emoji: '🏗️' },
-  coder: { name: 'Coder', desc: 'Implementation, writing code, features, bug fixes', emoji: '💻' },
-  reviewer: { name: 'Code Reviewer', desc: 'Code quality, bugs, best practices, standards', emoji: '🔍' },
-  tester: { name: 'Tester', desc: 'Unit tests, integration tests, edge cases, coverage', emoji: '🧪' },
-  debugger: { name: 'Debugger', desc: 'Root cause analysis, logs, reproducing issues', emoji: '🐛' },
-  researcher: { name: 'Researcher', desc: 'Tech research, comparing options, feasibility', emoji: '🔬' },
-  security: { name: 'Security', desc: 'Vulnerabilities, auth, encryption, compliance', emoji: '🛡️' },
-  optimizer: { name: 'Optimizer', desc: 'Performance, memory, speed, complexity', emoji: '⚡' },
-  documenter: { name: 'Documenter', desc: 'Docs, README, API docs, comments', emoji: '📝' },
-  devops: { name: 'DevOps', desc: 'CI/CD, deployment, infra, monitoring', emoji: '🚀' },
-  lead: { name: 'Team Lead', desc: 'Weighs the team input and makes the final decision', emoji: '🎯' },
-  custom: { name: 'Custom Role', desc: 'Define your own', emoji: '✨' }
-};
+// A debate calls every agent again in every round. Five rounds is plenty for a
+// team to converge and keeps an accidental 50-round bill impossible.
+const { MAX_TEAM_ROUNDS } = teamRuns;
 
-const EFFORT_LEVELS = {
-  low: { name: 'Low (Quick)', desc: 'Fast, concise output, minimal reasoning', tokens: 1000 },
-  medium: { name: 'Medium (Balanced)', desc: 'Good balance of depth and speed', tokens: 3000 },
-  high: { name: 'High (Thorough)', desc: 'Deep analysis, comprehensive, detailed', tokens: 6000 },
-  max: { name: 'Maximum (Exhaustive)', desc: 'Exhaustive, leave no stone unturned', tokens: 8000 }
-};
-
-const BUILTIN_TEAMS = {
-  'pair': {
-    name: 'Pair Programming',
-    desc: 'Driver + Navigator - classic pair programming',
-    agents: [
-      { role: 'coder', title: 'Driver', effort: 'high' },
-      { role: 'reviewer', title: 'Navigator', effort: 'medium' }
-    ]
-  },
-  'review': {
-    name: 'Code Review Squad',
-    desc: 'Multi-angle code review: quality + security + performance',
-    agents: [
-      { role: 'reviewer', title: 'Quality Lead', effort: 'high' },
-      { role: 'security', title: 'Security Auditor', effort: 'high' },
-      { role: 'optimizer', title: 'Performance', effort: 'medium' }
-    ]
-  },
-  'feature': {
-    name: 'Feature Factory',
-    desc: 'Full cycle: Design → Code → Test → Document',
-    agents: [
-      { role: 'architect', title: 'Architect', effort: 'high' },
-      { role: 'coder', title: 'Developer', effort: 'high' },
-      { role: 'tester', title: 'QA Engineer', effort: 'medium' },
-      { role: 'documenter', title: 'Tech Writer', effort: 'low' }
-    ]
-  },
-  'debug': {
-    name: 'Debug Squad',
-    desc: 'Collaborative debugging with fresh perspectives',
-    agents: [
-      { role: 'debugger', title: 'Primary Debugger', effort: 'high' },
-      { role: 'reviewer', title: 'Fresh Eyes', effort: 'medium' },
-      { role: 'architect', title: 'System Thinker', effort: 'high' }
-    ]
-  },
-  'research': {
-    name: 'Research Council',
-    desc: 'Multiple researchers debate, lead decides',
-    agents: [
-      { role: 'researcher', title: 'Researcher A', effort: 'high' },
-      { role: 'researcher', title: 'Researcher B', effort: 'high' },
-      { role: 'lead', title: 'Decision Maker', effort: 'high' }
-    ]
-  },
-  'full': {
-    name: 'Full Dev Team',
-    desc: 'Complete team: Architect → Code → Review → Test → Secure → Document',
-    agents: [
-      { role: 'architect', title: 'Lead Architect', effort: 'high' },
-      { role: 'coder', title: 'Senior Dev', effort: 'high' },
-      { role: 'reviewer', title: 'Code Reviewer', effort: 'medium' },
-      { role: 'tester', title: 'QA Lead', effort: 'medium' },
-      { role: 'security', title: 'Security Eng', effort: 'medium' },
-      { role: 'documenter', title: 'Tech Writer', effort: 'low' }
-    ]
-  }
-};
+// The shared engine (lib/teams.js) owns the role definitions, the built-in
+// teams and the prompt format. The CLI keeps only its team files and commands.
+const {
+  TEAM_ROLES,
+  EFFORT_LEVELS,
+  BUILTIN_TEAMS,
+  resolveTeamAgent,
+  validateTeamKeys,
+  teamRoundCount,
+  clipTeamOutput,
+  buildAgentPrompt,
+  callAgentAPI
+} = teams;
 
 function ensureTeamsDir() {
   if (!fs.existsSync(TEAMS_DIR)) fs.mkdirSync(TEAMS_DIR, { recursive: true });
@@ -4131,138 +4389,25 @@ function listTeams() {
     .filter(Boolean);
 }
 
-// The provider used when a team member has none (built-in presets).
-function defaultTeamProvider() {
-  const mode = readDanavamClaudeMode();
-  if (mode && PROVIDERS[mode.provider]?.keyPrefix && getAnyApiKey(mode.provider)) return mode.provider;
-  return Object.keys(PROVIDERS).find(id => PROVIDERS[id].keyPrefix && getAnyApiKey(id)) || 'nvidia';
+function printTeamResults(results) {
+  for (const result of results) {
+    const roleInfo = TEAM_ROLES[result.role] || TEAM_ROLES.custom;
+    console.log(roleInfo.emoji + '  ' + chalk.bold(result.agent) + ' (' + result.role + ')');
+    console.log(result.error ? chalk.red('   Error: ' + result.error) : result.output);
+    console.log();
+  }
 }
 
-function resolveTeamAgent(agent, overrides = {}) {
-  const provider = overrides.provider || agent.provider || defaultTeamProvider();
-  const mode = readDanavamClaudeMode();
-  const model = overrides.model || agent.model ||
-    (mode?.provider === provider && mode.model ? mode.model : PROVIDERS[provider]?.defaultModel);
-  return {
-    ...agent,
-    provider,
-    model,
-    role: TEAM_ROLES[agent.role] ? agent.role : 'custom',
-    effort: EFFORT_LEVELS[agent.effort] ? agent.effort : 'medium',
-    title: String(agent.title || TEAM_ROLES[agent.role]?.name || 'Agent').slice(0, 60)
-  };
-}
-
-function validateTeamKeys(team, overrides = {}) {
-  const missing = [];
-  for (const raw of team.agents) {
-    const agent = resolveTeamAgent(raw, overrides);
-    const provider = PROVIDERS[agent.provider];
-    if (!provider) {
-      missing.push(agent.title + ' (unknown provider ' + agent.provider + ')');
-      continue;
-    }
-    if (provider.keyPrefix && !getAnyApiKey(agent.provider)) {
-      missing.push(agent.title + ' (' + provider.name + ')');
-    }
-  }
-  return missing;
-}
-
-function buildAgentPrompt(agent, task, previousOutputs = []) {
-  const roleInfo = TEAM_ROLES[agent.role] || TEAM_ROLES.custom;
-  const effortInfo = EFFORT_LEVELS[agent.effort] || EFFORT_LEVELS.medium;
-
-  let prompt = 'You are ' + agent.title + ', a ' + roleInfo.name.toLowerCase() + '.\n';
-  prompt += 'Role: ' + roleInfo.desc + '\n';
-  prompt += 'Effort Level: ' + effortInfo.name + ' - ' + effortInfo.desc + '\n\n';
-  prompt += 'TASK: ' + task + '\n\n';
-
-  if (previousOutputs.length > 0) {
-    prompt += '=== PREVIOUS TEAM MEMBERS\' WORK ===\n\n';
-    previousOutputs.forEach((out, idx) => {
-      prompt += '--- ' + (idx + 1) + '. ' + out.agentTitle + ' (' + out.role + ') ---\n' + out.output + '\n\n';
-    });
-    prompt += '=== YOUR TURN ===\n\n';
-  }
-
-  prompt += 'INSTRUCTIONS:\n';
-  prompt += '- Apply your expertise as ' + roleInfo.name + '\n';
-  prompt += '- Effort: ' + effortInfo.desc + '\n';
-  prompt += '- Be specific, actionable, and production-ready\n';
-  prompt += '- Output format: Clear sections with headers\n';
-
-  if (agent.customPrompt) {
-    prompt += '\nADDITIONAL CONTEXT: ' + agent.customPrompt + '\n';
-  }
-
-  return prompt;
-}
-
-async function callAgentAPI(agent, prompt) {
-  const provider = PROVIDERS[agent.provider];
-  if (!provider) throw new Error('Unknown provider: ' + agent.provider);
-  if (!provider.apiUrl) throw new Error(provider.name + ' cannot be used for teams');
-
-  const apiKey = getAnyApiKey(agent.provider);
-  if (!apiKey && provider.keyPrefix) throw new Error('No API key for ' + provider.name + ' (run danavam setup)');
-
-  const effortInfo = EFFORT_LEVELS[agent.effort] || EFFORT_LEVELS.medium;
-  const roleName = (TEAM_ROLES[agent.role] || TEAM_ROLES.custom).name;
-  let headers;
-  let body;
-
-  if (agent.provider === 'anthropic') {
-    headers = { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' };
-    body = {
-      model: agent.model,
-      max_tokens: effortInfo.tokens,
-      system: 'You are ' + agent.title + ', a ' + roleName + '.',
-      messages: [{ role: 'user', content: prompt }]
-    };
-  } else {
-    headers = {
-      Authorization: 'Bearer ' + apiKey,
-      'Content-Type': 'application/json',
-      ...(agent.provider === 'openrouter' ? { 'HTTP-Referer': 'https://www.npmjs.com/package/danavam', 'X-Title': 'danavam-team' } : {})
-    };
-    body = {
-      model: agent.model,
-      max_tokens: effortInfo.tokens,
-      messages: [
-        { role: 'system', content: 'You are ' + agent.title + ', a ' + roleName + '.' },
-        { role: 'user', content: prompt }
-      ],
-      temperature: 0.3
-    };
-  }
-
-  const response = await fetch(provider.apiUrl, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10 * 60 * 1000)
-  });
-
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}));
-    const detail = err.error?.message || err.detail || err.message || 'request failed';
-    throw new Error(provider.name + ' API error ' + response.status + ': ' + detail);
-  }
-
-  const data = await response.json();
-  if (agent.provider === 'anthropic') {
-    return (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n') || '(empty answer)';
-  }
-  return data.choices?.[0]?.message?.content || '(empty answer)';
-}
-
-async function runTeamSession(teamName, task, overrides = {}) {
+/** Load and validate everything a team run needs, before any provider call. */
+function prepareTeamRun(teamName, task, overrides = {}) {
   const stored = loadTeam(teamName);
   const team = stored || BUILTIN_TEAMS[teamName];
   if (!team) {
     throw new DanavamError('Team "' + teamName + '" not found. See them with: danavam team list');
   }
+
+  // A saved team can carry its own default; an explicit --rounds wins.
+  const rounds = teamRoundCount(overrides.rounds === undefined ? team.rounds : overrides.rounds);
 
   const missing = validateTeamKeys(team, overrides);
   if (missing.length > 0) {
@@ -4270,50 +4415,215 @@ async function runTeamSession(teamName, task, overrides = {}) {
   }
 
   const agents = team.agents.map(a => resolveTeamAgent(a, overrides));
+  return { stored, team, rounds, agents };
+}
 
-  printBanner();
-  console.log(chalk.cyan.bold('🤝  Team: ' + (team.name || teamName)));
-  if (team.desc) console.log(chalk.gray('   ' + team.desc));
-  console.log(chalk.gray('   Agents: ' + agents.length + ' | Task: ' + task + '\n'));
-  console.log('─'.repeat(60));
+async function runTeamSession(teamName, task, overrides = {}) {
+  const { team, rounds, agents } = prepareTeamRun(teamName, task, overrides);
+  const runId = overrides.runId || null;
+  const quiet = overrides.quiet === true;
+  const say = quiet ? () => {} : (...args) => console.log(...args);
+  const worker = Boolean(runId);
 
-  const results = [];
-  const previousOutputs = [];
-
-  for (const agent of agents) {
-    const roleInfo = TEAM_ROLES[agent.role] || TEAM_ROLES.custom;
-    const effortInfo = EFFORT_LEVELS[agent.effort] || EFFORT_LEVELS.medium;
-
-    console.log(chalk.cyan('\n' + roleInfo.emoji + '  ' + agent.title + ' [' + roleInfo.name + ']'));
-    console.log(chalk.gray('   Provider: ' + agent.provider + ' | Model: ' + agent.model + ' | Effort: ' + effortInfo.name));
-
-    const spinner = ora(agent.title + ' thinking...').start();
-    try {
-      const output = await callAgentAPI(agent, buildAgentPrompt(agent, task, previousOutputs));
-      results.push({ agent: agent.title, role: agent.role, provider: agent.provider, model: agent.model, output });
-      previousOutputs.push({ agentTitle: agent.title, role: agent.role, output });
-      spinner.succeed(agent.title + ' done (' + output.length + ' chars)');
-    } catch (err) {
-      spinner.fail(agent.title + ' failed: ' + err.message);
-      results.push({ agent: agent.title, role: agent.role, provider: agent.provider, model: agent.model, error: err.message });
+  if (worker) {
+    teamRuns.markRunning(runId, process.pid);
+    if (teamRuns.isStopped(runId)) {
+      return { rounds, results: [], roundLog: [], transcript: null, stopped: true };
     }
   }
 
-  console.log('\n' + '='.repeat(60));
-  console.log(chalk.bold('\n📋  TEAM OUTPUT\n'));
-  for (const result of results) {
-    const roleInfo = TEAM_ROLES[result.role] || TEAM_ROLES.custom;
-    console.log(roleInfo.emoji + '  ' + chalk.bold(result.agent) + ' (' + result.role + ')');
-    console.log(result.error ? chalk.red('   Error: ' + result.error) : result.output);
-    console.log();
+  if (!quiet) printBanner();
+  say(chalk.cyan.bold('🤝  Team: ' + (team.name || teamName)));
+  if (team.desc) say(chalk.gray('   ' + team.desc));
+  say(chalk.gray('   Agents: ' + agents.length + ' | Rounds: ' + rounds + ' | Task: ' + task + '\n'));
+  say('─'.repeat(60));
+
+  const results = [];
+  const roundLog = [];
+  const previousOutputs = [];
+  let stopped = false;
+
+  for (let round = 1; round <= rounds; round++) {
+    if (worker && teamRuns.isStopped(runId)) { stopped = true; break; }
+    if (rounds > 1) say(chalk.cyan.bold('\n🔁  Round ' + round + ' of ' + rounds + '\n'));
+    const thisRound = [];
+
+    for (const agent of agents) {
+      if (worker && teamRuns.isStopped(runId)) { stopped = true; break; }
+      const roleInfo = TEAM_ROLES[agent.role] || TEAM_ROLES.custom;
+      const effortInfo = EFFORT_LEVELS[agent.effort] || EFFORT_LEVELS.medium;
+
+      say(chalk.cyan('\n' + roleInfo.emoji + '  ' + agent.title + ' [' + roleInfo.name + ']'));
+      say(chalk.gray('   Provider: ' + agent.provider + ' | Model: ' + agent.model + ' | Effort: ' + effortInfo.name));
+      if (rounds > 1) say(chalk.gray('   Round: ' + round + ' of ' + rounds));
+
+      const label = agent.title + (rounds > 1 ? ' (round ' + round + '/' + rounds + ')' : '');
+      if (worker) {
+        teamRuns.agentStarted(runId, {
+          round,
+          agent: agent.title,
+          role: agent.role,
+          provider: agent.provider,
+          model: agent.model
+        });
+      }
+      const spinner = quiet ? null : ora(label + ' thinking...').start();
+      try {
+        const output = await callAgentAPI(agent, buildAgentPrompt(agent, task, previousOutputs, { round, rounds }));
+        const entry = { round, agent: agent.title, role: agent.role, provider: agent.provider, model: agent.model, output };
+        results.push(entry);
+        thisRound.push(entry);
+        previousOutputs.push({ round, agentTitle: agent.title, role: agent.role, output });
+        if (spinner) spinner.succeed(label + ' done (' + output.length + ' chars)');
+        if (worker) {
+          teamRuns.agentFinished(runId, { round, agent: agent.title, role: agent.role, chars: output.length });
+        }
+      } catch (err) {
+        if (spinner) spinner.fail(label + ' failed: ' + err.message);
+        const entry = { round, agent: agent.title, role: agent.role, provider: agent.provider, model: agent.model, error: err.message };
+        results.push(entry);
+        thisRound.push(entry);
+        if (worker) {
+          teamRuns.agentFailed(runId, { round, agent: agent.title, role: agent.role, error: err.message });
+        }
+      }
+    }
+
+    if (stopped) break;
+    roundLog.push({ round, results: thisRound });
+    if (worker) teamRuns.roundFinished(runId, round);
+  }
+
+  if (!quiet) {
+    console.log('\n' + '='.repeat(60));
+    console.log(chalk.bold(rounds > 1 ? '\n📋  DEBATE OUTPUT\n' : '\n📋  TEAM OUTPUT\n'));
+    if (rounds > 1) {
+      for (const item of roundLog) {
+        console.log(chalk.cyan.bold('── Round ' + item.round + ' of ' + rounds + (item.round === rounds ? ' · FINAL' : '') + ' ──'));
+        printTeamResults(item.results);
+      }
+    } else {
+      printTeamResults(results);
+    }
   }
 
   const logDir = path.join(globalConfigDir, 'sessions');
   fs.mkdirSync(logDir, { recursive: true });
   const logFile = path.join(logDir, 'team-' + teamSlug(teamName) + '-' + Date.now() + '.json');
-  writePrivateFile(logFile, JSON.stringify({ team: teamName, task, timestamp: new Date().toISOString(), results }, null, 2));
-  console.log(chalk.gray('Saved to ' + logFile));
+  writePrivateFile(logFile, JSON.stringify({
+    team: teamName,
+    task,
+    roundCount: rounds,
+    timestamp: new Date().toISOString(),
+    rounds: roundLog,
+    // Flat copy for readers that only know the old single-round transcript.
+    results
+  }, null, 2));
+  say(chalk.gray('Saved to ' + logFile));
+
+  if (worker) {
+    const failed = results.filter(r => r.error).length;
+    teamRuns.setTranscript(runId, logFile);
+    if (!stopped) {
+      teamRuns.finishRun(runId, {
+        status: results.length > 0 && failed === results.length ? 'failed' : 'done',
+        transcript: logFile,
+        error: failed ? failed + ' of ' + results.length + ' agent call(s) failed' : null
+      });
+    }
+  }
+
   if (results.some(r => r.error)) process.exitCode = 1;
+  return { rounds, results, roundLog, transcript: logFile, stopped };
+}
+
+/** Start a team debate in a detached worker and return the queued run. */
+function startDetachedTeamRun(teamName, task, options = {}) {
+  const prepared = prepareTeamRun(teamName, task, options);
+  const run = teamRuns.createRun({
+    team: teamName,
+    task,
+    rounds: prepared.rounds,
+    provider: options.provider || null,
+    model: options.model || null
+  });
+  try {
+    const worker = teamRuns.startWorker(run.id);
+    return { ...run, pid: worker.pid };
+  } catch (error) {
+    teamRuns.finishRun(run.id, { status: 'failed', error: 'Could not start the background worker: ' + error.message });
+    throw new DanavamError('Could not start the background team run: ' + error.message);
+  }
+}
+
+function printTeamRunStarted(run) {
+  console.log(chalk.green('▶ Team debate started in the background: ') + chalk.bold(run.id));
+  console.log(chalk.gray('  team:   ' + run.team + ' · rounds: ' + run.rounds));
+  console.log(chalk.gray('  status: danavam team status ' + run.id));
+  console.log(chalk.gray('  logs:   danavam team logs ' + run.id + ' -f'));
+  console.log(chalk.gray('  stop:   danavam team stop ' + run.id));
+}
+
+function printTeamRunStatus(run) {
+  const color = { done: chalk.green, failed: chalk.red, stopped: chalk.yellow, running: chalk.cyan, queued: chalk.white }[run.status] || chalk.white;
+  console.log(chalk.bold('🤝  ' + run.team + ' — ') + color(run.status));
+  console.log(chalk.gray('  id        ' + run.id));
+  console.log(chalk.gray('  task      ' + String(run.task).slice(0, 180)));
+  console.log(chalk.gray('  rounds    ' + run.rounds + (run.currentRound ? ' · current ' + run.currentRound : '')));
+  if (run.currentAgent) console.log(chalk.gray('  agent     ' + run.currentAgent));
+  console.log(chalk.gray('  created   ' + run.createdAt));
+  if (run.finishedAt) console.log(chalk.gray('  finished  ' + run.finishedAt));
+  if (run.error) console.log(chalk.yellow('  note      ' + run.error));
+  if (run.transcript) console.log(chalk.gray('  transcript ' + run.transcript));
+  if (run.results && run.results.length) {
+    console.log(chalk.bold('\n  Agents'));
+    for (const r of run.results) {
+      const mark = r.error ? chalk.red('✖') : chalk.green('✓');
+      console.log('   ' + mark + ' round ' + r.round + ' · ' + r.agent +
+        (r.error ? chalk.red(' — ' + r.error) : chalk.gray(' (' + r.chars + ' chars)')));
+    }
+  }
+  if (run.status === 'queued' || run.status === 'running') {
+    console.log(chalk.gray('\n  follow: danavam team logs ' + run.id + ' -f'));
+  }
+}
+
+function formatTeamEvent(event) {
+  const round = event.round ? chalk.gray('r' + event.round + ' ') : '';
+  switch (event.type) {
+    case 'created': return chalk.gray('created · ' + event.team + ' · ' + event.rounds + ' round(s)');
+    case 'started': return chalk.gray('worker started' + (event.pid ? ' (pid ' + event.pid + ')' : ''));
+    case 'agent_start': return round + chalk.cyan(event.agent) + chalk.gray(' started');
+    case 'agent_done': return round + chalk.green('✓ ') + event.agent + chalk.gray(' (' + event.chars + ' chars)');
+    case 'agent_error': return round + chalk.red('✖ ') + event.agent + chalk.red(' — ' + event.error);
+    case 'round_done': return round + chalk.gray('round complete');
+    case 'done': return event.status === 'failed' ? chalk.red('run failed' + (event.error ? ': ' + event.error : '')) : chalk.green('run finished');
+    case 'stopped': return chalk.yellow('run stopped' + (event.by ? ' by ' + event.by : ''));
+    default: return event.message || chalk.gray(event.type);
+  }
+}
+
+async function followTeamRun(runId) {
+  let last = 0;
+  const print = () => {
+    for (const event of teamRuns.readEvents(runId, { after: last })) {
+      last = Math.max(last, event.seq || 0);
+      console.log(chalk.gray(new Date(event.ts).toLocaleTimeString() + ' ') + formatTeamEvent(event));
+    }
+  };
+  print();
+  await new Promise(resolve => {
+    const timer = setInterval(() => {
+      print();
+      const run = teamRuns.readRun(runId);
+      if (!run || teamRuns.TERMINAL.has(run.status)) {
+        clearInterval(timer);
+        if (run) console.log(chalk.bold('Team run ' + run.status));
+        resolve();
+      }
+    }, 700);
+    process.once('SIGINT', () => { clearInterval(timer); resolve(); });
+  });
 }
 
 async function interactiveTeamBuilder() {
@@ -4474,11 +4784,25 @@ async function interactiveTeamBuilder() {
       default: teamDesc
     }
   ]);
+
+  const { rounds } = await inquirer.prompt([
+    {
+      type: 'number',
+      name: 'rounds',
+      message: 'Debate rounds (1 = one pass, 2-' + MAX_TEAM_ROUNDS + ' = back-and-forth):',
+      default: 1,
+      validate: v => {
+        const n = Number(v);
+        return (Number.isInteger(n) && n >= 1 && n <= MAX_TEAM_ROUNDS) || 'Use a whole number from 1 to ' + MAX_TEAM_ROUNDS;
+      }
+    }
+  ]);
   
   const slug = teamSlug(finalName);
   const team = {
     name: slug,
     desc: finalDesc,
+    rounds: teamRoundCount(rounds),
     agents: teamAgents,
     createdAt: new Date().toISOString()
   };
@@ -4488,6 +4812,9 @@ async function interactiveTeamBuilder() {
   console.log(chalk.green('\n✅  Team "' + slug + '" saved with ' + teamAgents.length + ' agents!'));
   console.log(chalk.cyan('\n🚀  Run your team:'));
   console.log(chalk.white('   danavam team run ' + slug + ' --task "your task here"'));
+  if (team.rounds > 1) {
+    console.log(chalk.gray('   (' + team.rounds + ' debate rounds saved; add --rounds N to change them)'));
+  }
   
   const { runNow } = await inquirer.prompt([
     { type: 'confirm', name: 'runNow', message: 'Run this team now?', default: false }
@@ -4504,31 +4831,97 @@ async function interactiveTeamBuilder() {
 program
   .command('team')
   .description('🤝 Multi-agent teams: several AI roles work on one task in turn')
-  .argument('[action]', 'build | run | list | show | delete')
+  .argument('[action]', 'build | run | list | show | status | logs | stop | runs | delete')
   .argument('[name]', 'Team name (a preset such as "review" or one you built)')
   .option('-t, --task <task>', 'Task for the team (for run)')
   .option('-p, --provider <id>', 'Use this provider for every agent (run)')
   .option('-m, --model <id>', 'Use this model for every agent (run)')
+  .option('-r, --rounds <n>', 'Debate rounds: every agent speaks in each round (1-' + MAX_TEAM_ROUNDS + ', default 1)')
+  .option('--detach', 'Run the debate in the background (run)')
+  .option('-f, --follow', 'Keep printing new events (logs)')
+  .option('--json', 'Print machine-readable JSON')
   .option('-y, --yes', 'Skip the two delete confirmations (delete)')
   .addHelpText('after', examples([
     'danavam team list                                        # presets + your teams',
     'danavam team show review',
     'danavam team run review --task "review src/auth.js for bugs"',
-    'danavam team run feature --task "add a /health endpoint" --model moonshotai/kimi-k3.1-pro',
+    'danavam team run research --task "Redis vs PostgreSQL" --rounds 3',
+    'danavam team run research --task "Redis vs PostgreSQL" --rounds 3 --detach',
+    'danavam team status team-research-abc123',
+    'danavam team logs team-research-abc123 -f',
+    'danavam team stop team-research-abc123',
+    'danavam team runs',
     'danavam team build                                       # interactive team builder',
     'danavam team delete my-team'
   ]) + `
 Presets use your Danavam provider and model unless you pass --provider/--model.
-Each agent sees the task plus the previous agents' answers. Sessions are saved
-in ~/.danavam/sessions/.
+Each agent sees the task plus the previous agents' answers. --rounds N turns
+that into a debate: every agent speaks in every round, sees all earlier answers,
+and must agree or disagree before refining its position. Each round costs one
+call per agent (3 agents x 3 rounds = 9 calls). Older answers are shortened in
+the prompt so the discussion still fits the model's window. Sessions are saved
+in ~/.danavam/sessions/ with every round.
+
+--detach keeps the debate running after the terminal closes. Follow it with
+"danavam team logs <id> -f"; the full transcript is written when it finishes.
+Background runs live in ~/.danavam/team-runs/.
 `)
   .action(async (action, name, options) => {
+    // Hidden detached worker. It inherits the run's own task, rounds and
+    // provider, so the parent terminal can close immediately.
+    if (action === '_worker') {
+      if (!name) throw new DanavamError('Missing team run id');
+      const run = teamRuns.readRun(name);
+      if (!run) throw new DanavamError('No team run "' + name + '"');
+      if (run.status === 'stopped') return;
+      try {
+        await runTeamSession(run.team, run.task, {
+          rounds: run.rounds,
+          provider: run.provider || undefined,
+          model: run.model || undefined,
+          runId: run.id,
+          quiet: true
+        });
+      } catch (error) {
+        try { teamRuns.finishRun(run.id, { status: 'failed', error: error.message }); } catch {}
+        throw error;
+      }
+      return;
+    }
+
     if (!action || action === 'build') {
       await interactiveTeamBuilder();
       return;
     }
 
     if (action === 'presets' || action === 'list') {
+      if (options.json) {
+        const presets = Object.entries(BUILTIN_TEAMS).map(([key, team]) => ({
+          key,
+          name: team.name,
+          desc: team.desc,
+          rounds: 1,
+          agents: team.agents.map(a => ({ title: a.title, role: a.role, effort: a.effort }))
+        }));
+        const teams = listTeams().map(team => ({
+          name: team.name,
+          desc: team.desc || '',
+          rounds: team.rounds === undefined ? 1 : team.rounds,
+          agents: (team.agents || []).map(a => ({
+            title: a.title,
+            role: a.role,
+            effort: a.effort || 'medium',
+            provider: a.provider || null,
+            model: a.model || null
+          }))
+        }));
+        console.log(JSON.stringify({
+          presets,
+          teams,
+          engineering: { name: 'engineering', desc: 'Autonomous engineering task pipeline', rounds: 'n/a' }
+        }, null, 2));
+        return;
+      }
       console.log(chalk.cyan.bold('Built-in presets') + chalk.gray('  (run with: danavam team run <name> --task "...")\n'));
       for (const [key, team] of Object.entries(BUILTIN_TEAMS)) {
         console.log(chalk.green('  ' + key.padEnd(10)) + chalk.bold(team.name) + chalk.gray(' — ' + team.desc));
@@ -4539,8 +4932,9 @@ in ~/.danavam/sessions/.
       if (customTeams.length > 0) {
         console.log(chalk.cyan.bold('\nYour teams\n'));
         for (const team of customTeams) {
+          const savedRounds = Number.isInteger(team.rounds) && team.rounds > 1 ? ' · ' + team.rounds + ' rounds' : '';
           console.log(chalk.green('  ' + team.name.padEnd(10)) + (team.desc || ''));
-          console.log(chalk.gray('              ' + team.agents.map(a => a.title + ' [' + (a.provider || 'default') + ']').join(' → ')));
+          console.log(chalk.gray('              ' + team.agents.map(a => a.title + ' [' + (a.provider || 'default') + ']').join(' → ') + savedRounds));
         }
       }
       console.log();
@@ -4552,15 +4946,93 @@ in ~/.danavam/sessions/.
       // The engineering team is the autonomous task pipeline: 12 agents with
       // real tools, checkpoints, approvals and verification.
       if (name === 'engineering') {
+        if (options.rounds !== undefined) {
+          throw new DanavamError('--rounds is for discussion teams. `danavam team run engineering` runs the task pipeline.');
+        }
+        if (options.detach) {
+          throw new DanavamError('Use `danavam task run "..." --detach` for the engineering team; it has its own logs and approvals.');
+        }
         if (!options.task) throw new DanavamError('Add the task: danavam team run engineering --task "what to build or fix"');
         await require('../lib/task-cli').runFromTeam(options.task, { provider: options.provider || null, model: options.model || null });
         return;
       }
       if (!options.task) throw new DanavamError('Add the task: danavam team run ' + name + ' --task "what the team should do"');
-      if (options.provider && !PROVIDERS[options.provider]?.apiUrl) {
-        throw new DanavamError('Teams can use: ' + Object.keys(PROVIDERS).filter(id => PROVIDERS[id].apiUrl).join(', '));
+      if (options.provider && options.provider !== 'ollama' && !PROVIDERS[options.provider]?.apiUrl) {
+        throw new DanavamError('Teams can use: ' +
+          Object.keys(PROVIDERS).filter(id => PROVIDERS[id].apiUrl || id === 'ollama').join(', '));
       }
-      await runTeamSession(name, options.task, { provider: options.provider, model: options.model });
+      if (options.json && !options.detach) {
+        throw new DanavamError('--json needs --detach for a team run. Use `danavam team status <id> --json` to read a run.');
+      }
+      if (options.detach) {
+        const run = startDetachedTeamRun(name, options.task, {
+          provider: options.provider,
+          model: options.model,
+          rounds: options.rounds
+        });
+        if (options.json) {
+          console.log(JSON.stringify({
+            id: run.id,
+            team: name,
+            task: run.task,
+            rounds: run.rounds,
+            pid: run.pid,
+            status: 'running'
+          }, null, 2));
+        } else {
+          printTeamRunStarted(run);
+        }
+        return;
+      }
+      await runTeamSession(name, options.task, { provider: options.provider, model: options.model, rounds: options.rounds });
+      return;
+    }
+
+    if (action === 'status') {
+      if (!name) throw new DanavamError('Usage: danavam team status <run-id>');
+      const id = teamRuns.resolve(name);
+      const run = id ? teamRuns.readRun(id) : null;
+      if (!run) throw new DanavamError('No team run "' + name + '". See them with: danavam team runs');
+      if (options.json) console.log(JSON.stringify(teamRuns.summary(run), null, 2));
+      else printTeamRunStatus(run);
+      return;
+    }
+
+    if (action === 'logs') {
+      if (!name) throw new DanavamError('Usage: danavam team logs <run-id> [-f]');
+      const id = teamRuns.resolve(name);
+      const run = id ? teamRuns.readRun(id) : null;
+      if (!run) throw new DanavamError('No team run "' + name + '". See them with: danavam team runs');
+      if (options.follow) {
+        if (options.json) throw new DanavamError('--json cannot follow a run; use `danavam team status` or read events.jsonl.');
+        await followTeamRun(run.id);
+        return;
+      }
+      for (const event of teamRuns.readEvents(run.id)) {
+        if (options.json) console.log(JSON.stringify(event));
+        else console.log(chalk.gray(new Date(event.ts).toLocaleTimeString() + ' ') + formatTeamEvent(event));
+      }
+      return;
+    }
+
+    if (action === 'stop') {
+      if (!name) throw new DanavamError('Usage: danavam team stop <run-id>');
+      const id = teamRuns.resolve(name);
+      if (!id) throw new DanavamError('No team run "' + name + '". See them with: danavam team runs');
+      const run = teamRuns.stopRun(id, process.env, { by: 'cli' });
+      if (options.json) console.log(JSON.stringify(teamRuns.summary(run), null, 2));
+      else console.log(chalk.yellow('⏹  Team run stopped: ') + run.id);
+      return;
+    }
+
+    if (action === 'runs') {
+      const runs = teamRuns.listRuns(process.env, { limit: 20 });
+      if (options.json) return console.log(JSON.stringify(runs.map(teamRuns.summary), null, 2));
+      if (!runs.length) return console.log(chalk.gray('No team runs yet. Start one with: danavam team run research --task "..." --detach'));
+      for (const run of runs) {
+        const status = { done: chalk.green, failed: chalk.red, stopped: chalk.yellow, running: chalk.cyan, queued: chalk.white }[run.status] || chalk.white;
+        console.log(chalk.gray(run.id) + '  ' + status(run.status).padEnd(18) + '  ' + String(run.task).replace(/\s+/g, ' ').slice(0, 70));
+      }
       return;
     }
 
@@ -4568,8 +5040,11 @@ in ~/.danavam/sessions/.
       if (!name) throw new DanavamError('Usage: danavam team show <name>');
       const team = loadTeam(name) || BUILTIN_TEAMS[name];
       if (!team) throw new DanavamError('Team "' + name + '" not found. See them with: danavam team list');
+      if (options.json) return console.log(JSON.stringify(team, null, 2));
       console.log(chalk.cyan.bold('🤝  Team: ' + (team.name || name)));
       if (team.desc) console.log(chalk.gray('   ' + team.desc));
+      const savedRounds = team.rounds === undefined ? 1 : teamRoundCount(team.rounds);
+      console.log(chalk.gray('   Rounds: ' + savedRounds + (savedRounds > 1 ? ' (debate)' : ' (one pass)')));
       console.log('\n📋  Agents (in order):');
       team.agents.forEach((raw, i) => {
         const a = resolveTeamAgent(raw, { provider: options.provider, model: options.model });
@@ -4595,7 +5070,7 @@ in ~/.danavam/sessions/.
       return;
     }
 
-    throw new DanavamError('Unknown action: ' + action + '. Use: build, run, list, show, delete');
+    throw new DanavamError('Unknown action: ' + action + '. Use: build, run, list, show, status, logs, stop, runs, delete');
   });
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -4701,6 +5176,14 @@ require('../lib/task-cli').register(program, { examples, DanavamError });
 
 async function main() {
   const args = process.argv.slice(2);
+  
+  log.info('Danavam CLI started', { 
+    version: pkg.version,
+    args: args.length > 0 ? args : ['(interactive)'],
+    nodeVersion: process.version,
+    platform: process.platform,
+    cwd: process.cwd()
+  });
 
   if (args.length === 0) {
     // First run: guided setup. Afterwards: a status overview.
@@ -4709,14 +5192,17 @@ async function main() {
         program.outputHelp();
         return;
       }
+      log.info('No configured tools, running setup wizard');
       await runSetup({});
     } else {
+      log.info('Showing status overview');
       await showStatus();
       printNextSteps();
     }
     return;
   }
 
+  log.debug('Parsing command', { command: args[0] });
   await program.parseAsync(process.argv);
 }
 

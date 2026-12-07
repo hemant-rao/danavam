@@ -1,7 +1,8 @@
 /**
  * Test B: real-browser QA (Playwright). Starts real apps, loads real pages,
  * reads real console and network events, takes real screenshots.
- * Run with: node --test test/browser-qa.test.js
+ * Run with: DANAVAM_SLOW_TESTS=1 node --test test/browser-qa.test.js
+ * (Skipped by default in fast test suite)
  */
 
 const { describe, it, before, after } = require('node:test');
@@ -14,6 +15,12 @@ const { runQaCommand } = require('../lib/qa-cli');
 const { ModelRouter } = require('../lib/llm');
 const SmartExecutor = require('../proxy/smart-executor');
 const processControl = require('../proxy/process-control');
+
+// C060: Slow browser tests only run when DANAVAM_SLOW_TESTS=1
+if (!process.env.DANAVAM_SLOW_TESTS) {
+  console.log('Skipping slow browser-qa tests (set DANAVAM_SLOW_TESTS=1 to run)');
+  process.exit(0);
+}
 
 let root;
 let env;
