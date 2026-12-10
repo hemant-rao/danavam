@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#05080f">
+  <title>J.A.R.V.I.S. · Danavam Studio</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='27' fill='%230b1220' stroke='%235eead4' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='9' fill='%235eead4'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="jarvis-studio.css">
+</head>
+<body>
+  <div class="ambient" aria-hidden="true">
+    <div class="ambient-grid"></div>
+    <div class="ambient-glow"></div>
+  </div>
+
+  <header class="topbar">
+    <button class="icon-btn mobile-only" id="sidebarToggle" title="Conversations" aria-label="Toggle conversations">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+    </button>
+
+    <div class="brand">
+      <div class="reactor" id="reactor" aria-hidden="true">
+        <span class="reactor-ring ring-a"></span>
+        <span class="reactor-ring ring-b"></span>
+        <span class="reactor-core"></span>
+      </div>
+      <div class="brand-text">
+        <h1>J.A.R.V.I.S.</h1>
+        <p id="brandSub">DANAVAM SYSTEMS · ONLINE</p>
+      </div>
+    </div>
+
+    <div class="top-actions">
+      <div class="status-pill" id="statusPill">
+        <span class="status-dot" id="statusDot"></span>
+        <span id="statusText">Ready</span>
+        <span class="badge" id="approvalBadge" hidden></span>
+      </div>
+      <button class="model-chip" id="modelChip" title="Choose a model in Settings">Auto · free first</button>
+      <button class="wide-chip" id="wideChip" hidden title="This conversation works outside the default workspace">
+        <span aria-hidden="true">⚠</span> <span id="wideChipText">Wide workspace</span>
+      </button>
+      <button class="icon-btn" id="voiceToggle" title="Speak replies" aria-label="Toggle voice replies">
+        <svg class="icon-speaker-on" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 9v6h4l5 4V5L8 9H4z"/>
+          <path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>
+        </svg>
+        <svg class="icon-speaker-off" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 9v6h4l5 4V5L8 9H4z"/>
+          <path d="M17 9l5 6M22 9l-5 6"/>
+        </svg>
+      </button>
+      <button class="icon-btn" id="settingsBtn" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.6 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.6a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.4 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.4.36.74.6 1 .3.3.68.44 1.1.4H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51.6z"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <div class="sidebar-backdrop" id="sidebarBackdrop" aria-hidden="true"></div>
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-scroll">
+        <button class="new-chat" id="newChatBtn">
+          <span class="plus">+</span> New conversation
+        </button>
+
+        <section class="side-section">
+          <div class="side-title">Recent</div>
+          <div class="session-search">
+            <input type="text" id="sessionSearch" placeholder="Search conversations..." aria-label="Search conversations">
+          </div>
+          <div class="session-list" id="sessionList">
+            <div class="side-empty">No conversations yet.</div>
+          </div>
+        </section>
+
+        <section class="side-section">
+          <div class="side-title">Quick commands</div>
+          <div class="quick-list">
+            <button class="quick" data-send="Give me a quick system status: operating system, CPU, memory, disk space, current folder, and anything unusual.">
+              <span>◎</span> System status
+            </button>
+            <button class="quick" data-prompt="Research this for me: ">
+              <span>◈</span> Deep research
+            </button>
+            <button class="quick" data-prompt="Open this website and tell me what is on it: https://">
+              <span>◍</span> Open a website
+            </button>
+            <button class="quick" data-prompt="Run this command and explain the result: ">
+              <span>⌘</span> Run a command
+            </button>
+            <button class="quick" data-send="Give me a morning brief: today's date, the top technology news, and anything important I should know. Ask me for my city if you need it for the weather.">
+              <span>☼</span> Morning brief
+            </button>
+            <button class="quick" data-prompt="Remember that ">
+              <span>✶</span> Remember something
+            </button>
+          </div>
+        </section>
+
+        <section class="side-section">
+          <div class="side-title">Danavam tools <span class="badge" id="toolCount">0</span></div>
+          <details class="tool-details">
+            <summary>Show tools and availability</summary>
+            <div class="tool-list" id="toolList"></div>
+          </details>
+        </section>
+
+        <section class="side-section">
+          <div class="side-title">Usage</div>
+          <div class="usage-panel" id="usagePanel">
+            <div class="usage-section">
+              <h4>Today</h4>
+              <div class="usage-grid">
+                <div class="usage-item">
+                  <span class="usage-label">Tokens</span>
+                  <span class="usage-value" id="todayTokens">0</span>
+                </div>
+                <div class="usage-item">
+                  <span class="usage-label">Turns</span>
+                  <span class="usage-value" id="todayTurns">0</span>
+                </div>
+                <div class="usage-item">
+                  <span class="usage-label">Tool calls</span>
+                  <span class="usage-value" id="todayToolCalls">0</span>
+                </div>
+              </div>
+            </div>
+            <div class="usage-section">
+              <h4>
+                <span id="usageTrendTitle">Last 7 days</span>
+                <span class="range-toggle" role="group" aria-label="Usage range">
+                  <button type="button" class="range-btn active" id="usageRange7" data-days="7">7d</button>
+                  <button type="button" class="range-btn" id="usageRange30" data-days="30">30d</button>
+                </span>
+              </h4>
+              <div class="usage-trend" id="usageTrend"></div>
+            </div>
+            <div class="usage-section">
+              <h4>All time</h4>
+              <div class="usage-grid">
+                <div class="usage-item">
+                  <span class="usage-label">Tokens</span>
+                  <span class="usage-value" id="totalTokens">0</span>
+                </div>
+                <div class="usage-item">
+                  <span class="usage-label">Turns</span>
+                  <span class="usage-value" id="totalTurns">0</span>
+                </div>
+                <div class="usage-item">
+                  <span class="usage-label">Tool calls</span>
+                  <span class="usage-value" id="totalToolCalls">0</span>
+                </div>
+              </div>
+            </div>
+            <div class="usage-section">
+              <h4>Sessions</h4>
+              <div class="usage-grid">
+                <div class="usage-item">
+                  <span class="usage-label">Total</span>
+                  <span class="usage-value" id="totalSessions">0</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="side-foot">
+        <button class="side-foot-btn" id="memoryBtn">
+          <span>◇</span> Memory <span class="badge" id="memoryCount">0</span>
+        </button>
+        <button class="side-foot-btn" id="auditBtn">
+          <span>✓</span> Approval log <span class="badge" id="auditCount">0</span>
+        </button>
+        <div class="side-version" id="sideVersion">Jarvis Studio</div>
+      </div>
+    </aside>
+
+    <section class="chat-panel">
+      <div class="chat-scroll" id="messages" aria-live="polite"></div>
+
+      <div class="sr-only" id="statusAnnouncer" aria-live="assertive" aria-atomic="true"></div>
+
+      <div class="live-bar" id="liveBar" hidden>
+        <span class="live-wave"><i></i><i></i><i></i><i></i><i></i></span>
+        <span class="live-text" id="liveText">Listening…</span>
+        <button class="live-cancel" id="liveCancel" title="Cancel">✕</button>
+      </div>
+
+      <div class="composer-wrap">
+        <div class="composer">
+          <textarea id="input" rows="1" placeholder="Ask Jarvis anything… or say “Jarvis, …”" aria-label="Message Jarvis"></textarea>
+          <div class="composer-actions">
+            <button class="round-btn" id="micBtn" title="Voice input (click or press Ctrl+Space)" aria-label="Voice input">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="9" y="2.5" width="6" height="11" rx="3"/>
+                <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/>
+              </svg>
+            </button>
+            <button class="round-btn" id="stopSpeakBtn" title="Stop speaking" aria-label="Stop speaking" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="6" y="6" width="12" height="12" rx="2"/>
+              </svg>
+            </button>
+            <button class="round-btn" id="attachBtn" title="Attach a text file (up to 24,000 characters; ask Jarvis to read larger files from disk)" aria-label="Attach a text file">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M21 11.5l-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8l8.5-8.5a3.7 3.7 0 0 1 5.2 5.2l-8.5 8.5a1.8 1.8 0 0 1-2.6-2.6l7.8-7.8"/>
+              </svg>
+            </button>
+            <button class="send-btn" id="sendBtn" title="Send" aria-label="Send">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5L21 3l-8.5 18-2.2-7.3L3 11.5z"/></svg>
+            </button>
+            <button class="send-btn stop" id="stopBtn" title="Stop" aria-label="Stop" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="attach-chips" id="attachChips" hidden aria-label="Attached files"></div>
+        <div class="composer-meta">
+          <span id="voiceHint">Voice: off · click the mic</span>
+          <button type="button" class="context-meter" id="contextMeter" hidden title="Conversation size. Click to compact it now.">
+            <span class="context-bar"><span class="context-fill" id="contextFill"></span></span>
+            <span id="contextText">0%</span>
+          </button>
+          <span id="workspaceHint"></span>
+        </div>
+      </div>
+      <input type="file" id="fileInput" hidden accept=".txt,.md,.markdown,.json,.js,.mjs,.cjs,.ts,.tsx,.jsx,.py,.ps1,.bat,.sh,.html,.css,.csv,.log,.yml,.yaml,.xml,.ini,.env,.sql">
+    </section>
+  </main>
+
+  <div class="modal-backdrop" id="settingsModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="modal-head">
+        <h2 id="settingsTitle">Jarvis settings</h2>
+        <button class="icon-btn" data-close="settingsModal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <section class="settings-group">
+          <h3>Brain</h3>
+          <label class="field">
+            <span>Model</span>
+            <select id="modelSelect"></select>
+            <small>Free models are tried first. If one is rate-limited, Danavam moves to the next automatically.</small>
+          </label>
+          <label class="field">
+            <span>Workspace folder</span>
+            <input id="workingDirInput" type="text" spellcheck="false" placeholder="F:\Project\Danavam">
+            <small>Files and commands are confined to this folder. Choose a wider folder (for example <code>C:\</code>) only if you want full system reach.</small>
+          </label>
+          <div class="field" id="allowedToolsField" hidden>
+            <span>Tools allowed without asking (this conversation)</span>
+            <div class="allowed-tools" id="allowedToolsList"></div>
+            <button type="button" class="ghost-btn" id="clearAllowedToolsBtn">Ask again for every tool</button>
+            <small>Chosen with <strong>Always allow this tool</strong> on an approval card. Deletes are never on this list, and every automatic approval is still recorded in the Approval log.</small>
+          </div>
+          <label class="switch danger">
+            <input type="checkbox" id="autoApproveInput">
+            <span class="switch-track"></span>
+            <span class="switch-text"><strong>Full auto-approve</strong><small>Every normal tool action runs without asking. Deletes still ask twice, and system-destroying commands are always blocked. Each automatic approval is recorded in the audit log. Leave this off unless you trust the task.</small></span>
+          </label>
+        </section>
+
+        <section class="settings-group">
+          <h3>Voice</h3>
+          <div class="grid-2">
+            <label class="field">
+              <span>Recognition language</span>
+              <select id="langSelect">
+                <option value="en-IN">English (India) · Hinglish</option>
+                <option value="en-US">English (US)</option>
+                <option value="en-GB">English (UK)</option>
+                <option value="hi-IN">हिन्दी (India)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Jarvis voice</span>
+              <select id="voiceSelect"></select>
+            </label>
+          </div>
+          <label class="field">
+            <span>Speech speed <b id="rateValue">1.0×</b></span>
+            <input id="rateInput" type="range" min="0.7" max="1.4" step="0.05">
+          </label>
+          <div class="switch-row">
+            <label class="switch">
+              <input type="checkbox" id="speakInput">
+              <span class="switch-track"></span>
+              <span class="switch-text"><strong>Speak replies</strong><small>Jarvis reads the final answer aloud.</small></span>
+            </label>
+            <label class="switch">
+              <input type="checkbox" id="handsFreeInput">
+              <span class="switch-track"></span>
+              <span class="switch-text"><strong>Hands-free listening</strong><small>Keep the conversation hands-free. The microphone pauses while Jarvis answers and listens again after the spoken reply.</small></span>
+            </label>
+            <label class="switch">
+              <input type="checkbox" id="wakeWordInput">
+              <span class="switch-track"></span>
+              <span class="switch-text"><strong>Wake word</strong><small>Only send speech that starts with “Jarvis …” or “Danavam …”.</small></span>
+            </label>
+            <label class="switch">
+              <input type="checkbox" id="announceInput">
+              <span class="switch-track"></span>
+              <span class="switch-text"><strong>Announce actions</strong><small>Say “Running a command” before each tool call.</small></span>
+            </label>
+          </div>
+        </section>
+        <p class="modal-note">Voice input uses your browser's speech recognition (Chrome or Edge). Speech never leaves the browser except as text in your message.</p>
+      </div>
+      <div class="modal-foot">
+        <button class="ghost-btn" data-close="settingsModal">Close</button>
+        <button class="primary-btn" id="settingsDone">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="memoryModal" hidden>
+    <div class="modal small" role="dialog" aria-modal="true" aria-labelledby="memoryTitle">
+      <div class="modal-head">
+        <h2 id="memoryTitle">Personal memory</h2>
+        <button class="icon-btn" data-close="memoryModal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">Facts Jarvis keeps between conversations. You can also say “Jarvis, remember that …”.</p>
+        <div class="memory-toolbar">
+          <input id="memorySearch" type="text" placeholder="Search facts..." class="search-input">
+          <select id="memorySort" class="sort-select">
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="az">A–Z</option>
+            <option value="za">Z–A</option>
+          </select>
+        </div>
+        <div class="memory-add">
+          <input id="memoryInput" type="text" placeholder="Remember that I work from Pune…">
+          <button class="primary-btn" id="memoryAddBtn">Add</button>
+        </div>
+        <div class="memory-list" id="memoryList"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="ghost-btn" id="memoryExportBtn" title="Export all facts as JSON">Export</button>
+        <button class="ghost-btn" id="memoryImportBtn" title="Import facts from JSON file">Import</button>
+        <button class="ghost-btn danger" id="memoryForgetAllBtn" title="Delete all facts (requires confirmation)">Forget all</button>
+        <button class="ghost-btn" data-close="memoryModal">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="auditModal" hidden>
+    <div class="modal small" role="dialog" aria-modal="true" aria-labelledby="auditTitle">
+      <div class="modal-head">
+        <h2 id="auditTitle">Approval log</h2>
+        <button class="icon-btn" data-close="auditModal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">Every approval decision, including automatic ones. Newest first. Command text is redacted before it is saved.</p>
+        <div class="audit-filters">
+          <div class="filter-group">
+            <label><input type="radio" name="auditFilter" value="all" checked> All</label>
+            <label><input type="radio" name="auditFilter" value="approved"> Approved</label>
+            <label><input type="radio" name="auditFilter" value="denied"> Denied</label>
+          </div>
+          <div class="filter-group">
+            <label><input type="radio" name="auditAutoFilter" value="all" checked> All</label>
+            <label><input type="radio" name="auditAutoFilter" value="auto"> Auto-approved</label>
+            <label><input type="radio" name="auditAutoFilter" value="manual"> Manual</label>
+          </div>
+          <span class="audit-summary" id="auditSummary">Showing <span class="audit-count" id="auditShown">0</span> of <span class="audit-matched" id="auditMatched">0</span> decisions</span>
+        </div>
+        <div class="audit-list" id="auditList"></div>
+        <button class="ghost-btn audit-more" id="auditMoreBtn" type="button" hidden>Load more</button>
+      </div>
+      <div class="modal-foot">
+        <button class="ghost-btn" id="auditExportJson">Export JSON</button>
+        <button class="ghost-btn" id="auditExportCsv">Export CSV</button>
+        <button class="ghost-btn" id="auditRefresh">Refresh</button>
+        <button class="ghost-btn" data-close="auditModal">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="jarvis-studio.js"></script>
+</body>
+</html>

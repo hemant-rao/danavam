@@ -36,10 +36,14 @@ it has a 10-minute tutorial, a plain-language glossary and copy-ready recipes.
 | Fix the dashboard | `lib/command-center.js`, `lib/center-ui/app.js`, `lib/center-ui/index.html` |
 | Fix the Chat tab or its Claude Code engine | `lib/chat-service.js`, `lib/claude-chat.js`, `lib/chat-store.js`, `test/center-chat.test.js` |
 | Fix the Chat tab's browser tools | `lib/browser-mcp.js`, `lib/browser-tools.js`, `test/browser-mcp.test.js` |
+| Change Jarvis Studio (voice + real tools) | `lib/jarvis-agent.js` (`chat`, `executor`, `workspaceGate`, `requestApproval`, `getSession`, `auditLog`), `lib/jarvis-studio-server.js` (`streamChat`, `/jarvis/audit`), `lib/jarvis-store.js`, `lib/center-ui/jarvis-studio.*`, `test/jarvis.test.js`, `test/jarvis-browser.test.js` |
 | Fix schedules | `lib/scheduler.js`, `test/platform.test.js` (scheduler describe) |
 | Improve context handling | `lib/agent-loop.js` (`fitContext`), `proxy/smart-executor.js` (`_compactContext`) |
-| Claude Code setup or permissions | `bin/cli.js` (`setupToolProvider`, `applyClaudeApprovalSettings`, `setClaudeAutoApprove`, `launchTool`) |
+| Claude Code setup or permissions | `bin/cli.js` (`setupToolProvider`, `applyClaudeApprovalSettings`, `setClaudeAutoApprove`, `launchTool`), `lib/claude-env.js` |
+| Plain `claude` is using the proxy | `lib/claude-env.js`, `bin/cli.js` (`cleanupPersistedDanavamEnv`, `restoreNormalClaude`, `claude status`, `doctor`), `lib/claude-launcher.js` (`buildLauncherBlock`) |
 | **Autopilot loop (research→build→eval)** | `lib/research-agent.js`, `lib/evaluator.js`, `lib/task-cli.js` (`autopilot` command), `lib/orchestrator.js` |
+|---|---|
+| **OpenJarvis integration (local-first personal AI)** | `lib/openjarvis.js`, `bin/cli.js` (`jarvis`, `research`, `code-assistant`, `morning-digest` commands) |
 
 ---
 
@@ -69,6 +73,7 @@ lib/
   browser-qa.js               300  start dev server, load pages, screenshots, console errors
   diff.js                      95  unified diffs
   redact.js                    90  masks keys/tokens/passwords before logs
+  logger.js                    360  structured logging with redaction, console/file output, rotation
   experience.js               280  local experience journal, suggestions and prompt hints
   report.js                   215  task report (Markdown + JSON)
   research-agent.js           180  web search + fetch, spec synthesis for autopilot
@@ -80,23 +85,33 @@ lib/
   team-runs.js                328  background team run state, events, worker start/stop
   chat-store.js              287  chat sessions on disk (~/.danavam/chats), validation, caps, list cache
   claude-chat.js             507  run the installed Claude Code CLI, profile env, stream-json parser, MCP args
-  claude-launcher.js         120  managed `claude danavam` PowerShell/cmd wrapper (browser MCP + permission mode)
+  claude-env.js              316  classify/strip Danavam-owned ANTHROPIC_* vars; read/clear Windows User env
+  claude-launcher.js         168  managed `claude danavam` PowerShell/cmd wrapper (browser MCP, permission mode, normal-claude guard)
   chat-service.js            397  one live Claude turn per chat, persistence, browser events, per-chat MCP config
   browser-tools.js            76  browser tool names, the Safe/Full split and the shared browser prompt
   browser-mcp.js             351  stdio MCP server exposing only Danavam browser tools to Claude Code
   scheduler.js                485  cron/interval/watch/git/webhook schedules + self-improvement
-  selftest.js                 685  `danavam selftest`
+  selftest.js                 698  `danavam selftest` (its browser section needs `allowLoopbackOrigin`; page text carries the untrusted marker)
   paths.js                     25  ~/.danavam paths (respects DANAVAM_HOME)
   atomic-store.js             210  crash-safe JSON/JSONL read/write + locks
   process-utils.js             90  stop processes a task started
   progress.js                 140  live progress formatting
   keys.js                      75  saved provider keys
   autostart.js                195  opt-in login autostart
+  provider-health.js          191  per provider+model circuit breaker (~/.danavam/provider-health.json, DANAVAM_HEALTH=off)
+  qa-cli.js                    83  `danavam qa [dir]`: browser QA of a web project, recorded as a task
+  openjarvis.js              380  OpenJarvis bridge: CLI wrapper, agent mapping, skill/memory/daemon commands
+  jarvis-agent.js           1.5k  Jarvis Studio brain: ModelRouter + lazy SmartExecutor, approvals (session + per-tool), workspace gate, tool availability, attachments, context meter + compact, replay/detach, per-day usage + N-day trend, memory, sessions
+  jarvis-store.js            436  sessions (incl. autoApproveTools) + a rebuildable sessions/index.json summary cache, personal memory and the capped approval audit under ~/.danavam/jarvis (whole-log total + filtered matched, offset paging)
+  jarvis-studio-server.js    519  loopback HTTP + SSE API and static UI for Jarvis Studio
 
   center-ui/
     index.html                 155  dashboard markup
     app.js                    1.1k  dashboard logic (vanilla JS, no build step)
     app.css                    180  dashboard styles
+    jarvis-studio.html         389  Jarvis Studio page (chat, voice, settings, memory, usage 7d/30d, approval log, wide-workspace chip, context meter, attachment chips)
+    jarvis-studio.css          643  Jarvis Studio styles (reactor, tool cards + approval badges, unavailable tool rows, usage trend, approval cards + countdown, approval-log summary, chips, context meter)
+    jarvis-studio.js          2.4k  Jarvis Studio UI: SSE, replay/reconnect, speech, tool cards with saved arguments + approval badge, per-tool approvals, tool availability, approval-log filters/counts + one-row badge refresh when closed + Load more paging + export-all with formula-safe CSV, attachment chips, context meter, workspace chip, sessions, usage range
 
 proxy/
   server.js                  2.5k  express server, API conversion, streaming, tool loop, health
@@ -116,8 +131,16 @@ test/
   auto-team.test.js           911  automatic detection, real debate, proxy injection/cache/stream/opt-out, concurrent dedupe, shared-run abort, usage ledger, operator cap
   center.test.js              255  dashboard API and browser page
   center-chat.test.js         577  dashboard Chat tab: store, stream parser, service, API, .cmd launch, MCP args
+  jarvis.test.js             1.7k  Jarvis Studio: store + audit rotation/counts, agent loop, real executor, approvals (session, per-tool, delete), approval notes, workspace gate, tool availability, attachments, replay/detach, context + compact, usage ranges, restart continuation, model/tool lists, audit, stop, HTTP/SSE API
+  jarvis-browser.test.js      964  real Chromium UI: send turn, approve tool, card copy/duration/approval badge, per-tool allow + clear, badge refresh after clear and workspace widening, closed-panel limit=1 vs open limit=200 audit requests, reloaded arguments, unavailable tool rows, ticking approval countdown, approval-log label + Approved/Denied filters + closed-panel badge + Load more paging + export-all with formula-safe CSV, attachment chips, 7d/30d usage, context meter + compact, reconnect after reload, phone-sized drawer + rename, workspace confirm + chip, console errors (skips without Playwright)
+  docs.test.js                145  the documentation gate: passes here, and really fails when docs fall behind
+  experience.test.js          152  experience journal and self-improvement
+  logger.test.js              282  structured logging, redaction, levels and rotation
+  provider-health.test.js      91  provider circuit breaker: open, cooldown, clear on success
+  browser-window.test.js      170  browser window sizing and responsive screen checks
   browser-mcp.test.js         348  browser MCP protocol, Safe/Full tool split, config, env and content blocks
-  claude-launcher.test.js      72  `claude danavam` wrapper: browser MCP args, permission env, PowerShell syntax
+  claude-env.test.js          175  Danavam-owned env classification, child stripping, Windows-scope helpers
+  claude-launcher.test.js      95  `claude danavam` wrapper: browser MCP args, permission env, normal-claude guard, PowerShell syntax
   orchestrator.test.js        270  pipeline, recovery, approvals, review loop
   security.test.js            690  guards, path escapes, redaction, SSRF
   executor.test.js            190  tool behavior
@@ -132,10 +155,14 @@ test/
   sse-format.test.js          150  server-sent events
   helpers/                      —  mock LLM, scenario builders, child task
 
+scripts/
+  check-docs.js               160  the documentation gate (`npm run check:docs`): routes, file map and MEMORY.md freshness
+
 docs/
   ARCHITECTURE.md              190  diagrams and design decisions
   AI-READING-MAP.md              —  this file
   TROUBLESHOOTING.md            110  10 most common errors and fixes
+  JARVIS-IMPROVEMENTS.md         —  backlog + rules for the autonomous Studio loop
   adr/                           —  architecture decision records
 
 bin/cli.js and proxy/smart-executor.js are large because they hold many
@@ -154,14 +181,21 @@ commands and tools. Use `grep`/search for the exact command or tool name.
    - Claude Code: `~/.danavam/claude-settings.json` and
      `~/.danavam/claude-mode.json`.
    - Aider/Cursor/Continue: `~/.danavam/tools.json`.
-3. For non-Anthropic providers, Claude's settings point
-   `ANTHROPIC_BASE_URL` at `http://127.0.0.1:8083` and use the proxy token.
+3. For non-Anthropic providers, Claude's **Danavam** settings
+   (`~/.danavam/claude-settings.json`) point `ANTHROPIC_BASE_URL` at
+   `http://127.0.0.1:8083` and use the proxy token. Normal
+   `~/.claude/settings.json` and the Windows environment are never written.
 4. `applyClaudeApprovalSettings()` writes the permission mode:
    - explicit auto-approve on: `auto` for Anthropic, `bypassPermissions` otherwise;
    - explicit off: `default`;
    - no choice: Claude's default for Anthropic, `acceptEdits` for other providers.
 5. `launchTool('claude', true)` starts Claude Code with
    `--settings ~/.danavam/claude-settings.json`.
+6. Normal `claude` is protected separately: `lib/claude-env.js` classifies
+   Danavam-owned `ANTHROPIC_*` variables, and `cleanupPersistedDanavamEnv()`
+   removes Windows User-scope leftovers. `danavam claude status` and
+   `danavam doctor` name the source (terminal, settings, user env, machine env).
+   Danavam mode is only `claude danavam` with `--settings`.
 
 ### 4.2 `danavam ask` / `danavam chat`
 
@@ -339,6 +373,10 @@ Hindi, Chinese and emoji do not silently overflow the window.
 5. `danavam claude auto on|off` refreshes `claude-settings.json`,
    `browser-mcp.json` and the wrapper; `danavam browser status` prints where
    browser tools work.
+6. The wrapper's normal branch (plain `claude`) detects a loopback Danavam
+   proxy URL and removes only Danavam-owned variables for that invocation.
+   `lib/claude-env.js` owns the permanent cleanup; never use
+   `ANTHROPIC_MODEL` to "fix" normal mode, because the base URL still wins.
 
 ### 4.11 `danavam team` (multi-agent discussion)
 
@@ -425,6 +463,226 @@ Hindi, Chinese and emoji do not silently overflow the window.
    `/messages`) and `capabilities.tools: true` on the model. Older V1 uses
    `provider` / `npm` / `options`; both examples are in README "opencode".
 
+### 4.13 Jarvis Studio (voice + chat + real tools)
+
+`danavam jarvis studio` starts `lib/jarvis-studio-server.js` on `127.0.0.1`
+(default port 8084) and serves `lib/center-ui/jarvis-studio.html` with its CSS
+and JS. CLI flags: `--port`, `--host`, `--no-open`, `--foreground`,
+`--workdir`, `--turns`, `--approval-timeout`.
+
+Routes (all loopback; `POST` and `PATCH` must send JSON and pass the
+same-origin check):
+
+| Route | Handler | Notes |
+|---|---|---|
+| `GET /health` | inline | liveness |
+| `GET /jarvis/status` | `JarvisService.status` | version, workspace, tool count, models, `approvalTimeoutMs`, `limits`, `reconnect` |
+| `GET /jarvis/models` | `JarvisService.listModels` | `id`, `provider`, `providerName`, `label`, `free`, `tools`, `contextWindow` |
+| `GET /jarvis/tools` | `JarvisService.toolsWithCapabilities` | category, risk and availability from `lib/tool-registry.js` after capability detection |
+| `GET /jarvis/sessions` | `jarvisStore.listSessions` | newest first, from the `sessions/index.json` summary cache |
+| `GET/POST/PATCH/DELETE /jarvis/session` | `getSession`, `createSession`, `renameSession`, `deleteSession` | PATCH takes `{ id, title }` |
+| `POST /jarvis/chat` | `streamChat` → `JarvisService.chat` | SSE; body may carry `attachments` |
+| `GET /jarvis/events` | `JarvisService.events` | replay buffer + re-attach after a reload; same-origin (it changes state), listed in `STATEFUL_GETS` |
+| `POST /jarvis/stop` | `JarvisService.stop` | stops the running turn now |
+| `POST /jarvis/approve` | `JarvisService.decideApproval` | `always` (session) or `alwaysTool` (one tool) |
+| `POST /jarvis/approvals/clear` | `JarvisService.clearToolApprovals` | forgets the per-tool list, audited |
+| `POST /jarvis/compact` | `JarvisService.compact` | `409` while a turn runs |
+| `GET /jarvis/usage` | `JarvisService.usage` | `?days=N`, clamped 1–60, default 7 |
+| `GET/POST /jarvis/memory` | `memory`, `remember`, `forget`, `memoryAction` | tool actions are awaited; a refusal answers `400` |
+| `GET /jarvis/audit` | `JarvisService.auditLog` | `?limit=&offset=&approved=&autoApproved=`; returns `entries`, whole-log `total`, and `matched` before the limit |
+
+One user turn:
+
+1. `POST /jarvis/chat` first calls `JarvisService.workspaceGate` before the SSE
+   stream opens (`streamChat`). A `workingDir` outside `defaultWorkingDir`
+   returns JSON `428` with `code: "workspace_widening"` and the resolved
+   `workingDir` unless the request sends `allowWidening: true`; `POST
+   /jarvis/session` and `JarvisService.createSession`/`ensureSession` apply the
+   same rule, and a confirmed change writes a `tool: "workspace"` audit line
+   with `decidedBy: "ui"` (`_auditWorkspace`). The default folder and any
+   folder inside it need no confirmation. With the check passed, the endpoint
+   opens the SSE stream and calls `JarvisService.chat` (`lib/jarvis-agent.js`).
+2. The service fits the conversation with `fitContext`, then calls
+   `ModelRouter.chat` with the tool registry schemas (plus `jarvis.memory`).
+   The sidebar's **Danavam tools** panel calls `GET /jarvis/tools`, which awaits
+   `toolsWithCapabilities()` so a missing Playwright/browser is reported before
+   a call is attempted.
+3. On the first real tool call the service lazily creates its own
+   `SmartExecutor` (unless a test passed one). The executor's
+   `approvalHandler` calls `JarvisService.requestApproval`, and its
+   `confirmDelete` calls `_requestDeleteApproval` (two separate approvals).
+   For every `tool_calls` entry the service calls `SmartExecutor.execute(name,
+   args, { sessionId, workingDir })`. Low-risk tools run at once. Risky ones
+   emit `approval_request` over SSE and wait for `POST /jarvis/approve`. The
+   tool result returns to the model as a `role: "tool"` message. An approval
+   can pass `always: true` (auto-approve for the whole conversation) or
+   `alwaysTool: true` (that one tool only, stored as `session.autoApproveTools`
+   and checked by `requestApproval` through `toolApprovals`). Neither is
+   honoured for `kind: "delete"`. `POST /jarvis/approvals/clear` →
+   `clearToolApprovals` empties the list and writes its own audit line.
+   In the UI each call becomes a card: the state label shows `running`, then
+   `done`/`failed` plus the duration (`formatDuration`). The expanded
+   Arguments and Result panes have Copy buttons (`copyText`), and output stays
+   escaped and collapsed. The `tool` transcript entry also saves `inputJson`, a
+   bounded redacted copy of the arguments (`transcriptInputJson`), so a
+   reopened conversation still fills the Arguments pane and its Copy button,
+   and `approval` — one word from `approvalNote` (`allowed`, `tool`, `always`,
+   `auto`, `denied`, `timeout`, `cancelled`, or absent when the call needed no
+   approval). `_traceApproval` collects the decisions taken during each tool
+   call into `approvalTrace`; `setApprovalBadge` renders the word as a badge on
+   the live and the reloaded card.
+4. The loop repeats until the model answers without tools (or `maxTurns`),
+   then emits `final`.
+5. Sessions, transcript, usage, memory and the approval audit live under
+   `~/.danavam/jarvis/`. Running turns stay in memory; `lib/jarvis-store.js`
+   strips runtime fields (`controller`, `running`) before writing, so a
+   restart cannot leave a session permanently "running". `getSession` reloads
+   a saved conversation from disk on first access after a restart and caches
+   it, so the sidebar list still opens. The sidebar and Usage panel read
+   summaries from `sessions/index.json`; every entry carries the file's size
+   and mtime, and `listSessions` rebuilds the whole index when any stamp or id
+   no longer matches, so an outside edit or a deleted file cannot be missed.
+6. `GET /jarvis/audit?limit=N&offset=M` returns the newest approval decisions
+   first (1–500 per page) from the redacted `audit.jsonl`; the sidebar
+   **Approval log** renders them and refreshes after every approval or
+   auto-approval, after a non-empty allow-list clear and after a confirmed
+   workspace widening, even while the panel is closed (the badge stays
+   accurate). A closed panel asks for `limit=1` because only `total` is shown;
+   opening it loads the full page. Supports filter query parameters `approved=true|false` and
+   `autoApproved=true|false`; response includes `{ entries, total, matched }`
+   where `total` is the whole log and `matched` is the filtered count before
+   the limit. `offset` pages through the filtered list, and the UI's
+   **Load more (N left)** button appends the next page, drops a row that
+   overlaps because a new decision arrived, and hides when nothing remains.
+   The UI maps its Approved/Denied radios to `true`/`false`, has filters for
+   both dimensions (All/Approved/Denied and All/Auto-approved/Manual), says
+   "Showing X of Y decisions", keeps the all-time count on the sidebar badge,
+   and exports every row matching the filters as JSON or CSV by paging the
+   API at 500 rows per request, not only the loaded page. CSV cells that start
+   with `=`, `+`, `-`, `@`, a tab or a carriage return are prefixed with `'`
+   so a spreadsheet shows them as text instead of running them as a formula.
+7. **Pending approval badge:** the status pill shows a badge with the count of
+   waiting approvals, and the browser tab title displays the count in
+   parentheses (e.g., "(2) J.A.R.V.I.S."). The badge animates in and clears
+   when the last approval is decided or the session is cleared.
+8. **Streaming final answer:** when the model answers without tool calls, the
+   agent emits 'delta' events for each token (split by whitespace), which the
+   UI appends incrementally to the assistant message bubble. The `final`
+   event replaces that bubble's text with markdown instead of adding a second
+   bubble. Tool calls use non-streaming mode for reliability.
+9. **Memory tools:** the `jarvis.memory` tool supports `add`, `list`, `forget`,
+   `edit`, `search`, `export`, `import`, and `forgetAll` actions. The Memory
+   panel UI includes a search filter, sort dropdown (newest/oldest/A–Z/Z–A),
+   export/import buttons for JSON, and a "Forget all" button with triple
+   confirmation. The 300-fact cap is enforced in `lib/jarvis-store.js`.
+10. **Session search and rename:** the sidebar has a search input to filter
+    conversations by title in real-time. Double-click a session to rename it
+    via a prompt. `PATCH /jarvis/session` endpoint accepts `id` and `title`
+    (max 200 chars). `JarvisService.renameSession` loads a saved conversation
+    through `getSession` first, so a row that has not been opened since a
+    restart can still be renamed. The list stays sorted newest-first by
+    `updatedAt`.
+11. **Voice resilience and controls:** stop-speaking button appears when
+    Jarvis speaks; push-to-talk visual indicator (Ctrl+Space shows cyan glow
+    on mic); capped exponential backoff for `network`/`audio-capture` errors
+    (max 30s); clear "microphone blocked" hint with browser settings
+    instructions.
+12. **Mobile layout:** the sidebar becomes a drawer on ≤920px with a backdrop
+    overlay that closes the sidebar when tapped. Touch targets ≥44×44px at
+    breakpoints 920px/560px/390px. Sidebar auto-closes on mobile after
+    selecting a session, quick command, suggestion, or opening a modal.
+    Composer and chat fully usable at 390×844 (iPhone SE).
+13. **Workspace confirmation:** the Workspace field starts at `GET
+    /jarvis/status`'s `workingDir`. A folder outside that default is confirmed
+    once per page load (`confirmWorkspace`, `insideDefaultWorkspace`,
+    `sameWorkspacePath`); declining restores the previous/default folder. The
+    exact confirmed folder is kept in memory and sent as `allowWidening: true`;
+    the server still checks with `JarvisService.workspaceGate`, and
+    `_auditWorkspace` writes a `tool: "workspace"` line with `decidedBy: "ui"`.
+    Conversations that already use a wider folder mark it confirmed on open.
+14. **Usage panel:** the sidebar has a Usage panel showing today's tokens,
+    turns, and tool calls, a Last 7 days bar list, plus all-time totals and
+    session count. Data comes from `GET /jarvis/usage` which calls
+    `JarvisService.usage()`; it merges `jarvisStore.listSessions()` (read from
+    the index, with each saved session's usage and per-day map) with live in-memory
+    sessions, so totals survive a restart. Every model call, tool call and turn
+    records its delta in `session.usage.days[YYYY-MM-DD]` (capped at 60 days),
+    so "today" counts only today's work. The same maps are summed into
+    `usage.days` (oldest first, always ending today) which `renderUsageTrend()`
+    draws as `trend-row` bars. `usage({ days })` picks the length:
+    `USAGE_TREND_DAYS = 7` by default, clamped to 1–`USAGE_DAYS` (60), served
+    as `GET /jarvis/usage?days=N` and returned as `range`/`maxRange`. The
+    panel's **7d / 30d** buttons set `state.usageRange`; a range over 14 days
+    switches `#usageTrend` to the `dense` layout with `shortDateLabel`.
+    Sessions saved before the per-day ledger have no map and fall back to the
+    old "updated today" rule. The UI loads it via `loadUsage()` on startup,
+    session change, new session, and after each turn. Numbers are formatted
+    with K/M suffixes.
+15. **Structured logs:** all server and agent events are logged via
+    `lib/logger.js` with automatic redaction via `lib/redact.js`. Logs go to
+    console (colored) and `~/.danavam/logs/danavam.log` (rotated, 8 MB × 5 files).
+    Levels: debug, info, warn, error, silent. Events logged: server start/stop,
+    chat start/end, tool calls (with arguments and results), approval requests/
+    decisions, model responses, and errors. JSON or human-readable console
+    output. Controlled by `DANAVAM_LOG_*` env vars.
+15. **Accessibility:** focus trapping in modals with restoration on close,
+    `role="alert"` and `aria-live="assertive"` on approval cards,
+    `aria-live="assertive"` status announcer for tool/approval/status events,
+    `prefers-reduced-motion` media query disabling all animations/transitions,
+    `sr-only` status announcer, proper labels on all controls.
+16. **Text attachments as chips:** the paperclip reads a text file in the
+    browser and pushes it onto `state.attachments`, rendered beside the
+    composer by `renderAttachChips()`; the typed text is never touched.
+    `sendMessage` posts them as `attachments: [{ name, text }]`, and
+    `JarvisService.chat` checks them with `normalizeAttachments` (clean name,
+    non-empty text, `MAX_ATTACHMENTS` 6, `MAX_ATTACHMENT_CHARS` 24,000) and
+    joins them to the typed text with `attachmentBlock` for the model only.
+    The transcript and the `user` event keep `attachments: [{ name, chars }]`,
+    so a reopened conversation shows pills, not a whole file. Limits come from
+    `GET /jarvis/status` (`messageChars` 32,000, `attachmentChars` 24,000,
+    `attachments` 6). A file over the per-file limit offers its first part,
+    labelled `(first part)` and ending in a marker that tells the model to read
+    the rest with `system.read`. A rejected POST restores the draft and the
+    chips.
+17. **Context meter and manual compaction:** each turn emits a `context`
+    event (`used` from `estimateTokens(fitted)`, `budget`, `window`,
+    `percent`), which `updateContextMeter` draws next to the composer and
+    colours at 70% and 90%. Clicking it calls `POST /jarvis/compact` →
+    `JarvisService.compact`, which runs the same `fitContext` at half the
+    current size, repairs dangling tool calls, saves, and emits `compacted`.
+    The UI transcript is never changed — only the model history shrinks.
+    `compact` throws `409` while a turn is running.
+18. **Rejoining a running turn:** `chat` wraps its `emit` so every event is
+    also pushed to a per-session ring buffer (`this.replay`,
+    `MAX_REPLAY_EVENTS` 400) with a sequence number. When the SSE response
+    closes before the turn ends, `streamChat` calls `JarvisService.detach`
+    instead of `stop`: a timer (`detachGraceMs`, `DETACH_GRACE_MS` 120 s)
+    stops the turn only if nothing re-attaches. `GET /jarvis/events?id=&since=`
+    returns `{ running, seq, available, events }` and re-attaches, cancelling
+    that timer. In the UI `resumeTurn` runs after `openSession`, replays the
+    buffer through `handleEvent` (skipping the `user` event, already drawn) and
+    then `pollReplay` polls every 700 ms until `running` is false. Pressing
+    **Stop** still stops the turn immediately.
+19. **Wide-workspace chip:** `updateWideChip` shows a persistent `#wideChip`
+    in the header whenever the conversation's folder is outside
+    `state.defaultWorkingDir`, with the full path in its tooltip; clicking it
+    opens the Workspace setting. It stays visible across reloads, so a wider
+    reach is never silent between confirmations.
+
+Safety: auto-approve is a per-session flag sent with each message, and
+`session.autoApproveTools` is the narrower per-tool version of it. When either
+applies, the approval is audited with `decidedBy: "auto-approve"` and a note
+saying which rule allowed it; deletes always stay human (both confirmations)
+and the destructive-command guard and workspace sandbox stay in force.
+`_requestDeleteApproval` asks twice through `requestApproval` with
+`kind: "delete"`; `decideApproval` ignores both `always` and `alwaysTool` for
+those, and the UI does not even draw the per-tool button on a delete card. The
+server requires a loopback `Host` header (DNS-rebinding guard), rejects
+cross-origin `POST`/`PATCH`, requires JSON on both and caps the body at 1 MB.
+`audit.jsonl` is capped (`rotateAudit`, 2 MB / `MAX_AUDIT_LINES` 5,000) so it
+cannot grow without bound. Voice input/output is entirely browser-side
+(`SpeechRecognition` and `speechSynthesis`); only recognised text is sent.
+
 ---
 
 ## 5. Data on disk
@@ -447,6 +705,10 @@ Hindi, Chinese and emoji do not silently overflow the window.
   tasks/<id>/              task.json, events.jsonl, approvals-audit.jsonl, conversations/, artifacts/, backups/
   chats/<id>/session.json  Chat tab: settings, transcript, tool cards, usage
   chats/<id>/browser-mcp.json  Chat tab: temporary MCP config for the browser bridge (no secrets)
+  jarvis/sessions/<id>.json  Jarvis Studio conversation (model messages + UI transcript + usage)
+  jarvis/sessions/index.json summary cache for the sidebar/Usage panel (title, dates, workingDir, usage); rebuilt when stale
+  jarvis/memory.json       personal facts the user asked Jarvis to remember
+  jarvis/audit.jsonl       one line per approval/denial, with decidedBy
   schedules.json           schedules
 ```
 
@@ -475,13 +737,27 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 | `createRun` / `startWorker` / `stopRun` | `lib/team-runs.js` | detached team run state and worker control |
 | `providerEnvironment` / `proxyEnvironment` | `proxy/server.js` | env passed to proxy |
 | `resolveModel` | `proxy/server.js` | map Claude aliases to the configured model |
+| `headerValue` | `proxy/server.js` | make a client- or provider-supplied value safe for an `x-danavam-*` response header |
+| `unsafeBindReason` | `proxy/server.js` | refuse to listen off loopback without `DANAVAM_PROXY_TOKEN`; `startServer` never opens the socket then |
 | `runToolLoop` | `proxy/server.js` | call model → run tools → repeat |
+| `JarvisService.chat` / `requestApproval` | `lib/jarvis-agent.js` | Jarvis turn loop, tool calls and approval events; each request carries `expiresAt` from `approvalTimeoutMs` |
+| `JarvisService.workspaceGate` / `_auditWorkspace` | `lib/jarvis-agent.js` | allow the default workspace and subfolders; require `allowWidening` outside it; audit a confirmed change |
+| `JarvisService.tools` / `toolsWithCapabilities` | `lib/jarvis-agent.js` | category, risk and availability; capability detection runs once for the sidebar |
+| `transcriptInputJson` | `lib/jarvis-agent.js` | bounded redacted tool arguments saved on a `tool` transcript entry for reloaded cards |
+| `createJarvisServer` / `streamChat` | `lib/jarvis-studio-server.js` | loopback HTTP/SSE API and static UI; widening check before SSE |
+| `jarvisStore.saveSession` / `addFact` / `audit` | `lib/jarvis-store.js` | sessions, personal memory and approval audit |
+| `jarvisStore.readAudit` | `lib/jarvis-store.js` | whole-log `total`, filtered `matched` before the limit, newest page with `offset` |
+| `jarvisStore.listSessions` / `sessionIndexFile` | `lib/jarvis-store.js` | index-backed session summaries; rebuilds when a stamp or id does not match |
 | `SmartExecutor.execute` | `proxy/smart-executor.js` | dispatch one tool call |
 | `_guardCandidates` | `proxy/smart-executor.js` | normalise a command before classification |
 | `_requireApproval` | `proxy/smart-executor.js` | call the approval handler |
 | `loadContext` / `maybeCompact` | `proxy/smart-executor.js` | proxy context window |
 | `markUntrusted` | `proxy/smart-executor.js` | prefix web/file content with `[UNTRUSTED CONTENT]` (C056) |
-| `_checkSSRF` | `proxy/smart-executor.js` | block private IP ranges in URLs (C054) |
+| `_checkUrl` | `proxy/smart-executor.js` | scheme allow-list + the SSRF decision for a URL's text (C054). Node's URL parser normalises every numeric IPv4 form first, so `127.1` and `2130706433` arrive as a dotted quad |
+| `_privateAddressBlock` | `proxy/smart-executor.js` | the one SSRF rule for one address, shared by the textual and resolved checks; returns the refusal message or `null` |
+| `_checkUrlResolved` | `proxy/smart-executor.js` | **what every `page.goto` must use.** Resolves the hostname (`dnsLookup`, 2.5 s cap) and refuses a name that points at a private address. Skips the lookup for a literal address and for a self-started origin |
+| `isLoopbackHostname` / `isLiteralAddress` / `isIpv6Private` | `proxy/smart-executor.js` | `localhost` and `*.localhost`; "already a numeric address"; bracketed and IPv4-mapped IPv6 |
+| `allowLoopbackOrigin` / `clearLoopbackOrigins` | `proxy/smart-executor.js` | let browser QA open the one loopback origin Danavam started, and nothing else |
 | `ApprovalEngine._decide` | `lib/approvals.js` | approval decision |
 | `classifyToolCall` | `lib/approvals.js` | risk classification |
 | `TaskRunner.run` | `lib/orchestrator.js` | task pipeline entry |
@@ -496,7 +772,9 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 | `ChatService.send` | `lib/chat-service.js` | persist the user message, run the CLI, stream events |
 | `runClaudeTurn` | `lib/claude-chat.js` | spawn the CLI, parse one turn, kill the process tree |
 | `ChatService.writeBrowserMcpConfig` | `lib/chat-service.js` | per-chat `browser-mcp.json` (no secrets) and `--mcp-config` |
-| `buildLauncherBlock` / `stripManagedProfileBlocks` | `lib/claude-launcher.js` | managed `claude danavam` wrapper: `--mcp-config`, browser prompt, permission env |
+| `buildLauncherBlock` / `stripManagedProfileBlocks` | `lib/claude-launcher.js` | managed `claude danavam` wrapper: `--mcp-config`, browser prompt, permission env, normal-claude guard |
+| `danavamOwnedEnv` / `stripDanavamEnv` | `lib/claude-env.js` | classify and remove only Danavam-owned `ANTHROPIC_*` vars before a normal Claude child runs |
+| `readPersistentDanavamEnv` / `clearPersistentDanavamEnv` | `lib/claude-env.js` | find and clear Windows User-scope redirects; report Machine scope |
 | `ensureDanavamBrowserMcpConfig` | `bin/cli.js` | write `~/.danavam/browser-mcp.json` for terminal Claude |
 | `parseArgs` | `lib/browser-mcp.js` | flags plus `DANAVAM_BROWSER_PERMISSION_MODE` / `DANAVAM_BROWSER_WORKING_DIR` fallbacks |
 | `createMcpServer` | `lib/browser-mcp.js` | stdio JSON-RPC: initialize, tools/list, tools/call |
@@ -536,6 +814,118 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 3. Save it in task `options` if the worker must see it.
 4. Add a test in `test/cli.test.js`, `test/center.test.js` or
    `test/platform.test.js`.
+
+### Change Jarvis Studio (voice assistant)
+
+1. Brain and tool loop: `lib/jarvis-agent.js` (`chat`, `executor` getter,
+   `_requestDeleteApproval`, `requestApproval`, `decideApproval`, `getSession`,
+   `auditLog`, `_customTool`, `systemPrompt`, `renameSession`, `usage`,
+   `bumpUsage`, `usageDayKey`, `workspaceGate`, `_auditWorkspace`,
+   `MAX_MESSAGE_CHARS`, `MAX_ATTACHMENT_CHARS`). The lazy `executor` getter
+   creates the real `SmartExecutor` and wires normal and delete approvals when
+   none was supplied. The `chat` method rejects a message over
+   `MAX_MESSAGE_CHARS` before it touches the session, and emits 'delta' events
+   for streaming final answers (no tool calls). `status()` returns the limits
+   the UI uses. The `_customTool` method handles `jarvis.memory` actions:
+   `add`, `list`, `forget`, `edit`, `search`, `export`, `import`, `forgetAll`.
+2. HTTP/SSE routes and static files: `lib/jarvis-studio-server.js`
+   (`createJarvisServer`, `streamChat`, `/jarvis/audit`, `/jarvis/memory`,
+   `/jarvis/session` PATCH, host check).
+3. UI and voice: `lib/center-ui/jarvis-studio.html`, `.css`, `.js`
+   (`sendMessage`, `handleEvent`, `addApprovalCard`, `setupRecognition`,
+   `speak`, `loadAudit`, `renderAudit`, `updateAuditCounts`, `loadMemory`, `renderMemory`,
+   `renderSessions`, `renameSession`, `cancelSpeech`, `startListening`,
+   `showMicBlockedHint`, `applyLimits`, `attachmentName`, `toggleSidebar`,
+   `announceToScreenReader`, `trapFocus`, `renderAttachChips`,
+   `attachmentChars`, `setApprovalBadge`, `updateWideChip`,
+   `updateContextMeter`, `compactContext`, `renderAllowedTools`,
+   `resumeTurn`, `drainReplay`, `pollReplay`, `stopReplay`,
+   `renderUsageTrend`, `shortDateLabel`, `updateApprovalCountdowns`).
+   `toggleSidebar` must stay at module scope: `openSession` and the settings
+   handlers call it, and a nested copy threw a `ReferenceError` on narrow
+   screens.
+   The `handleEvent` function appends 'delta' tokens to the last assistant
+   message and replaces that bubble with the `final` text (never a duplicate
+   bubble). Approval cards show a countdown from the server's `expiresAt`
+   (`updateApprovalCountdowns`); it is removed when the decision arrives.
+   Voice controls: stop-speaking button,
+   push-to-talk indicator, capped backoff for recognition errors, mic blocked hint.
+   Mobile: sidebar drawer with backdrop (`#sidebarBackdrop`), touch targets ≥44px,
+   breakpoints 920px/560px/390px, auto-close on session/quick/suggestion/modal.
+   Accessibility: focus trapping in modals (`trapFocus`), `role="alert"` on approval cards,
+   `aria-live="assertive"` on status announcer and approval cards,
+   `prefers-reduced-motion` support, `sr-only` announcer element.
+4. Persistence: `lib/jarvis-store.js` (`saveSession`, `listSessions` (usage
+   summaries and the per-day map included, read from `sessions/index.json`
+   unless a file stamp or id no longer matches), `addFact`, `audit`, `readAudit`,
+   `rotateAudit`, `forgetFact`, `writeMemory`, `updateSession`). Keep runtime
+   fields out of the saved JSON. The 300-fact cap is enforced in `writeMemory`
+   and the audit cap in `rotateAudit`.
+5. CLI options: `bin/cli.js` (`jarvis studio` command) supports `--workdir`
+   (falling back to `JARVIS_WORKDIR`, then `process.cwd()`), `--turns` (1-25),
+   `--approval-timeout` (ms, >=1000), `--port` (validated 1-65535), `--host`,
+   `--no-open`, `--foreground`. These are passed to `startJarvisServer` and
+   `JarvisService`. `startJarvisServer` clamps any non-loopback `host` back to
+   `127.0.0.1`, so `--host` can only choose between loopback names. The
+   `require.main` block honours `JARVIS_PORT`, `JARVIS_OPEN` and
+   `JARVIS_WORKDIR`.
+6. Keep the loopback `Host` check, the JSON requirement on `POST` and
+   `PATCH`, the SSE approval flow and the `decidedBy: "auto-approve"` audit.
+   `decideApproval(..., { always: true })` and `{ alwaysTool: true }` may touch
+   the session only when the session id matches, and never for
+   `kind: "delete"`: deletes stay human. Anything reached over HTTP that
+   returns a promise must be awaited in `lib/jarvis-studio-server.js` — an
+   unawaited rejection answers `{}` and takes the process down. Run `node
+   --test test/jarvis.test.js` and, when touching the page or SSE path, `node
+   --test test/jarvis-browser.test.js`.
+7. Pick the next improvement from `docs/JARVIS-IMPROVEMENTS.md`; the
+   autonomous loop follows the rules at the top of that file.
+8. Finish by updating `README.md`, `CHANGELOG.md`, `MEMORY.md` and this file,
+   then run `npm run check:docs`. A new route or file that is not documented
+   fails that check — see "Keep the documentation honest" below.
+
+### Open a URL from a tool, or change the SSRF guard
+
+1. Never call `_checkUrl` before a navigation. Use `await this._checkUrlResolved(url)`
+   in `proxy/smart-executor.js`: `_checkUrl` only reads the text of the URL, so a
+   public name that resolves to a private address (`localtest.me`,
+   `127.0.0.1.nip.io`, a cloud metadata alias) walks straight through it. A test in
+   `test/security.test.js` fails if any `page.goto` uses the textual check alone.
+2. One rule, one place: `_privateAddressBlock(hostname, origin)` decides for a single
+   address and both checks call it. Add a range to `PRIVATE_IP_RANGES`, a name form to
+   `isLoopbackHostname`, or an IPv6 form to `isIpv6Private` - not a new branch in a
+   caller.
+3. A server Danavam started itself is not an SSRF target. Register its exact origin
+   with `allowLoopbackOrigin(url)` and clear it in a `finally` (see `lib/browser-qa.js`).
+   Do not reach for `DANAVAM_ALLOW_LOCALHOST`, which opens the whole machine.
+4. Tests pass a `dnsLookup` function into the `SmartExecutor` config, so they need no
+   network. Pin both halves: the bypass is refused *and* a public name still opens.
+
+### Keep the documentation honest
+
+`npm run check:docs` (`scripts/check-docs.js`) enforces the AGENTS.md rule
+mechanically. It fails when:
+
+- `README.md`, `CHANGELOG.md`, `MEMORY.md`, `AGENTS.md` or this file is missing
+  or empty;
+- a route literal in `lib/jarvis-studio-server.js`, `lib/command-center.js` or
+  `lib/jarvis-server.js` is not named in both `README.md` and this file;
+- a file in `lib/`, `lib/center-ui/`, `proxy/` or `test/` is not in the file map
+  in section 3;
+- `MEMORY.md` has no dated line, or its newest date is older than the newest
+  changed file in `lib/`, `proxy/` or `bin/`.
+
+`test/docs.test.js` covers the gate itself: it asserts the check passes on this
+repository, and that it really fails for an undocumented route, a new source or
+test file missing from the file map, a `MEMORY.md` older than the code, and a
+missing or empty documentation file — each against a throwaway copy of the
+docs, never the real ones. It also keeps `BASELINE` small and each entry
+explained. The gate runs as part of `npm test` and `npm run prepublishOnly`. `BASELINE` inside
+the script lists the few files that were already undocumented when the check
+was added, each with a reason; **do not add to it** — document the file
+instead. CLI commands are deliberately not checked here (`bin/cli.js` uses the
+same `switch` shape for commands, sub-commands and sort keys, so no reliable
+rule separates them); `test/cli.test.js` covers that contract.
 
 ### Change team debates
 
@@ -696,6 +1086,12 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
    `test/browser-mcp.test.js` (`parseArgs`) and `test/cli.test.js`
    (`browser-mcp.json` is written). Then run one live `claude -p` turn with the
    generated config and confirm a visible browser and no orphan MCP process.
+6. Normal-mode cleanup lives in `lib/claude-env.js`, not in the wrapper: the
+   wrapper only protects one invocation. Add or change a Danavam-owned variable
+   in `CLAUDE_ENV_KEYS` / `danavamOwnedEnv`, then run `test/claude-env.test.js`,
+   `test/claude-launcher.test.js` and `test/cli.test.js`. Verify
+   `danavam claude status` says `ACTIVE` on a clean home and `OVERRIDDEN` when
+   `~/.claude/settings.json` contains the proxy URL.
 
 ### Autopilot (fully autonomous loop)
 
@@ -706,6 +1102,23 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 5. **Loop:** If score < 100%, gaps become next cycle's objective; repeats up to `--max-cycles` (default 10).
 6. **Options:** `--auto-approve` (policy=auto), `--effort high` default, `--max-minutes` per cycle.
 7. **Test:** Run the new command manually; add a test in `test/cli.test.js` for the autopilot command parsing.
+
+### OpenJarvis Integration (Local-First Personal AI)
+
+1. **Bridge module:** `lib/openjarvis.js` wraps the OpenJarvis Python CLI (`jarvis` command) with Node.js `child_process` calls. It handles installation detection, command routing, and agent name mapping between Danavam and OpenJarvis.
+2. **CLI commands:** Add commands in `bin/cli.js`: `jarvis` (main entry), `research` (deep research), `code-assistant` (coding), `morning-digest` (daily briefing). Each calls `ensureOpenJarvis()` first to verify installation.
+3. **Agent mapping:** Danavam agent types map to OpenJarvis agents: `orchestrator`→`orchestrator`, `operative`→`operative`, `react`→`native_react`, `research`→`deep_research`, `coding`→`code_assistant`, `simple`→`simple`, `monitor`→`monitor_operative`, `openhands`→`native_openhands`.
+4. **OpenJarvis features exposed:**
+   - 8 built-in agents for different tasks
+   - Skills system (150+ Hermes, 13,700+ OpenClaw) via `jarvis skill` commands
+   - Persistent memory via `jarvis memory` commands
+   - Local model support (Ollama, vLLM, MLX, Apple FM)
+   - Morning digest with TTS from email/calendar/health/news
+   - Deep research with multi-hop reasoning and citations
+   - Code assistant with execution, file I/O, shell
+   - Scheduled/monitoring agents with state persistence
+5. **Installation:** Users install OpenJarvis separately (`curl -fsSL https://open-jarvis.github.io/OpenJarvis/install.sh | bash` on macOS/Linux/WSL2, `irm https://open-jarvis.github.io/OpenJarvis/install.ps1 | iex` on Windows). Danavam detects it automatically.
+6. **Testing:** Add test in `test/cli.test.js` for the `jarvis` command parsing and agent mapping. Test with a mock `jarvis` command that returns known output.
 
 ---
 
@@ -723,11 +1136,14 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 | Pause / resume proxy endpoint | `test/proxy.test.js` (Pause and resume) |
 | Dashboard API / page | `test/center.test.js` |
 | Chat tab / Claude CLI parser / chat API | `test/center-chat.test.js` |
+| Jarvis Studio store / agent loop / approvals / SSE / host guard | `test/jarvis.test.js` |
 | Browser MCP bridge (Chat tab and `claude danavam`) | `test/browser-mcp.test.js` |
 | `claude danavam` wrapper / browser flags | `test/claude-launcher.test.js` |
+| Normal Claude env classification / cleanup | `test/claude-env.test.js` |
 | CLI / Claude mode / auto-approve | `test/cli.test.js` |
 | Proxy conversion / streaming | `test/proxy.test.js`, `test/conversion.test.js`, `test/sse-format.test.js` |
 | Tool execution / guards | `test/executor.test.js`, `test/security.test.js` |
+| SSRF guard (text, numeric forms, resolved names), bind address, header safety, no-secret-in-package | `test/security.test.js` |
 | Browser QA | `test/browser-qa.test.js` |
 | Existing-browser attach / visible Chrome choice | `test/attach.test.js` |
 | End-to-end proxy | `test/integration.test.js` |

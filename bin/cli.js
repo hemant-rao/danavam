@@ -25,6 +25,7 @@ const freeModels = require('../lib/free-models');
 const hints = require('../lib/hints');
 const browserTools = require('../lib/browser-tools');
 const claudeLauncher = require('../lib/claude-launcher');
+const claudeEnv = require('../lib/claude-env');
 const { isClaudeModel } = require('../lib/claude-chat');
 const teamRuns = require('../lib/team-runs');
 const teams = require('../lib/teams');
@@ -378,11 +379,11 @@ function ensureDanavamBrowserMcpConfig() {
   }
 }
 
-// Older Danavam releases wrote the proxy env into ~/.claude/settings.json.
+// Older Danavam releases wrote the proxy env into ~/.claude/settings.json,
+// and some installs persisted it in the Windows user environment. Both point
+// normal `claude` at the proxy, so the same strict check is used everywhere.
 function isDanavamProxyUrl(value) {
-  if (typeof value !== 'string') return false;
-  const match = value.trim().match(/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]):(\d+)\/?$/i);
-  return Boolean(match) && (match[2] === '8083' || match[2] === String(PROXY_PORT));
+  return claudeEnv.isDanavamProxyUrl(value, [PROXY_PORT]);
 }
 
 // Remove only the values Danavam owns so normal `claude` is restored.
@@ -421,20 +422,64 @@ function stripDanavamEnvFromClaudeSettings({ clearForeignModel = false } = {}) {
 }
 
 function getDanavamEnvInCurrentShell() {
-  const found = [];
-  if (isDanavamProxyUrl(process.env.ANTHROPIC_BASE_URL)) {
-    found.push('ANTHROPIC_BASE_URL=' + process.env.ANTHROPIC_BASE_URL);
+  const owned = claudeEnv.danavamOwnedEnv(process.env, {
+    token: readExistingProxyToken(),
+    ports: [PROXY_PORT]
+  });
+  return owned.map(item => item.key + '=' + (/TOKEN|KEY/i.test(item.key) ? '***' : process.env[item.key]));
+}
+
+/**
+ * Remove Danavam variables that were persisted for new terminals. This is what
+ * made plain `claude` call the proxy after `danavam claude off`: the settings
+ * file was clean, but the Windows user environment still exported the proxy
+ * URL, token and model to every process.
+ *
+ * Tests set NODE_TEST_CONTEXT, so they never touch the real machine.
+ */
+function cleanupPersistedDanavamEnv({ quiet = false } = {}) {
+  if (process.env.NODE_TEST_CONTEXT === '1' || process.env.DANAVAM_SKIP_ENV_CLEANUP === '1') {
+    return { skipped: true, supported: false, removed: [], machineRemaining: [], error: null };
   }
-  if (process.env.ANTHROPIC_AUTH_TOKEN === 'nvidia-local-proxy') {
-    found.push('ANTHROPIC_AUTH_TOKEN=nvidia-local-proxy');
+  return clearPersistedDanavamEnv({ quiet });
+}
+
+// Display-only variant used by `claude status` and `doctor`. Tests and
+// scripted runs must not read the real Windows environment.
+function readPersistedDanavamEnvSafe() {
+  if (process.env.NODE_TEST_CONTEXT === '1' || process.env.DANAVAM_SKIP_ENV_CLEANUP === '1') {
+    return { supported: false, user: [], machine: [], errors: [] };
   }
-  if (found.length > 0 && process.env.ANTHROPIC_MODEL) {
-    found.push('ANTHROPIC_MODEL=' + process.env.ANTHROPIC_MODEL);
+  return claudeEnv.readPersistentDanavamEnv({
+    platform: process.platform,
+    token: readExistingProxyToken(),
+    ports: [PROXY_PORT]
+  });
+}
+
+function clearPersistedDanavamEnv({ quiet = false } = {}) {
+  const result = claudeEnv.clearPersistentDanavamEnv({
+    platform: process.platform,
+    token: readExistingProxyToken(),
+    ports: [PROXY_PORT]
+  });
+  if (!quiet && result.supported) {
+    if (result.removed.length > 0) {
+      console.log(chalk.green('✅  Removed stale Danavam variables from the Windows user environment:'));
+      console.log(chalk.gray('    ' + result.removed.map(item => item.key).join(', ')));
+      console.log(chalk.gray('    New terminals will run normal `claude` with your Anthropic login.'));
+    }
+    if (result.machineRemaining.length > 0) {
+      console.log(chalk.red('⚠️  Machine-level Danavam variables are still set: ' +
+        result.machineRemaining.map(item => item.key).join(', ')));
+      console.log(chalk.gray('    Remove them as administrator. Until then, normal `claude` stays redirected.'));
+    }
+    if (result.error) {
+      console.log(chalk.yellow('⚠️  Could not clean the Windows user environment: ' + result.error));
+      console.log(chalk.gray('    Run `danavam claude off` again from a normal PowerShell window.'));
+    }
   }
-  if (process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS) {
-    found.push('CLAUDE_CODE_MAX_CONTEXT_TOKENS=' + process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS);
-  }
-  return found;
+  return result;
 }
 
 function showNormalClaudeInstructions() {
@@ -449,16 +494,40 @@ function restoreNormalClaude() {
   printBanner();
   console.log(chalk.cyan('🔄  Restoring normal Claude Code...\n'));
 
-  const changed = stripDanavamEnvFromClaudeSettings({ clearForeignModel: true });
-  if (changed) {
+  const settingsChanged = stripDanavamEnvFromClaudeSettings({ clearForeignModel: true });
+  const envCleanup = cleanupPersistedDanavamEnv({ quiet: true });
+
+  if (settingsChanged) {
     console.log(chalk.green('✅  Removed Danavam settings from ~/.claude/settings.json'));
     console.log(chalk.gray('    Normal `claude` will use your own Anthropic login and settings.'));
     const danavamCommand = process.platform === 'win32' ? 'claude danavam' : 'danavam launch claude';
     console.log(chalk.gray('    Danavam mode is still configured: ') + chalk.cyan(danavamCommand));
-  } else {
-    console.log(chalk.green('✅  Normal Claude is already active.'));
-    console.log(chalk.gray('    ~/.claude/settings.json has no Danavam proxy variables or foreign model.'));
   }
+
+  if (envCleanup.removed.length > 0) {
+    console.log(chalk.green('✅  Removed stale Danavam variables from the Windows user environment:'));
+    console.log(chalk.gray('    ' + envCleanup.removed.map(item => item.key).join(', ')));
+    console.log(chalk.gray('    They were the reason plain `claude` still reached the proxy.'));
+  }
+
+  if (envCleanup.machineRemaining.length > 0) {
+    console.log(chalk.red('⚠️  Machine-level Danavam variables are still set: ' +
+      envCleanup.machineRemaining.map(item => item.key).join(', ')));
+    console.log(chalk.gray('    Remove them as administrator. Until then, normal `claude` stays redirected.'));
+  }
+
+  if (envCleanup.error) {
+    console.log(chalk.yellow('⚠️  Could not clean the Windows user environment: ' + envCleanup.error));
+  }
+
+  if (!settingsChanged && envCleanup.removed.length === 0) {
+    console.log(chalk.green('✅  Normal Claude is already active.'));
+    console.log(chalk.gray('    ~/.claude/settings.json and the Windows user environment have no Danavam proxy variables.'));
+  }
+
+  // Refresh the `claude` wrapper so its normal branch also ignores stale
+  // variables in the current terminal.
+  if (process.env.DANAVAM_SKIP_LAUNCHER !== '1') ensureClaudeDanavamLauncher();
 
   const shellVars = getDanavamEnvInCurrentShell();
   if (shellVars.length > 0) {
@@ -757,6 +826,15 @@ async function waitForClipboardKey(provider, timeoutMs = 60000) {
 
 const proxyTokenPath = path.join(globalConfigDir, 'proxy-token');
 
+// Read-only variant: cleanup must never create a token as a side effect.
+function readExistingProxyToken() {
+  try {
+    return fs.readFileSync(proxyTokenPath, 'utf8').replace(/^\uFEFF/, '').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 // The proxy requires this token on every route except /health, so other
 // local programs and web pages cannot use your API key or run tools.
 function getProxyToken() {
@@ -858,6 +936,10 @@ async function startProxy(port = PROXY_PORT, providerId = currentProxyProvider()
 
   const existing = await fetchProxyHealth(port);
   if (existing && !restart && existing.security?.token_required && existing.provider === providerId) {
+    // The proxy may have been started before this process (or after a failed
+    // start overwrote the pid file). Refresh it so `doctor` does not report a
+    // false stale lock.
+    if (existing.pid && isPidAlive(existing.pid)) saveProxyPid(existing.pid);
     return { success: true, pid: existing.pid || getProxyPid(), message: 'Already running', health: existing };
   }
   if (existing) {
@@ -1219,6 +1301,10 @@ async function setupToolProvider(toolId, providerId, apiKey, model, autoRun, { q
     }
 
     stripDanavamEnvFromClaudeSettings();
+    // Also remove leftovers that a previous release or a shell profile wrote
+    // into the Windows user environment. Those override the settings file and
+    // silently send plain `claude` to the proxy.
+    const envCleanup = cleanupPersistedDanavamEnv({ quiet: true });
     ensureDanavamBrowserMcpConfig();
     const launcher = process.env.DANAVAM_SKIP_LAUNCHER === '1'
       ? { installed: false, reason: 'skipped' }
@@ -1232,6 +1318,20 @@ async function setupToolProvider(toolId, providerId, apiKey, model, autoRun, { q
       console.log(chalk.cyan('    browser tools   ') + chalk.gray('→ automatic in the Chat tab and `claude danavam`'));
       console.log(chalk.gray('    Back to normal any time: ') + chalk.bold('danavam claude off'));
       console.log(chalk.gray('    Stop permission prompts: ') + chalk.bold('danavam claude auto'));
+      if (envCleanup.removed.length > 0) {
+        console.log(chalk.yellow('    Cleaned stale Windows user variables: ') +
+          chalk.gray(envCleanup.removed.map(item => item.key).join(', ')));
+        console.log(chalk.gray('    Open a new terminal for normal `claude`.'));
+      }
+      const ambient = claudeEnv.danavamOwnedEnv(process.env, {
+        token: readExistingProxyToken(),
+        ports: [PROXY_PORT]
+      });
+      if (ambient.length > 0) {
+        console.log(chalk.yellow('    This terminal still exports: ') +
+          chalk.gray(ambient.map(item => item.key).join(', ')));
+        console.log(chalk.gray('    Open a new terminal for normal `claude`; `claude danavam` is unaffected.'));
+      }
       if (launcher.installed) {
         console.log(chalk.yellow('    Open a new terminal (or run ') + chalk.bold('. $PROFILE.CurrentUserAllHosts') + chalk.yellow(') before using `claude danavam`.'));
       } else if (launcher.reason === 'existing-claude-wrapper') {
@@ -1338,9 +1438,13 @@ async function launchTool(toolId, danavamMode = false) {
 
   const useDanavamMode = danavamMode && toolId === 'claude';
   const args = useDanavamMode ? ['--settings', danavamClaudeSettingsPath] : [];
-  const childEnv = { ...process.env };
+  let childEnv = { ...process.env };
 
   if (useDanavamMode) {
+    // The Danavam settings file is authoritative. A variable exported by the
+    // shell (for example ANTHROPIC_MODEL=claude-opus-5) must not override the
+    // provider/model the user chose for Danavam mode.
+    for (const key of claudeEnv.CLAUDE_ENV_KEYS) delete childEnv[key];
     const settings = readDanavamClaudeSettings();
     const mode = readDanavamClaudeMode();
     // A flag wins over every settings file, including a project's. This makes
@@ -1358,6 +1462,19 @@ async function launchTool(toolId, danavamMode = false) {
     if (isDanavamProxyUrl(settings.env?.ANTHROPIC_BASE_URL)) {
       const result = await startProxy(PROXY_PORT, mode?.provider || currentProxyProvider());
       if (!result.success) throw new DanavamError(result.message);
+    }
+  } else if (toolId === 'claude') {
+    // Plain `danavam launch claude` is normal Claude. Ignore leftover Danavam
+    // variables in this terminal, even before the user opens a new one.
+    const stripped = claudeEnv.stripDanavamEnv(childEnv, {
+      token: readExistingProxyToken(),
+      ports: [PROXY_PORT]
+    });
+    if (stripped.removed.length > 0) {
+      childEnv = stripped.env;
+      console.log(chalk.yellow('⚠️  Ignoring stale Danavam variables for normal Claude: ' +
+        stripped.removed.map(item => item.key).join(', ')));
+      console.log(chalk.gray('    Run `danavam claude off` to remove them permanently.'));
     }
   }
 
@@ -1496,6 +1613,13 @@ async function showStatus() {
     } else {
       console.log(chalk.gray('    Setup:    ') + chalk.cyan('danavam ' + toolId + ' ' + providerId) + chalk.gray(' shows the steps for the app'));
     }
+  }
+
+  const shellOverrides = getDanavamEnvInCurrentShell();
+  if (shellOverrides.length > 0) {
+    console.log(chalk.yellow('\n⚠️  This terminal redirects plain `claude` to Danavam:'));
+    for (const line of shellOverrides) console.log(chalk.yellow('    ' + line));
+    console.log(chalk.gray('    Open a new terminal, or run ') + chalk.bold('danavam claude off') + chalk.gray('.'));
   }
 
   console.log('\n' + chalk.bold('Local proxy'));
@@ -2571,15 +2695,32 @@ for (const [toolId, tool] of Object.entries(TOOLS)) {
 
       if (toolId === 'claude' && providerId === 'status') {
         const settings = readDanavamClaudeSettings();
-        const hasEnv = process.env.ANTHROPIC_BASE_URL || process.env.ANTHROPIC_AUTH_TOKEN;
+        const token = readExistingProxyToken();
+        const ports = [PROXY_PORT];
+        const ambient = claudeEnv.danavamOwnedEnv(process.env, { token, ports });
+        const normalSettings = readToolSettings('claude');
+        const residual = claudeEnv.danavamOwnedEnv(normalSettings.env || {}, { token, ports });
+        const persisted = readPersistedDanavamEnvSafe();
+        const overridden = ambient.length > 0 || residual.length > 0 ||
+          persisted.user.length > 0 || persisted.machine.length > 0;
+
         console.log(chalk.bold('Claude Code Mode:'));
-        console.log('  Normal (Anthropic): ' + (hasEnv ? chalk.yellow('OVERRIDDEN by env vars') : chalk.green('ACTIVE')));
+        console.log('  Normal (Anthropic): ' + (overridden ? chalk.yellow('OVERRIDDEN') : chalk.green('ACTIVE')));
         console.log('  Danavam (proxy):    ' + (settings && Object.keys(settings.env || {}).length ? chalk.green('CONFIGURED') : chalk.gray('not configured')));
-        if (hasEnv) {
-          console.log(chalk.gray('\n  Active env vars:'));
-          if (process.env.ANTHROPIC_BASE_URL) console.log(chalk.gray('    ANTHROPIC_BASE_URL=' + process.env.ANTHROPIC_BASE_URL));
-          if (process.env.ANTHROPIC_AUTH_TOKEN) console.log(chalk.gray('    ANTHROPIC_AUTH_TOKEN=***'));
-          if (process.env.ANTHROPIC_MODEL) console.log(chalk.gray('    ANTHROPIC_MODEL=' + process.env.ANTHROPIC_MODEL));
+        const show = (label, items) => {
+          if (items.length > 0) console.log(chalk.gray('  ' + label + ': ') + items.map(item => item.key).join(', '));
+        };
+        show('this terminal', ambient);
+        show('~/.claude/settings.json', residual);
+        show('Windows user env', persisted.user);
+        show('Windows machine env', persisted.machine);
+        if (persisted.errors.length > 0) {
+          console.log(chalk.yellow('  Could not read persisted env: ' + persisted.errors.join('; ')));
+        }
+        if (overridden) {
+          console.log(chalk.gray('\n  Fix: ') + chalk.bold('danavam claude off') +
+            chalk.gray(', then open a new terminal.'));
+          console.log(chalk.gray('  `claude danavam` keeps working; normal `claude` uses your Anthropic login.'));
         }
         return;
       }
@@ -3036,6 +3177,36 @@ program
         ok('Normal Claude model', normalModel);
       }
     } catch { /* not fatal */ }
+
+    // The most confusing failure: plain `claude` shows a Claude model but the
+    // requests reach the Danavam proxy (and therefore NVIDIA/Groq/...).
+    try {
+      const token = readExistingProxyToken();
+      const ports = [PROXY_PORT];
+      const ambient = claudeEnv.danavamOwnedEnv(process.env, { token, ports });
+      const normalSettings = readToolSettings('claude');
+      const residual = claudeEnv.danavamOwnedEnv(normalSettings.env || {}, { token, ports });
+      const persisted = readPersistedDanavamEnvSafe();
+      const uniqueKeys = items => [...new Set(items.map(item => item.key))];
+      const userVars = uniqueKeys([...ambient, ...residual, ...persisted.user]);
+      const machineVars = uniqueKeys(persisted.machine);
+      if (userVars.length > 0) {
+        bad('Normal Claude env',
+          userVars.join(', ') + ' (plain `claude` is redirected)',
+          'danavam claude off   (then open a new terminal)');
+      } else if (machineVars.length > 0) {
+        warn('Normal Claude env',
+          machineVars.join(', ') + ' (machine scope)',
+          'Remove them as administrator, or plain `claude` stays redirected');
+      } else {
+        ok('Normal Claude env', 'clean');
+      }
+      if (persisted.errors.length > 0) {
+        warn('Normal Claude env check', persisted.errors.join('; '));
+      }
+    } catch {
+      warn('Normal Claude env', 'could not check');
+    }
 
     // C029: Disk space check
     try {
@@ -5167,6 +5338,647 @@ async function validateKeyWithAPI(providerId, apiKey, model) {
   if (res.status === 400 || res.status === 422) return { ok: true, note: 'key OK' };
   return { ok: false, reason: 'http', message: 'HTTP ' + res.status };
 }
+
+// ─── OpenJarvis Integration ────────────────────────────────────────────
+
+const openjarvis = require('../lib/openjarvis');
+
+function ensureOpenJarvis() {
+  if (!openjarvis.isOpenJarvisInstalled()) {
+    console.log(chalk.yellow('⚠️  OpenJarvis is not installed.'));
+    console.log(chalk.cyan('\nTo install OpenJarvis:'));
+    console.log(chalk.gray('  macOS/Linux/WSL2: curl -fsSL https://open-jarvis.github.io/OpenJarvis/install.sh | bash'));
+    console.log(chalk.gray('  Windows: irm https://open-jarvis.github.io/OpenJarvis/install.ps1 | iex'));
+    console.log(chalk.gray('\nOr install from source: git clone https://github.com/open-jarvis/OpenJarvis && cd OpenJarvis && uv sync'));
+    throw new DanavamError('OpenJarvis not found. Please install it first.');
+  }
+}
+
+program
+  .command('jarvis')
+  .description('🤖 Jarvis: voice + chat assistant with real system tools (Jarvis Studio), plus OpenJarvis actions')
+  .argument('[action]', 'studio | init | ask | chat | gui | digest | doctor | version | agent | skill | memory | connect | start | stop | status | config | eval | bench | compose | mine | workflow | channel | scheduler | operators | pearl | gateway | registry | vault | feedback | telemetry | quickstart | add | model | host | serve | scan | deep-research-setup')
+  .argument('[args...]', 'Arguments for the action')
+  .option('--agent <name>', 'Agent to use (orchestrator, operative, native_react, deep_research, code_assistant, simple, monitor_operative, native_openhands)')
+  .option('--model <id>', 'Model to use')
+  .option('--preset <name>', 'Preset for init (morning-digest-mac, morning-digest-linux, morning-digest-minimal, deep-research, code-assistant, scheduled-monitor, chat-simple)')
+  .option('--force', 'Force overwrite (for init)')
+  .option('--fresh', 'Generate fresh digest (for digest)')
+  .option('--stream', 'Stream response (for ask)')
+  .option('--timeout <ms>', 'Timeout in milliseconds')
+  .option('--port <n>', 'Port for GUI/server (Jarvis Studio defaults to 8084)')
+  .option('--host <addr>', 'Host for server (Jarvis Studio is loopback only)')
+  .option('--no-open', 'Do not open the browser automatically (Jarvis Studio)')
+  .option('--foreground', 'Run in foreground (for start)')
+  .option('--workdir <path>', 'Workspace folder for the studio (default: current folder)')
+  .option('--turns <n>', 'Maximum tool steps per message (1-25)', '12')
+  .option('--approval-timeout <ms>', 'Timeout for approval requests in milliseconds', '1800000')
+  .option('--source <name>', 'Skill source (hermes, openclaw)')
+  .option('--category <name>', 'Skill category')
+  .option('--policy <name>', 'Optimization policy (dspy, gepa, ace)')
+  .option('--max-samples <n>', 'Max samples for benchmark')
+  .option('--seeds <n>', 'Random seeds for benchmark')
+  .option('--json', 'Output JSON')
+  .addHelpText('after', examples([
+    'danavam jarvis studio                                     # Voice + chat + real tools (recommended)',
+    'danavam jarvis init --preset morning-digest-mac --force   # Set up morning digest',
+    'danavam jarvis ask "What is the weather in Tokyo?"          # Single question',
+    'danavam jarvis chat                                       # Interactive chat',
+    'danavam jarvis gui                                        # Start web UI',
+    'danavam jarvis digest --fresh                             # Run morning digest',
+    'danavam jarvis doctor                                     # Check installation',
+    'danavam jarvis agent list                                 # List available agents',
+    'danavam jarvis skill install hermes:arxiv                 # Install a skill',
+    'danavam jarvis skill sync hermes --category research      # Sync skills',
+    'danavam jarvis skill optimize --policy dspy               # Optimize skills',
+    'danavam jarvis connect gdrive                             # Connect Google Drive',
+    'danavam jarvis start                                      # Start daemon',
+    'danavam jarvis status                                     # Check daemon status',
+    'danavam jarvis eval                                       # Run evaluations',
+    'danavam jarvis bench                                      # Run benchmarks',
+    'danavam jarvis model list                                 # List models',
+    'danavam jarvis serve --port 8000                          # Start API server',
+  ]) + `
+Jarvis Studio (danavam jarvis studio) is Danavam's own assistant:
+  • voice input and spoken replies (Chrome or Edge)
+  • free-model waterfall with automatic fallback
+  • the same guarded shell, file, browser and research tools as the proxy
+  • approval cards, a written approval audit log and personal memory
+  • no OpenJarvis install needed
+
+OpenJarvis is a local-first personal AI framework with:
+  • 8 built-in agents (orchestrator, operative, native_react, deep_research, code_assistant, simple, monitor_operative, native_openhands)
+  • Skills system (150+ from Hermes, 13,700+ from OpenClaw)
+  • Persistent memory and learning loop
+  • Morning digest from email, calendar, health, news
+  • Deep research with citations
+  • Code assistant with execution
+  • Scheduled/monitoring agents
+  • Local model support via Ollama, vLLM, MLX, Apple FM
+
+Run 'danavam jarvis <action> --help' for action-specific options.
+`)
+  .action(async (action, args, options) => {
+    // Jarvis Studio is Danavam's own assistant: it does not need OpenJarvis.
+    if (action === 'studio') {
+      const { startJarvisServer } = require('../lib/jarvis-studio-server');
+      const { JarvisService } = require('../lib/jarvis-agent');
+      const path = require('path');
+      
+      // Parse and validate port
+      const port = options.port ? parseInt(options.port, 10) : 8084;
+      if (!Number.isInteger(port) || port <= 0 || port >= 65536) {
+        throw new DanavamError('Invalid port: must be an integer between 1 and 65535');
+      }
+      
+      // Parse turns
+      const turns = options.turns ? parseInt(options.turns, 10) : 12;
+      if (!Number.isInteger(turns) || turns < 1 || turns > 25) {
+        throw new DanavamError('Invalid --turns: must be an integer between 1 and 25');
+      }
+      
+      // Parse approval timeout
+      const approvalTimeoutMs = options.approvalTimeout ? parseInt(options.approvalTimeout, 10) : 1800000;
+      if (!Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs < 1000) {
+        throw new DanavamError('Invalid --approval-timeout: must be an integer >= 1000');
+      }
+      
+      // Resolve workdir: --workdir, then JARVIS_WORKDIR, then this folder.
+      const workdirInput = options.workdir || process.env.JARVIS_WORKDIR || '';
+      const workdir = workdirInput ? path.resolve(workdirInput) : process.cwd();
+      
+      let started;
+      try {
+        // startJarvisServer clamps anything that is not loopback back to
+        // 127.0.0.1, so --host can only pick between loopback names.
+        started = await startJarvisServer({
+          host: options.host || '127.0.0.1',
+          port: port,
+          open: options.open !== false,
+          workdir: workdir,
+          maxTurns: turns,
+          approvalTimeoutMs: approvalTimeoutMs
+        });
+      } catch (error) {
+        if (error.code === 'EADDRINUSE') {
+          throw new DanavamError(`Port ${port} is already in use. Use --port <n> to choose a free port.`);
+        }
+        throw new DanavamError('Could not start Jarvis Studio: ' + error.message);
+      }
+      const { server, url, jarvis } = started;
+      console.log('');
+      console.log(chalk.cyan.bold('  J.A.R.V.I.S.') + chalk.gray('  ·  Danavam Studio'));
+      console.log(chalk.gray('  ─────────────────────────────────────────────'));
+      console.log(chalk.gray('  UI:        ') + chalk.underline(url));
+      console.log(chalk.gray('  Tools:     ') + `${jarvis.tools().length} (shell, files, browser, research)`);
+      console.log(chalk.gray('  Models:    ') + `${jarvis.listModels().length} configured · free models first`);
+      console.log(chalk.gray('  Workspace: ') + jarvis.defaultWorkingDir);
+      console.log(chalk.gray('  Max turns: ') + jarvis.maxTurns);
+      console.log(chalk.gray('  Approval timeout: ') + `${jarvis.approvalTimeoutMs}ms`);
+      console.log('');
+      console.log(chalk.gray('  Say "Jarvis ..." or type. Ctrl+C stops the studio.'));
+      await new Promise(resolve => {
+        const close = () => {
+          process.removeListener('SIGINT', close);
+          process.removeListener('SIGTERM', close);
+          console.log(chalk.gray('\n  Stopping Jarvis Studio…'));
+          jarvis.stopAll();
+          server.close(() => resolve());
+          // Drop keep-alive and SSE sockets so close() can finish now.
+          if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        };
+        process.once('SIGINT', close);
+        process.once('SIGTERM', close);
+      });
+      return;
+    }
+
+    ensureOpenJarvis();
+    
+    if (!action || action === 'help') {
+      program.commands.find(c => c.name() === 'jarvis').outputHelp();
+      return;
+    }
+    
+    try {
+      switch (action) {
+        case 'init': {
+          const preset = options.preset || 'chat-simple';
+          const result = openjarvis.initOpenJarvis(preset, options.force);
+          if (result.success) {
+            console.log(chalk.green('✅ OpenJarvis initialized with preset: ' + preset));
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Init failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'ask': {
+          if (!args || args.length === 0) {
+            throw new DanavamError('Usage: danavam jarvis ask "your question"');
+          }
+          const question = args.join(' ');
+          const agent = options.agent ? openjarvis.getOpenJarvisAgent(options.agent) : 'orchestrator';
+          const result = openjarvis.askOpenJarvis(question, { 
+            agent, 
+            model: options.model,
+            stream: options.stream,
+            timeout: options.timeout ? parseInt(options.timeout) : undefined
+          });
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Ask failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'chat': {
+          const agent = options.agent ? openjarvis.getOpenJarvisAgent(options.agent) : 'orchestrator';
+          await openjarvis.chatOpenJarvis({ agent, model: options.model });
+          break;
+        }
+        
+        case 'gui': {
+          await openjarvis.guiOpenJarvis({ port: options.port ? parseInt(options.port) : undefined });
+          break;
+        }
+        
+        case 'digest': {
+          const result = openjarvis.runDigest({ fresh: options.fresh, timeout: options.timeout ? parseInt(options.timeout) : undefined });
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Digest failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'doctor': {
+          const result = openjarvis.doctorOpenJarvis();
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            console.log(chalk.red('Doctor check failed:'));
+            console.log(result.stderr);
+          }
+          break;
+        }
+        
+        case 'version': {
+          const result = openjarvis.getVersion();
+          if (result.success) {
+            console.log(chalk.cyan('OpenJarvis version: ') + result.stdout.trim());
+          } else {
+            throw new DanavamError('Version check failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'agent': {
+          const subAction = args[0] || 'list';
+          const subArgs = args.slice(1);
+          const result = openjarvis.agentCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Agent command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'skill': {
+          const subAction = args[0] || 'list';
+          const subArgs = args.slice(1);
+          let result;
+          if (subAction === 'install') {
+            const skillName = subArgs[0];
+            const source = options.source || 'hermes';
+            if (!skillName) throw new DanavamError('Usage: danavam jarvis skill install <skill-name> [--source hermes|openclaw]');
+            result = openjarvis.installSkill(skillName, source);
+          } else if (subAction === 'sync') {
+            const source = subArgs[0] || 'hermes';
+            result = openjarvis.syncSkills(source, options.category);
+          } else if (subAction === 'optimize') {
+            result = openjarvis.optimizeSkills(options.policy || 'dspy');
+          } else if (subAction === 'bench') {
+            result = openjarvis.benchSkills({ maxSamples: options.maxSamples, seeds: options.seeds });
+          } else {
+            result = openjarvis.skillCommand(subAction, subArgs);
+          }
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Skill command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'memory': {
+          const subAction = args[0] || 'list';
+          const subArgs = args.slice(1);
+          const result = openjarvis.memoryCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Memory command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'connect': {
+          const service = args[0];
+          if (!service) throw new DanavamError('Usage: danavam jarvis connect <service> (e.g., gdrive, github, slack)');
+          const result = openjarvis.connectService(service);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Connect failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'start': {
+          await openjarvis.startDaemon({ foreground: options.foreground });
+          break;
+        }
+        
+        case 'stop': {
+          const result = openjarvis.stopDaemon();
+          if (result.success) {
+            console.log(chalk.green('✅ OpenJarvis daemon stopped'));
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Stop failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'status': {
+          const result = openjarvis.daemonStatus();
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Status failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'config': {
+          const subAction = args[0] || 'get';
+          const subArgs = args.slice(1);
+          let result;
+          if (subAction === 'get') {
+            result = openjarvis.getConfig(subArgs[0]);
+          } else if (subAction === 'set') {
+            if (subArgs.length < 2) throw new DanavamError('Usage: danavam jarvis config set <key> <value>');
+            result = openjarvis.setConfig(subArgs[0], subArgs[1]);
+          } else {
+            result = openjarvis.getConfig(subAction + ' ' + subArgs.join(' '));
+          }
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Config command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'eval': {
+          const result = openjarvis.runEval(args);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Eval failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'bench': {
+          const result = openjarvis.runBench(args);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Bench failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'compose': {
+          const result = openjarvis.composePrompt(args);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Compose failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'mine': {
+          const subAction = args[0] || 'help';
+          const subArgs = args.slice(1);
+          const result = openjarvis.miningCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Mine command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'workflow': {
+          const subAction = args[0] || 'help';
+          const subArgs = args.slice(1);
+          const result = openjarvis.workflowCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Workflow command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'channel': {
+          const subAction = args[0] || 'help';
+          const subArgs = args.slice(1);
+          const result = openjarvis.channelCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Channel command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'scheduler': {
+          const subAction = args[0] || 'help';
+          const subArgs = args.slice(1);
+          const result = openjarvis.schedulerCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Scheduler command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'operators': {
+          const subAction = args[0] || 'help';
+          const subArgs = args.slice(1);
+          const result = openjarvis.operatorsCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Operators command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'pearl': {
+          const result = openjarvis.pearlCommand(args);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Pearl command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'gateway': {
+          const subAction = args[0] || 'help';
+          const subArgs = args.slice(1);
+          const result = openjarvis.gatewayCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Gateway command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'registry': {
+          const subAction = args[0] || 'help';
+          const subArgs = args.slice(1);
+          const result = openjarvis.registryCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Registry command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'vault': {
+          const subAction = args[0] || 'help';
+          const subArgs = args.slice(1);
+          const result = openjarvis.vaultCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Vault command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'feedback': {
+          const subAction = args[0] || 'help';
+          const subArgs = args.slice(1);
+          const result = openjarvis.feedbackCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Feedback command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'telemetry': {
+          const subAction = args[0] || 'help';
+          const subArgs = args.slice(1);
+          const result = openjarvis.telemetryCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Telemetry command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'quickstart': {
+          const result = openjarvis.quickstartCommand(args);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Quickstart failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'add': {
+          const subAction = args[0] || 'help';
+          const subArgs = args.slice(1);
+          const result = openjarvis.addCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Add command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'model': {
+          const subAction = args[0] || 'list';
+          const subArgs = args.slice(1);
+          const result = openjarvis.modelCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Model command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'host': {
+          const subAction = args[0] || 'help';
+          const subArgs = args.slice(1);
+          const result = openjarvis.hostCommand(subAction, subArgs);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Host command failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'serve': {
+          await openjarvis.serveCommand({ host: options.host, port: options.port ? parseInt(options.port) : undefined });
+          break;
+        }
+        
+        case 'scan': {
+          const result = openjarvis.scanCommand(args);
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Scan failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        case 'deep-research-setup': {
+          const result = openjarvis.deepResearchSetup();
+          if (result.success) {
+            console.log(result.stdout);
+          } else {
+            throw new DanavamError('Deep research setup failed: ' + result.stderr);
+          }
+          break;
+        }
+        
+        default:
+          throw new DanavamError('Unknown Jarvis action: ' + action + '. Use: studio, init, ask, chat, gui, digest, doctor, version, agent, skill, memory, connect, start, stop, status, config, eval, bench, compose, mine, workflow, channel, scheduler, operators, pearl, gateway, registry, vault, feedback, telemetry, quickstart, add, model, host, serve, scan, deep-research-setup');
+      }
+    } catch (error) {
+      if (error instanceof DanavamError) throw error;
+      throw new DanavamError('OpenJarvis error: ' + error.message);
+    }
+  });
+
+// Convenience commands for common OpenJarvis workflows
+program
+  .command('research <query>')
+  .description('🔬 Deep research using OpenJarvis (multi-hop with citations)')
+  .option('--model <id>', 'Model to use')
+  .option('--timeout <ms>', 'Timeout in milliseconds')
+  .action(async (query, options) => {
+    ensureOpenJarvis();
+    console.log(chalk.cyan('🔬 Starting deep research...'));
+    const result = openjarvis.deepResearch(query, { 
+      model: options.model,
+      timeout: options.timeout ? parseInt(options.timeout) : undefined
+    });
+    if (result.success) {
+      console.log(result.stdout);
+    } else {
+      throw new DanavamError('Research failed: ' + result.stderr);
+    }
+  });
+
+program
+  .command('code-assistant <task>')
+  .description('💻 Code assistant using OpenJarvis (with execution, file I/O, shell)')
+  .option('--model <id>', 'Model to use')
+  .option('--timeout <ms>', 'Timeout in milliseconds')
+  .action(async (task, options) => {
+    ensureOpenJarvis();
+    console.log(chalk.cyan('💻 Starting code assistant...'));
+    const result = openjarvis.codeAssistant(task, { 
+      model: options.model,
+      timeout: options.timeout ? parseInt(options.timeout) : undefined
+    });
+    if (result.success) {
+      console.log(result.stdout);
+    } else {
+      throw new DanavamError('Code assistant failed: ' + result.stderr);
+    }
+  });
+
+program
+  .command('morning-digest')
+  .description('☀️ Generate and play morning briefing (email, calendar, health, news)')
+  .option('--fresh', 'Force fresh generation')
+  .option('--timeout <ms>', 'Timeout in milliseconds')
+  .action(async (options) => {
+    ensureOpenJarvis();
+    console.log(chalk.cyan('☀️ Generating morning digest...'));
+    const result = openjarvis.runDigest({ fresh: options.fresh, timeout: options.timeout ? parseInt(options.timeout) : undefined });
+    if (result.success) {
+      console.log(result.stdout);
+    } else {
+      throw new DanavamError('Morning digest failed: ' + result.stderr);
+    }
+  });
 
 // ─── Autonomous tasks, QA, Command Center, schedules (lib/task-cli.js) ─
 

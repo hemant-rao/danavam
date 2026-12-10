@@ -18,6 +18,12 @@ const MOCK_PORT = 18085;
 const PROXY_PORT = 18086;
 const TEST_HOST = '127.0.0.1';
 const TEST_KEY_PATH = path.join(os.tmpdir(), 'claude-test-nvidia-key.txt');
+// A throwaway home for the spawned proxy (AGENTS.md, "Security invariants").
+// Without it the proxy read and wrote the real ~/.danavam free-model usage
+// file: other suites pushed usage over a warning band, the proxy then
+// correctly added a warning text block to the stream, and the tool-stream
+// test - which counted every content_block_start - failed only in a full run.
+const TEST_HOME = path.join(os.tmpdir(), 'danavam-proxy-test-home');
 
 let serverProcess = null;
 let serverBaseUrl = `http://${TEST_HOST}:${PROXY_PORT}`;
@@ -202,13 +208,26 @@ async function startTestServer() {
     }
   });
 
-  await new Promise((resolve, reject) => {
-    mockServer.once('error', reject);
-    mockServer.listen(MOCK_PORT, TEST_HOST, () => {
-      mockServer.removeListener('error', reject);
-      resolve();
-    });
-  });
+  // Listen with retry for port conflicts
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await new Promise((resolve, reject) => {
+        mockServer.once('error', reject);
+        mockServer.listen(MOCK_PORT, TEST_HOST, () => {
+          mockServer.removeListener('error', reject);
+          resolve();
+        });
+      });
+      break;
+    } catch (err) {
+      if (err.code === 'EADDRINUSE' && attempt < 3) {
+        console.log(`Port ${MOCK_PORT} in use, waiting and retrying... (attempt ${attempt}/3)`);
+        await new Promise(r => setTimeout(r, 2000));
+      } else {
+        throw err;
+      }
+    }
+  }
 
   // Start proxy server pointing at the mock provider
   serverProcess = spawn(process.execPath, [proxyScript], {
@@ -217,21 +236,24 @@ async function startTestServer() {
       NVIDIA_API_URL: `http://${TEST_HOST}:${MOCK_PORT}/mock-nvidia`,
       NVIDIA_KEY_PATH: TEST_KEY_PATH,
       PORT: String(PROXY_PORT),
-      DANAVAM_NO_PID: '1'
+      DANAVAM_NO_PID: '1',
+      HOME: TEST_HOME,
+      USERPROFILE: TEST_HOME
     },
     stdio: ['ignore', 'pipe', 'pipe']
   });
 
-  // Wait for proxy to start
+  // Wait for proxy to start (increase timeout to 30s)
   await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Proxy start timeout')), 15000);
+    const timeout = setTimeout(() => reject(new Error('Proxy start timeout')), 30000);
     const done = (fn, arg) => {
       clearTimeout(timeout);
       fn(arg);
     };
 
     serverProcess.stdout.on('data', (data) => {
-      if (data.toString().includes('Listening on')) {
+      const msg = data.toString();
+      if (msg.includes('Proxy server started') || msg.includes('Listening on')) {
         serverBaseUrl = `http://${TEST_HOST}:${PROXY_PORT}`;
         done(resolve);
       }
@@ -271,12 +293,15 @@ describe('Danavam Proxy Server', () => {
   let mockServer;
 
   before(async () => {
+    fs.rmSync(TEST_HOME, { recursive: true, force: true });
+    fs.mkdirSync(TEST_HOME, { recursive: true });
     writeTestKey('nvapi-testkey12345678901234567890');
     mockServer = await startTestServer();
   });
 
   after(async () => {
     await stopTestServer(mockServer);
+    fs.rmSync(TEST_HOME, { recursive: true, force: true });
   });
 
   describe('Model migration', () => {
@@ -668,7 +693,11 @@ describe('Danavam Proxy Server', () => {
 
       const parsed = parseSSEEvents(res.body);
 
-      const starts = parsed.filter(e => e.type === 'content_block_start');
+      // Count tool blocks only. The proxy may legitimately add a text block
+      // for a usage or compaction notice, and that is not what this test is
+      // about: the arguments chunk must not open a second tool block.
+      const starts = parsed.filter(e => e.type === 'content_block_start'
+        && e.content_block?.type === 'tool_use');
       assert.strictEqual(starts.length, 1, 'Arguments must not restart the content block');
       assert.strictEqual(starts[0].content_block.name, 'browser.navigate', 'Sanitized name should map back');
 

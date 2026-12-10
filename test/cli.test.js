@@ -47,6 +47,20 @@ before(() => {
     NO_COLOR: '1',
     NODE_TEST_CONTEXT: '1'
   };
+  // A developer terminal may itself be redirected to a local proxy. These
+  // tests must describe the throwaway home, not the machine running them.
+  for (const key of [
+    'ANTHROPIC_BASE_URL',
+    'ANTHROPIC_AUTH_TOKEN',
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_MODEL',
+    'ANTHROPIC_SMALL_FAST_MODEL',
+    'CLAUDE_CODE_MAX_CONTEXT_TOKENS',
+    'ENABLE_TOOL_SEARCH',
+    'CLAUDE_CODE_AUTO_MODE_SERVER'
+  ]) {
+    delete env[key];
+  }
 });
 
 after(() => {
@@ -298,6 +312,38 @@ describe('Claude auto-approve', () => {
       assert.strictEqual(settings.env, undefined, 'the proxy env is removed');
     } finally {
       try { fs.rmSync(offHome, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  it('reports a redirect in claude status instead of hiding it', () => {
+    const dirtyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'danavam-claude-status-dirty-'));
+    const claudeDir = path.join(dirtyHome, '.claude');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.writeFileSync(path.join(claudeDir, 'settings.json'), JSON.stringify({
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:8083',
+        ANTHROPIC_API_KEY: 'stale-proxy-token'
+      }
+    }, null, 2));
+    try {
+      const result = danavam(['claude', 'status'], { HOME: dirtyHome, USERPROFILE: dirtyHome });
+      assert.strictEqual(result.code, 0, result.out);
+      assert.match(result.out, /Normal \(Anthropic\):\s+OVERRIDDEN/);
+      assert.match(result.out, /~\/\.claude\/settings\.json/);
+      assert.match(result.out, /danavam claude off/);
+    } finally {
+      try { fs.rmSync(dirtyHome, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  it('says normal Claude is active for a clean home', () => {
+    const cleanHome = fs.mkdtempSync(path.join(os.tmpdir(), 'danavam-claude-status-clean-'));
+    try {
+      const result = danavam(['claude', 'status'], { HOME: cleanHome, USERPROFILE: cleanHome });
+      assert.strictEqual(result.code, 0, result.out);
+      assert.match(result.out, /Normal \(Anthropic\):\s+ACTIVE/);
+    } finally {
+      try { fs.rmSync(cleanHome, { recursive: true, force: true }); } catch {}
     }
   });
 

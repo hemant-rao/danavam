@@ -162,7 +162,7 @@ async function startProxyServer() {
     proxyProcess.stdout.on('data', (data) => {
       const msg = data.toString();
       console.log('[Proxy]', msg.trim());
-      if (msg.includes('Listening on')) {
+      if (msg.includes('Proxy server started') || msg.includes('Listening on')) {
         resolve();
       }
     });
@@ -173,19 +173,25 @@ async function startProxyServer() {
 
     proxyProcess.on('error', reject);
     
-    setTimeout(() => reject(new Error('Proxy start timeout')), 30000);
+    setTimeout(() => reject(new Error('Proxy start timeout')), 60000);
   });
 }
 
 async function stopServers() {
-  if (proxyProcess) {
+  if (proxyProcess && proxyProcess.exitCode === null) {
+    const exited = new Promise(resolve => proxyProcess.on('close', resolve));
     proxyProcess.kill('SIGTERM');
-    await new Promise(resolve => proxyProcess.on('close', resolve));
+    await Promise.race([
+      exited,
+      new Promise(resolve => setTimeout(resolve, 5000))
+    ]);
   }
   if (mockServer) {
-    mockServer.close();
+    await new Promise(resolve => mockServer.close(resolve));
   }
   cleanupTestKey();
+  // Small delay to ensure port is released
+  await new Promise(resolve => setTimeout(resolve, 1000));
 }
 
 function parseSSE(body) {

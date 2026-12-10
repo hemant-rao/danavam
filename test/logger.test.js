@@ -281,3 +281,41 @@ test('logger: no timestamp/pid/hostname when disabled', () => {
   
   cleanup();
 });
+// The default level has to be a number, because `log()` filters with
+// `level < config.level`. When the default was the string 'info', every
+// comparison against it was NaN-false, so nothing was filtered and a plain
+// install wrote every DEBUG line to the console and the log file. The suite
+// never caught it because every other test passes a numeric LogLevel.
+test('logger: the default level really filters debug lines', () => {
+  cleanup();
+  resetLogger();
+
+  const logger = createLogger({ console: false, file: true, logDir: TEST_LOG_DIR });
+  assert.strictEqual(typeof logger.config.level, 'number', 'the default level must be numeric');
+  assert.strictEqual(logger.config.level, LogLevel.INFO);
+
+  logger.debug('must not be written');
+  logger.info('must be written');
+
+  const entries = logger.getRecentLogs({ limit: 50 });
+  assert.strictEqual(entries.some(e => e.level === 'debug'), false, 'a debug line passed the default filter');
+  assert.ok(entries.some(e => e.level === 'info' && e.message === 'must be written'));
+
+  resetLogger();
+  cleanup();
+});
+
+test('logger: a level given as a name is stored as a number', () => {
+  cleanup();
+  resetLogger();
+
+  const named = createLogger({ level: 'warn', console: false, file: false });
+  assert.strictEqual(named.config.level, LogLevel.WARN);
+
+  getLogger({ console: false, file: false });
+  configureLogger({ level: 'error', console: false, file: false });
+  assert.strictEqual(getLogger().config.level, LogLevel.ERROR);
+
+  resetLogger();
+  cleanup();
+});

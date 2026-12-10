@@ -12,6 +12,20 @@ const path = require('path');
 
 const SmartExecutor = require('../proxy/smart-executor');
 
+/**
+ * Only a genuinely missing browser may skip a test here. Any other error -
+ * a blocked URL, a sandbox refusal, a real regression - has to fail, because
+ * a skip that explains itself wrongly hides broken code from a release.
+ */
+function isMissingBrowser(error) {
+  const text = String((error && error.message) || error);
+  return /playwright/i.test(text)
+    || /executable doesn'?t exist/i.test(text)
+    || /browserType\.launch/i.test(text)
+    || /Cannot find module/i.test(text)
+    || /npx playwright install/i.test(text);
+}
+
 describe('Browser window sizing', () => {
   it('fills a visible Chromium window by default', () => {
     const options = SmartExecutor.browserWindowOptions({
@@ -88,6 +102,11 @@ describe('Responsive screen checks', () => {
       browserMode: 'launch',
       enableFallback: false,
       quiet: true,
+      // The fixture above is served from 127.0.0.1, which the SSRF guard
+      // blocks by default and should keep blocking. This is the per-instance
+      // opt-in the guard already provides, so only this test's executor can
+      // reach its own fixture; the default stays deny everywhere else.
+      allowLocalhost: true,
       viewport: { width: 1024, height: 768 }
     });
   });
@@ -102,6 +121,7 @@ describe('Responsive screen checks', () => {
     try {
       await executor.execute('browser.navigate', { url: baseUrl }, { sessionId: 'viewport-test' });
     } catch (error) {
+      if (!isMissingBrowser(error)) throw error;
       t.skip('Playwright browser is not available: ' + error.message);
       return;
     }
@@ -143,6 +163,7 @@ describe('Responsive screen checks', () => {
     try {
       await executor.execute('browser.navigate', { url: baseUrl }, { sessionId });
     } catch (error) {
+      if (!isMissingBrowser(error)) throw error;
       t.skip('Playwright browser is not available: ' + error.message);
       return;
     }
@@ -157,6 +178,7 @@ describe('Responsive screen checks', () => {
     try {
       await executor.execute('browser.navigate', { url: baseUrl }, { sessionId });
     } catch (error) {
+      if (!isMissingBrowser(error)) throw error;
       t.skip('Playwright browser is not available: ' + error.message);
       return;
     }

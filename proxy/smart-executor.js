@@ -21,6 +21,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const dns = require('dns').promises;
 const chalk = require('chalk').default || require('chalk');
 const overlay = require('./browser-overlay');
 const chromeAttach = require('./chrome-attach');
@@ -155,6 +156,10 @@ const ALLOWED_URL_SCHEMES = new Set(['http:', 'https:', 'about:', 'data:']);
 // Can be disabled with DANAVAM_SSRF_GUARD=off (useful for localhost dev)
 const SSRF_GUARD_ENABLED = process.env.DANAVAM_SSRF_GUARD !== 'off';
 
+// How long the SSRF guard waits for a DNS answer before it stops waiting and
+// lets the navigation proceed (the browser then reports the real error).
+const DNS_LOOKUP_TIMEOUT_MS = 2500;
+
 const PRIVATE_IP_RANGES = [
   // RFC 1918 private ranges
   { start: ipToInt('10.0.0.0'), end: ipToInt('10.255.255.255') },
@@ -166,6 +171,9 @@ const PRIVATE_IP_RANGES = [
   { start: ipToInt('100.64.0.0'), end: ipToInt('100.127.255.255') },
   // Loopback
   { start: ipToInt('127.0.0.0'), end: ipToInt('127.255.255.255') },
+  // RFC 1122 "this host on this network": 0.0.0.0 reaches local services on
+  // most systems, so it is a loopback alias for SSRF purposes.
+  { start: ipToInt('0.0.0.0'), end: ipToInt('0.255.255.255') },
   // RFC 5737 documentation examples (TEST-NET)
   { start: ipToInt('192.0.2.0'), end: ipToInt('192.0.2.255') },
   { start: ipToInt('198.51.100.0'), end: ipToInt('198.51.100.255') },
@@ -207,14 +215,58 @@ function isPrivateIp(hostname) {
   return false;
 }
 
+/**
+ * Loopback by name, not by number.
+ *
+ * `isPrivateIp` only matches a dotted-quad address, so it returns false for
+ * `localhost` - which meant the SSRF guard never fired for
+ * `http://localhost:PORT` even though it resolves to 127.0.0.1. RFC 6761 also
+ * reserves every `*.localhost` name for loopback.
+ */
+function isLoopbackHostname(hostname) {
+  if (!hostname) return false;
+  const host = String(hostname).trim().toLowerCase().replace(/\.$/, '');
+  return host === 'localhost' || host.endsWith('.localhost');
+}
+
+/**
+ * True when the hostname in a URL is already a numeric address, so the SSRF
+ * guard above has fully decided it. Node's URL parser normalises every legal
+ * IPv4 form (`127.1`, `2130706433`, `0177.0.0.1`) to a dotted quad and wraps
+ * IPv6 literals in brackets, so those two shapes are the only literals left.
+ */
+function isLiteralAddress(hostname) {
+  const host = String(hostname || '').trim();
+  if (!host) return false;
+  return /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.startsWith('[') || host.includes(':');
+}
+
 function isIpv6Private(hostname) {
   if (!hostname) return false;
+  // `new URL('http://[::1]/').hostname` is '[::1]' - brackets included - so
+  // every check here used to miss the literal IPv6 forms a URL actually
+  // carries. Strip them (and the case) before comparing.
+  const host = String(hostname).trim().toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
   // IPv6 loopback
-  if (hostname === '::1' || hostname === '0:0:0:0:0:0:0:1') return true;
+  if (host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
+  // IPv6 unspecified address, which also reaches local services
+  if (host === '::' || host === '0:0:0:0:0:0:0:0') return true;
   // IPv6 link-local (fe80::/10)
-  if (hostname.startsWith('fe80:') || hostname.startsWith('fe80::')) return true;
+  if (host.startsWith('fe80:') || host.startsWith('fe80::')) return true;
   // IPv6 unique local (fc00::/7)
-  if (hostname.startsWith('fc') || hostname.startsWith('fd')) return true;
+  if (host.startsWith('fc') || host.startsWith('fd')) return true;
+  // IPv4-mapped IPv6. A URL may carry it as `::ffff:127.0.0.1`, but Node
+  // normalises the hostname to hex (`::ffff:7f00:1`), so match both and test
+  // the embedded IPv4 address with the rules above.
+  const dotted = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (dotted) return isPrivateIp(dotted[1]);
+  const hex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hex) {
+    const high = parseInt(hex[1], 16);
+    const low = parseInt(hex[2], 16);
+    const ipv4 = [high >> 8, high & 0xff, low >> 8, low & 0xff].join('.');
+    return isPrivateIp(ipv4);
+  }
   return false;
 }
 
@@ -479,6 +531,14 @@ class SmartExecutor {
 
     this.capabilities = null;
     this._capabilityPromise = null;
+    // Exact loopback origins (http://127.0.0.1:PORT) that Danavam started
+    // itself and may therefore open. See allowLoopbackOrigin and the SSRF
+    // guard in _validateUrl. Empty by default: nothing is allowed implicitly.
+    this.allowedLoopbackOrigins = new Set();
+    // How the SSRF guard resolves a hostname. Swappable so a test can pin the
+    // behaviour without a network, and so an embedder can supply its own
+    // resolver. Must behave like dns.promises.lookup(host, { all: true }).
+    this.dnsLookup = typeof userConfig.dnsLookup === 'function' ? userConfig.dnsLookup : dns.lookup;
     this.sessions = new Map();
     // One shared connection to the user's own browser (all sessions open
     // their tabs through it, so the "Allow" prompt appears once).
@@ -1056,21 +1116,78 @@ class SmartExecutor {
     
     // C054: SSRF guard - block private IP ranges
     if (SSRF_GUARD_ENABLED && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
-      const hostname = parsed.hostname;
-      if (isPrivateIp(hostname) || isIpv6Private(hostname)) {
-        // Allow localhost if explicitly configured
-        const allowLocalhost = this.userConfig.allowLocalhost || process.env.DANAVAM_ALLOW_LOCALHOST === 'true';
-        const isLocalhost = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
-        if (!allowLocalhost || !isLocalhost) {
-          throw this._securityError(
-            `URL blocked by SSRF guard: ${hostname} is a private/internal address. ` +
-            `Set DANAVAM_SSRF_GUARD=off or DANAVAM_ALLOW_LOCALHOST=true to override.`
-          );
-        }
-      }
+      const blocked = this._privateAddressBlock(parsed.hostname, parsed.origin);
+      if (blocked) throw this._securityError(blocked);
     }
-    
+
     return parsed.href;
+  }
+
+  /**
+   * The SSRF decision for one host, shared by the textual check in _checkUrl
+   * and the resolved-address check in _checkUrlResolved. Returns the message
+   * to refuse with, or null when the host may be opened.
+   */
+  _privateAddressBlock(hostname, origin, { resolvedFrom = null } = {}) {
+    if (!(isPrivateIp(hostname) || isIpv6Private(hostname) || isLoopbackHostname(hostname))) return null;
+    // Allow localhost if explicitly configured
+    const allowLocalhost = this.userConfig.allowLocalhost || process.env.DANAVAM_ALLOW_LOCALHOST === 'true';
+    const bareHost = String(hostname).replace(/^\[/, '').replace(/\]$/, '');
+    const isLocalhost = isLoopbackHostname(hostname) || bareHost === '127.0.0.1' || bareHost === '::1';
+    // A server Danavam started itself is not an SSRF target: browser QA
+    // launches the user's own project on a free loopback port and then has
+    // to open it. `allowLoopbackOrigin` registers that one exact origin for
+    // the length of the run. Any other loopback address stays blocked, so a
+    // model still cannot reach a service it merely guessed.
+    const allowedOrigin = isLocalhost && this.allowedLoopbackOrigins.has(origin);
+    if (allowedOrigin || (allowLocalhost && isLocalhost)) return null;
+    const via = resolvedFrom ? `${resolvedFrom} resolves to ${hostname}, which is` : `${hostname} is`;
+    return `URL blocked by SSRF guard: ${via} a private/internal address. ` +
+      `Set DANAVAM_SSRF_GUARD=off or DANAVAM_ALLOW_LOCALHOST=true to override.`;
+  }
+
+  /**
+   * _checkUrl only sees the text of a URL, so a public name that resolves to
+   * a private address walked straight through it: `http://127.0.0.1.nip.io`,
+   * `http://localtest.me` and `http://169.254.169.254.nip.io` were all
+   * allowed, which is the standard SSRF bypass. A page the model was told to
+   * read can therefore reach a loopback admin service or a cloud metadata
+   * endpoint and feed the answer back into the conversation.
+   *
+   * This resolves the hostname and applies the same rules to every address
+   * it gets. DNS is only consulted for a name - a numeric address was already
+   * decided - and an origin Danavam started itself is allowed first, so the
+   * browser-QA case needs no lookup. A lookup that fails or times out does
+   * not block: the navigation then fails on its own with the real error.
+   */
+  async _checkUrlResolved(url) {
+    const href = this._checkUrl(url);
+    if (!SSRF_GUARD_ENABLED) return href;
+    const parsed = new URL(href);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return href;
+    if (isLiteralAddress(parsed.hostname)) return href;
+    if (this.allowedLoopbackOrigins.has(parsed.origin)) return href;
+
+    let addresses;
+    try {
+      addresses = await Promise.race([
+        this.dnsLookup(parsed.hostname, { all: true, verbatim: true }),
+        new Promise((_, reject) => {
+          const timer = setTimeout(() => reject(new Error('dns timeout')), DNS_LOOKUP_TIMEOUT_MS);
+          if (timer.unref) timer.unref();
+        })
+      ]);
+    } catch {
+      return href; // unresolvable or slow resolver: let the browser report it
+    }
+
+    for (const entry of Array.isArray(addresses) ? addresses : []) {
+      const address = entry && entry.address ? String(entry.address) : '';
+      if (!address) continue;
+      const blocked = this._privateAddressBlock(address, parsed.origin, { resolvedFrom: parsed.hostname });
+      if (blocked) throw this._securityError(blocked);
+    }
+    return href;
   }
 
   async _getBrowserSession(sessionId) {
@@ -1779,7 +1896,7 @@ class SmartExecutor {
 
     switch (toolName) {
       case 'browser.navigate': {
-        const url = this._checkUrl(params.url);
+        const url = await this._checkUrlResolved(params.url);
         const waitUntil = ['load', 'domcontentloaded', 'networkidle', 'commit'].includes(params.waitUntil)
           ? params.waitUntil
           : 'load';
@@ -1932,7 +2049,7 @@ class SmartExecutor {
             return { success: true, closed: closedUrl, tabsLeft: this._sessionPages(session).length };
           }
           case 'new': {
-            const url = params.url ? this._checkUrl(params.url) : '';
+            const url = params.url ? await this._checkUrlResolved(params.url) : '';
             const pages = this._sessionPages(session);
             const maxTabs = this._maxTabs();
 
@@ -2079,7 +2196,7 @@ class SmartExecutor {
 
       // Composite tools via Playwright
       case 'composite.search_and_click': {
-        if (params.url) await page.goto(this._checkUrl(params.url), { waitUntil: 'load', timeout });
+        if (params.url) await page.goto(await this._checkUrlResolved(params.url), { waitUntil: 'load', timeout });
         let navigated = false;
         if (params.searchText) {
           const target = page.getByText(String(params.searchText), { exact: params.exact === true }).first();
@@ -2108,7 +2225,7 @@ class SmartExecutor {
       }
 
       case 'composite.fill_form': {
-        if (params.url) await page.goto(this._checkUrl(params.url), { waitUntil: 'load', timeout });
+        if (params.url) await page.goto(await this._checkUrlResolved(params.url), { waitUntil: 'load', timeout });
         if (!Array.isArray(params.fields) || params.fields.length === 0) {
           throw new Error('fields must be a non-empty array of { selector, value }');
         }
@@ -2155,7 +2272,7 @@ class SmartExecutor {
         if (!params.selectors || typeof params.selectors !== 'object') {
           throw new Error('selectors must be an object like { "title": "h1" }');
         }
-        if (params.url) await page.goto(this._checkUrl(params.url), { waitUntil: 'load', timeout });
+        if (params.url) await page.goto(await this._checkUrlResolved(params.url), { waitUntil: 'load', timeout });
         if (params.waitFor) await page.waitForSelector(params.waitFor, { timeout });
 
         const scrapePage = async () => {
@@ -2206,7 +2323,7 @@ class SmartExecutor {
       }
 
       case 'composite.login': {
-        await page.goto(this._checkUrl(params.url), { waitUntil: 'load', timeout });
+        await page.goto(await this._checkUrlResolved(params.url), { waitUntil: 'load', timeout });
         let step = 'username';
         try {
           await page.fill(params.usernameSelector || 'input[type="email"], input[name="username"], input[name="email"]', String(params.username ?? ''), { timeout: 10000 });
@@ -2392,7 +2509,7 @@ Execute and return the result as JSON.`;
 
     let deleteApproved = false;
     if (this.userConfig.confirmDeletes !== false && this._isDeleteCommand(fullCommand)) {
-      const approved = await this._confirmDelete({ command: fullCommand, cwd, agent: context.agent || null, taskId: context.taskId || null });
+      const approved = await this._confirmDelete({ command: fullCommand, cwd, agent: context.agent || null, taskId: context.taskId || null, sessionId: context.sessionId || null });
       if (!approved) {
         throw this._securityError(
           'The user did NOT approve this delete, so it was not run. Do not retry it or try another way to ' +
@@ -4236,6 +4353,40 @@ Provide a concise summary (max 500 tokens):`;
     if (now) return drop();
     this._userBrowserLinger = setTimeout(() => { drop().catch(() => {}); }, USER_BROWSER_LINGER_MS);
     if (this._userBrowserLinger.unref) this._userBrowserLinger.unref();
+  }
+
+  /**
+   * Allow one loopback origin that Danavam started itself.
+   *
+   * Browser QA launches the user's own project on a free loopback port and
+   * then has to open it, but the SSRF guard blocks private addresses - so
+   * without this the guard refused the very server Danavam had just started.
+   * Only the exact origin is allowed, and only until clearLoopbackOrigins
+   * runs, so a model still cannot reach a loopback service it merely guessed.
+   *
+   * Returns the origin that was allowed, or null when the URL is not a
+   * loopback http(s) URL (in which case nothing is allowed).
+   */
+  allowLoopbackOrigin(url) {
+    let parsed;
+    try {
+      parsed = new URL(String(url));
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname;
+    if (host !== 'localhost' && host !== '127.0.0.1' && host !== '::1' && host !== '[::1]') return null;
+    this.allowedLoopbackOrigins.add(parsed.origin);
+    return parsed.origin;
+  }
+
+  /**
+   * Forget every self-started loopback origin. Called when the run that
+   * needed them is over, so the allowance never outlives the server.
+   */
+  clearLoopbackOrigins() {
+    this.allowedLoopbackOrigins.clear();
   }
 
   /**

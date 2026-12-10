@@ -1,6 +1,6 @@
 # Danavam 🔥
 
-[![version](https://img.shields.io/badge/version-1.0.0-blue?style=for-the-badge)](https://github.com/hemant-rao/danavam/releases)
+[![version](https://img.shields.io/badge/version-1.2.0-blue?style=for-the-badge)](https://github.com/hemant-rao/danavam/releases)
 [![GitHub stars](https://img.shields.io/github/stars/hemant-rao/danavam?style=for-the-badge&logo=github&color=444)](https://github.com/hemant-rao/danavam)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](./LICENSE)
 [![node >= 22.13](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen?style=for-the-badge&logo=node.js)](https://nodejs.org)
@@ -77,7 +77,7 @@ npm install -g github:hemant-rao/danavam
 npm install -g danavam
 ```
 
-Both commands install the same `1.0.0` build.
+Both commands install the same `1.2.0` build.
 
 **2. Set up** (once — one command does everything):
 
@@ -90,7 +90,7 @@ It asks for your provider and API key. NVIDIA NIM, Groq, Google AI Studio, and C
 1. checks your system,
 2. verifies the key with the provider,
 3. downloads the browser engine (Chromium) for browser automation,
-4. configures Claude Code's **Danavam mode** and starts the local proxy,
+4. configures Claude Code's **Danavam mode** (`claude danavam`) and starts the local proxy — plain `claude` stays untouched,
 5. offers to start the proxy automatically at login (optional),
 6. runs a live self-test of every feature.
 
@@ -149,7 +149,7 @@ After that, pick the section you need from [Contents](#contents). You do not hav
 
 | I want to… | Go to |
 |---|---|
-| Understand what Danavam can do | [What's in 1.0.0](#whats-in-100) |
+| Understand what Danavam can do | [What's in 1.2.0](#whats-in-120) |
 | Give the AI one task | [Ask the AI to do things](#ask-the-ai-to-do-things-danavam-ask) |
 | Work interactively | [Work interactively](#work-interactively-danavam-chat) |
 | Use Claude Code with a free model | [Claude Code modes](#claude-code-normal-mode-vs-danavam-mode) |
@@ -162,9 +162,10 @@ After that, pick the section you need from [Contents](#contents). You do not hav
 
 ---
 
-## What's in 1.0.0
+## What's in 1.2.0
 
-This is the first public release. Everything below ships in it.
+Everything below ships in `1.2.0`. [CHANGELOG.md](./CHANGELOG.md) lists what changed
+since `1.1.0`, including four security fixes.
 
 | Area | What you get |
 |---|---|
@@ -179,9 +180,10 @@ This is the first public release. Everything below ships in it.
 | **Autonomous tasks** | 12 agents discover, plan, implement, validate, browser-test, review and report. |
 | **Approvals** | Deletes, pushes, publishes, deploys, database resets, credential writes and payments ask first. |
 | **Command Center** | Local dashboard for tasks, approvals and schedules. |
+| **Jarvis Studio** | Voice + chat assistant with the same free models and real tools, live tool cards with duration, copy buttons and arguments that survive a reload, a 7-day usage trend, approvals, a workspace-widening confirmation, memory and wake-word listening. |
 | **Schedules** | Cron, interval, file-watch, git and webhook triggers. |
 | **Learning** | `danavam improve` turns real use into lessons. |
-| **Safety** | Loopback-only proxy, token, file sandbox, command guard, two-step deletes and no telemetry. |
+| **Safety** | Loopback-only proxy, token, file sandbox, command guard, two-step deletes, an SSRF guard that resolves names before opening them, and no telemetry. |
 
 ---
 
@@ -193,7 +195,7 @@ This is the first public release. Everything below ships in it.
 - [Your first 10 minutes](#your-first-10-minutes)
 - [Words you will see](#words-you-will-see)
 - [Choose your path](#choose-your-path)
-- [What's in 1.0.0](#whats-in-100)
+- [What's in 1.2.0](#whats-in-120)
 - [Everyday use](#everyday-use)
   - [Ask the AI to do things](#ask-the-ai-to-do-things-danavam-ask)
   - [Work interactively](#work-interactively-danavam-chat)
@@ -209,6 +211,7 @@ This is the first public release. Everything below ships in it.
   - [Browser QA on its own](#browser-qa-on-its-own)
   - [Schedules](#schedules)
 - [Command reference](#command-reference)
+  - [Jarvis Studio: voice + chat + real tools](#jarvis-studio-voice--chat--real-tools)
 - [Browser and system control](#browser-and-system-control)
 - [Security](#security)
 - [Troubleshooting](#troubleshooting)
@@ -347,9 +350,20 @@ Danavam **never takes over** your normal `claude` command. The two modes live si
 | `claude danavam` | **Danavam mode** — Claude Code through Danavam (NVIDIA, Groq, OpenAI, OpenRouter…) |
 | `claude-danavam` | Same as `claude danavam`, for `cmd.exe` and shells without the PowerShell profile |
 | `danavam launch claude` | Same as `claude danavam`, in any terminal on any OS |
-| `danavam claude off` | Removes Danavam mode; `claude` is guaranteed normal again. Also clears a non-Claude model left in `~/.claude/settings.json` |
+| `danavam claude off` | Removes Danavam mode and stale redirects; open a new terminal, then confirm with `danavam claude status`. Also clears a non-Claude model left in `~/.claude/settings.json` |
 
 On Windows, setup adds a small `claude danavam` wrapper to your PowerShell profile — open a new PowerShell window once (or run `. $PROFILE.CurrentUserAllHosts`). On macOS/Linux use `danavam launch claude`.
+
+**Hard rule: plain `claude` must never call the Danavam proxy.** If it does, Claude Code can show a Claude model name while the request is answered by NVIDIA, Groq, OpenAI or OpenRouter. That is a configuration bug, not "normal Claude". Check it with:
+
+```bash
+danavam claude status     # must say: Normal (Anthropic): ACTIVE
+danavam doctor            # "Normal Claude env" must be clean
+```
+
+Danavam writes proxy variables **only** to `~/.danavam/claude-settings.json`, which is passed with `--settings` to `claude danavam`. It never writes `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` or a non-Claude `ANTHROPIC_MODEL` to `~/.claude/settings.json`, your PowerShell profile, or Windows user/machine environment variables.
+
+`danavam claude off` removes them from `~/.claude/settings.json` and the Windows **user** environment, and refreshes the wrapper so the current terminal also ignores stale values. Shell-profile lines and machine-scope variables are outside Danavam's control: `danavam claude status` and `danavam doctor` report them; remove profile lines by hand and machine-scope variables as an administrator.
 
 Danavam mode stores its settings in `~/.danavam/claude-settings.json` and its browser bridge in `~/.danavam/browser-mcp.json`; your `~/.claude/settings.json` is not modified. In Danavam mode, MCP tools load upfront (`ENABLE_TOOL_SEARCH=false`) so non-Claude models can call them, and the local `browse` and `danavam-browser` tools are pre-approved. `claude danavam` also gets Danavam's browser tools, so a live browser test opens a visible Chrome/Edge window without a separate activation step. With an Anthropic model, sessions keep Claude's own permission default (auto mode on new Claude Code versions). With other providers they start in `acceptEdits`.
 
@@ -367,22 +381,31 @@ Start a new `claude danavam` session after changing it. In PowerShell, open a ne
 <summary><b>Want normal Claude back?</b> (exact steps)</summary>
 
 1. Exit the session: `/exit` (or `Ctrl+C` twice).
-2. Run `danavam claude off`.
+2. Run `danavam claude off`. This removes:
+   - Danavam proxy variables from `~/.claude/settings.json`,
+   - stale `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` from the Windows user environment,
+   - a non-Claude model left in `~/.claude/settings.json`,
+   - and refreshes the `claude` wrapper.
 3. Open a **new terminal** and run `claude`.
-4. If Claude says your login expired: `claude auth login` (that is Claude's own login, not Danavam).
+4. Confirm: `danavam claude status` says `Normal (Anthropic): ACTIVE`, and `echo $env:ANTHROPIC_BASE_URL` prints nothing.
+5. If Claude says your login expired: `claude auth login` (that is Claude's own login, not Danavam).
 
-If `claude` *still* goes through Danavam, an old variable survives somewhere. Check, in order:
+If `claude` *still* goes through Danavam, an old variable survives somewhere outside Danavam's control. Check, in order:
 
 | Where | Check (PowerShell) | Fix |
 |---|---|---|
-| Claude settings | `(Get-Content "$HOME\.claude\settings.json" -Raw \| ConvertFrom-Json).env` | `danavam claude off` |
-| Current terminal | `$env:ANTHROPIC_BASE_URL` | `Remove-Item Env:ANTHROPIC_BASE_URL, Env:ANTHROPIC_AUTH_TOKEN, Env:ANTHROPIC_MODEL -ErrorAction SilentlyContinue` |
+| Current terminal | `$env:ANTHROPIC_BASE_URL` | `Remove-Item Env:ANTHROPIC_BASE_URL, Env:ANTHROPIC_AUTH_TOKEN, Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_MODEL -ErrorAction SilentlyContinue` |
 | Shell profile | `Select-String -Path $PROFILE.CurrentUserAllHosts -Pattern 'ANTHROPIC_\|8083'` | delete lines you added yourself (Danavam's own block is safe) |
-| User env vars | `[Environment]::GetEnvironmentVariable('ANTHROPIC_BASE_URL','User')` | `[Environment]::SetEnvironmentVariable('ANTHROPIC_BASE_URL',$null,'User')` |
+| User env vars | `danavam claude status` | `danavam claude off` (automatic) |
+| Machine env vars | `danavam claude status` | remove them as administrator, then open a new terminal |
 
-macOS/Linux: `unset ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_MODEL` and check `~/.bashrc` / `~/.zshrc`. Then close all terminals.
+macOS/Linux: `unset ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_MODEL` and check `~/.bashrc` / `~/.zshrc`. Then close all terminals.
 
 Inside a session, `/status` shows the API endpoint: `127.0.0.1:8083` means Danavam mode. `/model` only switches models *within* a mode.
+
+**Do not "fix" this by setting `ANTHROPIC_MODEL=claude-opus-5`.** That only changes the name Claude Code displays. If `ANTHROPIC_BASE_URL` still points at `127.0.0.1:8083`, the request still goes to NVIDIA/Groq/OpenAI. Remove the base URL and token instead (step 2 above).
+
+`danavam claude off` keeps a real Claude model such as `ANTHROPIC_MODEL=claude-opus-5`; that is a model choice, not a redirect. Remove it yourself only if you want Claude Code's own default model.
 </details>
 
 ### Change provider or model
@@ -923,7 +946,8 @@ Every command has examples: run `danavam <command> --help`.
 | Command | What it does |
 |---|---|
 | `danavam claude <provider> [-m model]` | Configure Claude Code's Danavam mode |
-| `danavam claude off` | Back to normal Claude |
+| `danavam claude status` | Show whether plain `claude` is clean or redirected |
+| `danavam claude off` | Back to normal Claude; removes stale proxy variables from settings and the Windows user environment |
 | `danavam aider\|cursor\|continue <provider>` | Configure another tool |
 | `danavam configure` | Guided configuration for one tool |
 | `danavam launch <claude\|aider>` | Start a tool with Danavam's settings |
@@ -982,6 +1006,113 @@ Every command has examples: run `danavam <command> --help`.
 | `danavam center` | Local Command Center dashboard |
 | `danavam schedule add\|list\|enable\|disable\|remove\|run\|daemon` | Scheduled and triggered tasks (created disabled) |
 
+### Jarvis Studio: voice + chat + real tools
+
+| Command | What it does |
+|---|---|
+| `danavam jarvis studio [--port 8084] [--no-open] [--workdir <path>] [--turns <n>] [--approval-timeout <ms>]` | Start the voice + chat assistant. It does not need OpenJarvis or the Danavam proxy. An invalid `--port` is refused instead of silently falling back to 8084. |
+
+`danavam jarvis studio` opens a local page where you can type or speak to Jarvis and hear the answer. It uses the same engine as the rest of Danavam:
+
+- **Free models first.** The normal free-model waterfall picks the model. If one is rate-limited, Danavam moves to the next and shows a small note in the chat.
+- **Real tools, not pretend tools.** Jarvis builds a real `SmartExecutor` on first use and calls the same 26 guarded `system.*`, `browser.*` and `composite.*` tools, plus `jarvis.memory`, so it can read and write files, run commands, drive a visible browser and do multi-step research. Each call appears as a live card with its arguments and output. A failed tool is reported back to the model instead of stopping the turn. The **Danavam tools** panel also shows what can run here: browser and composite rows are greyed out with the reason in their tooltip when Playwright or its browser is missing, instead of failing only when called. The tool card keeps a small redacted copy of the arguments (up to 2,000 characters), so a conversation reopened after a restart still shows the Arguments pane and its **Copy arguments** button; secrets are masked before the copy is saved.
+- **Approvals stay on.** Risky commands, pushes, publishes, deploys and deletes raise an approval card with **Allow once**, **Always allow `<tool>`**, **Allow everything** and **Deny**.
+  - Each card shows **Expires in `m:ss`** and counts down, so an unanswered request is visible instead of silently blocking the turn. When time runs out the action is refused, the card says time is up, and the decision is recorded as a `timeout`. The limit comes from `--approval-timeout <ms>` and defaults to 30 minutes.
+  - **Allow once** approves just that call.
+  - **Always allow `<tool>`** stops asking for that one tool in that one conversation. Every other tool still asks. The choice is saved on the conversation (`autoApproveTools`), survives a restart, is listed in **Settings → Tools allowed without asking**, and can be taken back there with one button (which writes its own audit line). Each automatic yes is still recorded with `decidedBy: "auto-approve"` and a note naming the tool.
+  - **Allow everything** turns on the explicit full auto-approve flag for the conversation: normal actions then run without asking, every automatic yes is written to `~/.danavam/jarvis/audit.jsonl` with `decidedBy: "auto-approve"`, and the chat shows a note saying so.
+  - The safety floor does not change: deletes still ask twice (two cards, 1 of 2 and 2 of 2) even with auto-approve on, and **neither** "always" button is offered or honoured for them; system-destroying commands (disk format, `rm -rf /`, shutdown, registry wipes) are always blocked; file tools stay inside the workspace folder and commands start there.
+  - The **Approval log** panel in the sidebar shows the newest 200 decisions — time, tool, summary, approved/denied and who decided — so automatic approvals are visible, not hidden. A **Load more** button pages through the rest of the log 200 at a time and says how many decisions are left, so a long history is not cut off at the first page. It has radio-button filters for **approved/denied** and **auto-approved/manual** (both really filter), says **Showing X of Y decisions** where X is the rows on screen and Y is how many decisions match the filters, and the sidebar badge keeps the whole-log count even while a filter is on. The badge is refreshed by every approval or auto-approval, and when the per-tool allow list is cleared or a workspace widening is confirmed, so it stays accurate while the log panel is closed. While the panel is closed that refresh asks for one row instead of the whole page, so a busy turn updates the badge without downloading the log. It can export every decision matching the current filters as **JSON** or **CSV**, paging through the whole log rather than only the rows on screen. In the CSV, a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'` so a spreadsheet shows it as text instead of running it as a formula. The log file is capped: once `audit.jsonl` passes 2 MB the oldest decisions are dropped so it never grows without bound.
+- **Every tool card says why it ran.** A finished card carries a small badge — `you approved`, `tool allowed`, `allow all`, `auto-approved`, `denied`, `timed out` or `cancelled` — and a card with no badge needed no approval at all. The badge is saved with the conversation, so a reopened chat still explains why each call was allowed.
+- **Voice.** The microphone button uses the browser's speech recognition (Chrome or Edge). Replies can be spoken with a selected system voice, speed and language. Hands-free mode pauses the microphone while Jarvis answers, waits until the spoken reply finishes, then listens again. The wake word makes Jarvis send only speech that starts with “Jarvis …” or “Danavam …”.
+- **Memory and sessions.** Conversations and personal facts stay in `~/.danavam/jarvis/` (`sessions/`, `memory.json`, `audit.jsonl`). Say “remember that …” or use the Memory panel. Saved conversations reopen after a restart, and a message sent to a saved conversation continues it instead of quietly starting a new one. The sidebar and Usage panel read a small `sessions/index.json` summary cache instead of parsing every conversation on each request; it is rewritten when a conversation is saved and rebuilt from the folder when a file changes, a conversation is deleted or the cache is missing or corrupt. The final answer is revealed word by word; the whole reveal is capped at about a second, so a long answer is never padded. A saved conversation can be renamed from the sidebar (double-click) without opening it first.
+- **Usage, over a week or a month.** The Usage panel shows today's tokens, turns and tool calls, all-time totals, the number of conversations, and a bar list of recent days. The **7d / 30d** toggle switches the range; both come from the same per-day ledger each conversation already keeps (60 days), so no new storage format is involved. `GET /jarvis/usage?days=30` serves it; `days` is clamped to 1–60. Today's numbers come from that ledger, so reopening an older conversation does not inflate them.
+- **A context meter and manual compaction.** The small meter next to the composer shows how much of the model's window the conversation is using, measured on each turn. Click it to compact the conversation now: old tool results are shortened and the oldest steps are dropped with the same `fitContext` the turn loop uses, and the chat you can read is left untouched. `POST /jarvis/compact` does the same; it refuses with `409` while a turn is running.
+- **Text attachments as chips.** The paperclip puts each file beside the composer as a removable chip instead of pasting its text into the box, and `POST /jarvis/chat` carries them as a structured `attachments: [{ name, text }]` list. Up to 6 files, 24,000 characters per file and 32,000 characters per message (typed text plus attachments) — all three served by `GET /jarvis/status` and enforced again by the server. A file over the per-file limit offers to attach its first part, clearly marked as a beginning so Jarvis reads the rest from disk rather than treating it as whole. The transcript keeps only each file's name and size, so a reopened conversation does not replay a whole file into the chat. A refused send gives the draft and the chips back.
+- **A reload no longer loses a running turn.** Each turn's events are also kept in a small in-memory replay buffer (last 400 events). If the page reloads or the stream drops, the service holds the turn for a grace period (2 minutes by default) and the reopened page rejoins it through `GET /jarvis/events?id=<session>&since=<seq>`: the answer, the tool cards and any waiting approval come back. If nobody rejoins inside the grace period the service stops the turn itself, and pressing **Stop** still stops it immediately.
+- **Local only.** The studio binds to `127.0.0.1`, refuses non-loopback `Host` headers and cross-site requests, and sends nothing anywhere except your model provider.
+
+The **Workspace folder** setting limits file and command tools to one folder. The default is the folder where you start the studio. A folder outside that default asks for confirmation once (when you change the field or start a new conversation); accepting the change writes a `workspace` line to `~/.danavam/jarvis/audit.jsonl` with `decidedBy: "ui"`, and declining keeps the default. Conversations that already use a wider folder reopen without asking again. While a conversation is using a folder outside the default, a **Wide: `<folder>`** chip stays in the header (the full path is in its tooltip, and clicking it opens the setting), so the wider reach is visible between confirmations rather than only in the Approval log. The API enforces the same rule: `POST /jarvis/session` and `POST /jarvis/chat` return `428` with `code: "workspace_widening"` and the resolved `workingDir` unless the request also sends `allowWidening: true`. Choose a wider folder (for example `C:\`) only when you really want full system reach; approvals still apply.
+
+Local HTTP API (loopback only; every state-changing request must send `Content-Type: application/json` and pass the same-origin check). `GET /jarvis/events` re-attaches a running turn, so it counts as state-changing and is same-origin too; every other `GET` only reads and stays open to the CLI:
+
+| Route | What it does |
+|---|---|
+| `GET /health` | Liveness. |
+| `GET /jarvis/status` | Version, default workspace, tool count, model list, approval timeout, limits (`messageChars`, `attachmentChars`, `attachments`, `usageDays`) and reconnect settings. |
+| `GET /jarvis/models` | The free-first model list, with provider name, label, free flag, tool support and context window. |
+| `GET /jarvis/tools` | Every tool Jarvis can call, with its category, risk and availability (plus the reason an unavailable tool cannot run). |
+| `GET /jarvis/sessions` | Recent conversations, newest first, from the `sessions/index.json` summary cache. |
+| `GET /jarvis/session?id=` · `POST /jarvis/session` · `PATCH /jarvis/session` · `DELETE /jarvis/session?id=` | Read, create, rename (`{ id, title }`, 200 characters) and delete one conversation. |
+| `POST /jarvis/chat` | Run one turn and stream SSE events. Body: `sessionId`, `text`, optional `attachments`, `workingDir`, `autoApprove`, `model`, `allowWidening`. |
+| `GET /jarvis/events?id=&since=` | Replay a running turn's buffered events after a page reload, and re-attach to it. Same-origin only. |
+| `POST /jarvis/stop` | Stop the running turn. |
+| `POST /jarvis/approve` | Answer an approval card. Body: `sessionId`, `id`, `approved`, and optionally `alwaysTool` (this tool, this conversation) or `always` (everything). |
+| `POST /jarvis/approvals/clear` | Forget the per-tool allow list for one conversation and audit it. |
+| `POST /jarvis/compact` | Compact one conversation's model history now. |
+| `GET /jarvis/usage?days=N` | Totals plus an N-day trend (1–60, default 7). |
+| `GET /jarvis/memory` · `POST /jarvis/memory` | Read facts, or run `add`, `list`, `forget`, `edit`, `search`, `export`, `import`, `forgetAll`. A refused action answers `400`. |
+| `GET /jarvis/audit?limit=&offset=&approved=&autoApproved=` | The newest approval decisions first (1–500 per page), the whole-log `total`, and `matched` (decisions passing the filters before the limit). `offset` pages through the filtered list, newest first. |
+
+Environment variables, honoured both by `danavam jarvis studio` and by running the server directly (`node lib/jarvis-studio-server.js`): `JARVIS_PORT` (default `8084`), `JARVIS_OPEN=0` (do not open a browser), `JARVIS_WORKDIR` (default workspace). The CLI flags take precedence: `--port`, `--no-open`, `--workdir`, `--turns` (1–25), `--approval-timeout` (ms, ≥1000) and `--host` (loopback names only — anything else is clamped back to `127.0.0.1`).
+
+On Windows, double-click `jarvis-start.bat`, or run `powershell -File jarvis-start.ps1`. Both start `danavam jarvis studio`.
+
+OpenJarvis actions (`init`, `ask`, `gui`, `digest`, …) still need OpenJarvis installed. Jarvis Studio does not.
+
+**OpenJarvis Integration (Local-First Personal AI)**
+
+| Command | What it does |
+|---|---|
+| `danavam jarvis init --preset <name>` | Initialize OpenJarvis with a preset (morning-digest-mac, morning-digest-linux, morning-digest-minimal, deep-research, code-assistant, scheduled-monitor, chat-simple) |
+| `danavam jarvis ask "<question>" [--agent <name>]` | Ask OpenJarvis a question (agents: orchestrator, operative, native_react, deep_research, code_assistant, simple, monitor_operative, native_openhands) |
+| `danavam jarvis chat [--agent <name>]` | Interactive chat with OpenJarvis |
+| `danavam jarvis gui [--port <n>]` | Start OpenJarvis web UI |
+| `danavam jarvis digest [--fresh]` | Run morning digest (email, calendar, health, news) |
+| `danavam jarvis doctor` | Check OpenJarvis installation and configuration |
+| `danavam jarvis agent list` | List available OpenJarvis agents |
+| `danavam jarvis skill install <name> [--source hermes|openclaw]` | Install a skill from Hermes (~150) or OpenClaw (~13,700) |
+| `danavam jarvis skill sync <source> [--category <name>]` | Sync skills from a source |
+| `danavam jarvis skill optimize [--policy dspy|gepa|ace]` | Optimize skills from trace history |
+| `danavam jarvis connect <service>` | Connect to external services (gdrive, github, slack, etc.) |
+| `danavam jarvis start|stop|status` | Manage OpenJarvis daemon |
+| `danavam jarvis config [get|set]` | View or set OpenJarvis configuration |
+| `danavam jarvis eval` | Run evaluations |
+| `danavam jarvis bench` | Run benchmarks |
+| `danavam jarvis model list` | List available models |
+| `danavam jarvis serve [--port <n>]` | Start OpenJarvis API server |
+| `danavam research "<query>"` | **Deep research** with multi-hop reasoning and citations |
+| `danavam code-assistant "<task>"` | **Code assistant** with execution, file I/O, shell access |
+| `danavam morning-digest [--fresh]` | **Morning briefing** from email, calendar, health, news |
+
+OpenJarvis adds local-first personal AI to Danavam:
+- **8 built-in agents** for different tasks (orchestrator, operative, native_react, deep_research, code_assistant, simple, monitor_operative, native_openhands)
+- **Skills system** with 150+ from Hermes Agent and 13,700+ from OpenClaw
+- **Persistent memory** and learning loop that improves from your usage
+- **Local model support** via Ollama, vLLM, MLX, Apple Foundation Models
+- **Morning digest** with TTS audio from email, calendar, health, news
+- **Deep research** with multi-hop web and local document search
+- **Code assistant** with code execution, file operations, and shell access
+- **Scheduled/monitoring agents** with state persistence
+
+Install OpenJarvis first:
+```bash
+# macOS/Linux/WSL2
+curl -fsSL https://open-jarvis.github.io/OpenJarvis/install.sh | bash
+
+# Windows
+irm https://open-jarvis.github.io/OpenJarvis/install.ps1 | iex
+```
+
+Then use it through Danavam:
+```bash
+danavam jarvis init --preset chat-simple --force
+danavam jarvis ask "What's the weather in Tokyo?" --agent orchestrator
+danavam research "Compare Redis vs PostgreSQL for caching"
+danavam code-assistant "Create a REST API with Express and TypeScript"
+danavam morning-digest --fresh
+```
+
 **Removing Danavam**
 
 | Command | What it does |
@@ -1030,15 +1161,17 @@ Danavam is built to be safe by default. Nothing needs to be configured.
 
 | Protection | What it means |
 |---|---|
-| **Loopback only** | The proxy listens on `127.0.0.1:8083`; other computers can't reach it |
+| **Loopback only** | The proxy listens on `127.0.0.1:8083`; other computers can't reach it. `DANAVAM_BIND_HOST` can widen that, but then `DANAVAM_PROXY_TOKEN` is required and the proxy refuses to start without one |
 | **Token required** | Proxies started by Danavam require a random 48-character token (`~/.danavam/proxy-token`, owner-only). Danavam mode and `danavam ask` use it automatically |
 | **Web pages blocked** | Browser `Origin` requests are rejected (no CSRF from websites); `Host` is checked (no DNS rebinding) |
 | **File sandbox** | File tools and command working directories stay inside the working folder. `../`, absolute paths and symlink/junction escapes are rejected |
 | **Two confirmations before any delete** | Before the AI runs any command that deletes (`del`, `rm`, `rd`, `Remove-Item`, `git clean`, `rmtree`, `reg delete`…), a red **"Danavam wants to DELETE"** window shows the exact command and folder; it runs only if you click the red button in **both** steps. Enter/Esc = Cancel; no answer in 2 minutes, or no desktop, = Cancel. CLI deletes (`keys delete`, `team delete`, `profile --delete`, `uninstall --purge`) ask twice behind a red alert too (`--yes` for scripts) |
 | **Command guard** | Catastrophic commands are always blocked, even with an allow-all list and even when wrapped in `cmd /c "…"`, `powershell -Command`, `bash -c`, escaped (`d^el`) or base64-encoded: recursive deletes of a drive, top-level folder or user profile, `diskpart`/`format`/`bcdedit`, deleting backups or registry hives, shutdown/restart. It is a safety net, not a sandbox: for untrusted use set an `allowedCommands` allow-list |
 | **Safe URLs** | The browser opens only `http`, `https`, `about` and `data` URLs — never `file://`, `chrome://` or `javascript:` |
+| **SSRF guard** | The browser tools refuse private, loopback and link-local addresses — every numeric form, and names that *resolve* there (`localtest.me`, `127.0.0.1.nip.io`, a cloud metadata alias), so a page cannot talk the AI into reading an internal service. Only a loopback server Danavam started itself is allowed, and only that exact origin. `DANAVAM_ALLOW_LOCALHOST=true` for local development, `DANAVAM_SSRF_GUARD=off` to disable |
 | **No shell injection** | Prompts delegated to Claude Code go over stdin, never through a shell command line |
 | **Keys** | Stored only on your machine with owner-only permissions; masked in output; never in backups or logs; passwords are never returned by `composite.login` |
+| **Normal Claude isolation** | Danavam mode never writes proxy variables to `~/.claude/settings.json`, the PowerShell profile, or Windows user/machine environment variables. `danavam claude off` removes stale ones, and `danavam claude status` / `danavam doctor` detect a hidden redirect |
 | **Opt-in autostart** | Nothing starts at login unless you say yes (`danavam autostart enable`) |
 | **Rate limit** | 600 requests/minute per client by default |
 | **No telemetry** | No analytics, no cloud sync; requests go only to the provider you chose |
@@ -1068,7 +1201,7 @@ Start with **`danavam doctor`** — it detects most problems and prints the fix.
 | A browser tool says it needs Full access | Click, type, select and page `eval` are off in Safe mode. Tick **Full access** in the chat header (or start the chat with Full access) when you trust the folder and the page |
 | First browser start takes ~1 minute (Windows) | Antivirus scans the browser on its first launch after install/update; later starts take ~1 s |
 | "Path is outside the working directory" | Expected: the AI may only touch files in its folder. Run from that folder or use `danavam ask -d <folder>` |
-| `claude` uses NVIDIA, want normal Claude | Set `ANTHROPIC_MODEL=claude-opus-5` (permanent: add to PowerShell `$PROFILE`), new terminal, `claude` — [details in FAQ](#faq) |
+| `claude` shows a Claude model but uses NVIDIA/Groq/OpenAI | `danavam claude off`, open a **new terminal**, run `claude`; confirm with `danavam claude status`. Do **not** set `ANTHROPIC_MODEL` — it hides the redirect instead of removing it. [Details](#claude-code-normal-mode-vs-danavam-mode) |
 | `claude` says OAuth expired / weekly limit | That's normal Claude's own login/plan, not Danavam. `claude auth login`, or use `claude danavam` meanwhile. The Chat tab's Claude login also shows Claude's reset time; free Danavam settings still work |
 | Google Drive / Claude Docs missing in Danavam mode | Expected — claude.ai connectors need normal `claude` |
 | Site shows a captcha / bot check | The site's own protection; Danavam never bypasses captchas |
@@ -1291,10 +1424,13 @@ danavam import ~/danavam-backup.json
 | `DANAVAM_EXPERIENCE` | `1` | `0` disables the local experience journal and its learned hints |
 | `DANAVAM_UPSTREAM_TIMEOUT_MS` | `600000` | Provider request timeout |
 | `DANAVAM_PROXY_TOKEN` | generated | Use your own token |
-| `DANAVAM_BIND_HOST` | `127.0.0.1` | Interface to bind (keep loopback unless you know why) |
+| `DANAVAM_BIND_HOST` | `127.0.0.1` | Interface to bind. Anything other than loopback **requires `DANAVAM_PROXY_TOKEN`**; without it the proxy refuses to start, because reaching the proxy means reaching the shell and browser tools |
 | `DANAVAM_ALLOW_ORIGINS` | none | Browser origins allowed to call the proxy |
 | `DANAVAM_ALLOWED_HOSTS` | localhost | Extra `Host` names (reverse proxies, containers) |
 | `DANAVAM_RATE_LIMIT` | `600` | Requests per minute per client |
+| `DANAVAM_SSRF_GUARD` | `on` | `off` lets the browser tools open private and loopback addresses |
+| `DANAVAM_ALLOW_LOCALHOST` | `false` | `true` lets the browser tools open this machine (`localhost`, `127.0.0.1`, `::1`), including names that resolve there |
+| `DANAVAM_PROXY_URL` | `http://127.0.0.1:8083` | Proxy URL the OpenJarvis bridge uses (`lib/openjarvis_patch.py`) |
 | `DANAVAM_CONFIG_PATH` | `~/.danavam/executor-config.json` | Alternate executor config |
 | `DANAVAM_SKIP_LAUNCHER` | — | `1` = don't edit the PowerShell profile |
 | `DANAVAM_DEBUG` | — | `1` = print full error stacks |
@@ -1348,31 +1484,30 @@ Installer scripts (install Node.js if needed, then `danavam setup`): `scripts/in
 
 **How do I run normal Claude Code (with my Anthropic subscription) after installing Danavam?**
 
-After `danavam setup`, your `claude` command may be configured to use Danavam's proxy. To run normal Claude Code with your Anthropic subscription:
+Run this once:
 
-1. **Quick fix (per session):**
-   ```bash
-   $env:ANTHROPIC_MODEL = "claude-opus-5"
-   claude
-   ```
+```bash
+danavam claude off
+```
 
-2. **Permanent fix (PowerShell):**
-   ```powershell
-   # Add to your PowerShell profile ($PROFILE)
-   $env:ANTHROPIC_MODEL = "claude-opus-5"
-   $env:CLAUDE_MODEL = "claude-opus-5"
-   ```
-   Then restart your terminal.
+Then **open a new terminal** and run `claude`. That is normal Claude Code with your own Anthropic login.
 
-3. **Switch back to Danavam mode:**
-   ```bash
-   # Option A: Use the wrapper (sets all proxy env vars automatically)
-   claude-danavam "your prompt"
+`danavam claude off` removes every Danavam-owned redirect:
 
-   # Option B: Use the explicit command
-   danavam claude nvidia    # or groq, openai, etc.
-   claude danavam           # runs through proxy
-   ```
+- proxy variables from `~/.claude/settings.json`,
+- stale `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` from the Windows user environment,
+- a non-Claude model left in `~/.claude/settings.json`.
+
+Verify with `danavam claude status` (must say `Normal (Anthropic): ACTIVE`) or `danavam doctor` (the `Normal Claude env` check must be clean).
+
+**Do not use `ANTHROPIC_MODEL=claude-opus-5` as a fix.** It changes only the model name Claude Code shows. If `ANTHROPIC_BASE_URL` still points at `127.0.0.1:8083`, the request still goes to NVIDIA/Groq/OpenAI behind a Claude-looking UI. This was the cause of a real production bug: a persisted Windows user variable redirected every plain `claude` to Danavam's proxy.
+
+To use Danavam again later:
+
+```bash
+danavam claude nvidia    # or groq, openai, etc.
+claude danavam           # explicit Danavam mode
+```
 
 **Do I have to set up again after a reboot?** No. Settings are saved. The proxy restarts at login if you enabled autostart; otherwise `danavam ask` and `claude danavam` start it automatically when needed (or run `danavam proxy start` manually).
 
@@ -1429,15 +1564,28 @@ npm install
 npm test                 # unit + integration tests
 npm run selftest         # live test on this machine
 npm audit --omit=dev
+npm run test:slow        # browser QA, slow attach, integration, orchestrator
 npm pack --dry-run       # list the files that will ship
 
 # Install this checkout exactly as npm will install it
-npm pack                 # builds danavam-1.0.0.tgz
-npm install -g ./danavam-1.0.0.tgz
-danavam --version        # must print 1.0.0
+npm pack                 # builds danavam-1.2.0.tgz
+npm install -g ./danavam-1.2.0.tgz
+danavam --version        # must print 1.2.0
 ```
 
+`npm test` does **not** cover everything: `test/browser-qa.test.js` and
+`test/attach-slow.test.js` register no tests unless `DANAVAM_SLOW_TESTS=1`, so a
+run that says "0 skipped" has still not exercised browser QA. Run
+`npm run test:slow` before a release.
+
 `prepublishOnly` reruns the tests and the production audit. CI runs the full suite, `npm audit --omit=dev` and `npm pack --dry-run` on Node 22 and 24 for Linux, macOS and Windows (`.github/workflows/ci.yml`). See [PUBLISHING.md](./PUBLISHING.md) and [CHANGELOG.md](./CHANGELOG.md).
+
+The `files` list in `package.json` ends with `"!**/__pycache__/**"` and
+`"!**/*.pyc"`. The OpenJarvis helpers in `lib/` are Python, so running them
+leaves bytecode next to them; `.gitignore` cannot keep that out of the
+package, because npm's `files` whitelist overrides the ignore files for the
+folders it names. Keep both negations, and check `npm pack --dry-run` for
+`__pycache__` before publishing.
 
 For AI agents and new developers, start with [AGENTS.md](./AGENTS.md) and [docs/AI-READING-MAP.md](./docs/AI-READING-MAP.md). They explain the code map, the flows and the shortest reading path. Both files ship with the npm package, so an AI assistant installed next to Danavam can read them.
 

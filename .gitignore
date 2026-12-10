@@ -16,3 +16,22 @@ test-results/
 coverage/
 *.log
 *.lock
+
+# Python bytecode from the OpenJarvis bridge helpers (never published)
+__pycache__/
+*.pyc
+
+# Marketing-video production scratch: 16 MB of generated narration and the
+# one-off probe scripts used while wiring the OpenJarvis bridge. The guides
+# (VIDEO_*.md, video_script.md) are kept; the artefacts are not.
+video_audio/
+generate_audio.py
+generate_fallback_audio.py
+retry_audio.py
+patch_cloud.py
+test_ask.py
+test_can_serve.py
+test_client.py
+test_client2.py
+test_discovery.py
+test_env*.js

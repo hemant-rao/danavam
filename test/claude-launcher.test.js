@@ -42,6 +42,19 @@ describe('claude danavam launcher', () => {
     assert.match(block, /Remove-Item|previousBrowserMode/);
   });
 
+  it('keeps normal claude clean and makes Danavam mode authoritative', () => {
+    const block = launcher.buildLauncherBlock({ browserPrompt: browserTools.CHAT_BROWSER_PROMPT });
+    // The normal branch detects the local proxy and ignores stale variables.
+    assert.match(block, /ignored stale proxy variables for normal claude/);
+    assert.match(block, /danavamProxyPattern/);
+    assert.match(block, /danavamProxyToken/);
+    assert.match(block, /ANTHROPIC_BASE_URL/);
+    // Danavam mode clears ambient ANTHROPIC_* and restores it afterwards.
+    assert.match(block, /savedAnthropic/);
+    assert.match(block, /GetEnvironmentVariable\(\$name, 'Process'\)/);
+    assert.match(block, /Set-Item \('Env:' \+ \$name\)/);
+  });
+
   it('quotes the prompt safely for PowerShell', () => {
     const block = launcher.buildLauncherBlock({ browserPrompt: "Danavam's browser is ready." });
     assert.match(block, /'Danavam''s browser is ready\.'/);

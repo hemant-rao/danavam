@@ -31,6 +31,13 @@ app.disable('x-powered-by');
 const PORT = parseInt(process.env.PORT || '8083', 10);
 const HOST = process.env.DANAVAM_BIND_HOST || '127.0.0.1';
 
+// The proxy runs the shell and browser tools, so reaching it is as good as
+// reaching the machine. The default bind address is loopback. `DANAVAM_BIND_HOST`
+// can widen that - for a container or a VM - but then the shared secret is not
+// optional: without it anyone who can route to the port gets the tools, and the
+// Host-header check does not help because an attacker chooses their own Host.
+const LOOPBACK_BIND_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]', '::ffff:127.0.0.1']);
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Local API hardening
 // ──────────────────────────────────────────────────────────────────────────────
@@ -55,9 +62,43 @@ const ALLOWED_ORIGINS = new Set(
 const PROXY_TOKEN = process.env.DANAVAM_PROXY_TOKEN || '';
 const AUTH_EXEMPT_PATHS = new Set(['/health']);
 
+/**
+ * Refuse to listen beyond this machine without the shared secret. Returns the
+ * reason to refuse with, or null when the bind address is safe to use. Kept as
+ * a function (not a check at import time) so requiring this module for a test
+ * or a tool never ends the process.
+ */
+function unsafeBindReason({ host = HOST, token = PROXY_TOKEN } = {}) {
+  const loopback = LOOPBACK_BIND_HOSTS.has(String(host).trim().toLowerCase());
+  if (loopback || token) return null;
+  return `DANAVAM_BIND_HOST=${host} asks the proxy to listen beyond this machine, but ` +
+    'DANAVAM_PROXY_TOKEN is not set. The proxy runs shell commands and a browser, so an ' +
+    'open port would hand those tools to anyone who can reach it. Either remove ' +
+    'DANAVAM_BIND_HOST (the default 127.0.0.1 needs no token), or set DANAVAM_PROXY_TOKEN ' +
+    'to a secret and send it as "Authorization: Bearer <secret>" with every request.';
+}
+
 // One active run per chat session. The control endpoint toggles these; the
 // run itself waits at safe points, so pausing never repeats a paid call.
 const runControls = new Map();
+
+/**
+ * Make a value safe to put in a response header.
+ *
+ * `x-danavam-model-replaced` echoed the model name straight from the request
+ * body, so a name holding a CR/LF turned an otherwise valid request into a
+ * 502: Node refuses the header (no response splitting, but no answer either)
+ * and the proxy log filled with ERR_INVALID_CHAR. Provider-supplied model
+ * names reach the same headers, so every dynamic header value goes through
+ * this: one line, printable ASCII, bounded length.
+ */
+function headerValue(value, max = 200) {
+  return String(value === undefined || value === null ? '' : value)
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[^\x20-\x7E]/g, '')
+    .trim()
+    .slice(0, max);
+}
 
 function safeEqual(a, b) {
   const left = Buffer.from(String(a));
@@ -200,6 +241,14 @@ const RETIRED_MODELS = new Map([
   ['google/gemma-2-27b-it', DEFAULT_MODELS.nvidia]
 ]);
 
+function readClaudeMode() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(os.homedir(), '.danavam', 'claude-mode.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 function resolveModel(providerId, requestedModel) {
   const fallback = DEFAULT_MODELS[providerId] || 'gpt-4o';
   const requested = typeof requestedModel === 'string' && requestedModel.trim()
@@ -212,13 +261,10 @@ function resolveModel(providerId, requestedModel) {
   // blocks tools. Map them to the model the user configured for this provider.
   let claudeAlias = null;
   if (providerId !== 'anthropic' && /^claude[-.]/i.test(requested)) {
-    try {
-      const modePath = path.join(os.homedir(), '.danavam', 'claude-mode.json');
-      const mode = JSON.parse(fs.readFileSync(modePath, 'utf8'));
-      if (mode.provider === providerId && typeof mode.model === 'string' && mode.model.trim()) {
-        claudeAlias = mode.model.trim();
-      }
-    } catch { /* fall back to the provider default */ }
+    const mode = readClaudeMode();
+    if (mode && mode.provider === providerId && typeof mode.model === 'string' && mode.model.trim()) {
+      claudeAlias = mode.model.trim();
+    }
     claudeAlias = claudeAlias || fallback;
   }
 
@@ -230,6 +276,23 @@ function resolveModel(providerId, requestedModel) {
     requested,
     replaced: Boolean(alias)
   };
+}
+
+// A Claude model name answered by another provider is normal inside Danavam
+// mode (Claude Code asks for internal Claude ids), but it is exactly what a
+// misconfigured normal `claude` looks like. Log it once per model so the
+// redirect is visible without flooding the proxy log.
+const warnedClaudeAliases = new Map();
+const CLAUDE_ALIAS_WARN_MS = 10 * 60 * 1000;
+
+function warnClaudeAlias(requestId, providerName, requested, resolvedModel) {
+  const now = Date.now();
+  const last = warnedClaudeAliases.get(requested) || 0;
+  if (now - last < CLAUDE_ALIAS_WARN_MS) return;
+  warnedClaudeAliases.set(requested, now);
+  console.log(`[${requestId}] WARNING: Claude model name "${requested}" is answered by ` +
+    `${providerName} as "${resolvedModel}". If you meant normal Claude, this request ` +
+    'must not use the Danavam proxy. Run `danavam claude status` and `danavam claude off`.');
 }
 
 // Load user config for smart executor
@@ -1828,9 +1891,13 @@ app.post('/v1/messages', async (req, res) => {
     if (resolved.replaced) {
       console.log(`[${requestId}] Model alias: ${resolved.requested} → ${resolved.model}`);
     }
-    res.setHeader('x-danavam-model', resolved.model);
+    res.setHeader('x-danavam-provider', headerValue(providerId));
+    res.setHeader('x-danavam-model', headerValue(resolved.model));
     if (resolved.replaced) {
-      res.setHeader('x-danavam-model-replaced', resolved.requested);
+      res.setHeader('x-danavam-model-replaced', headerValue(resolved.requested));
+    }
+    if (providerId !== 'anthropic' && /^claude[-.]/i.test(String(resolved.requested))) {
+      warnClaudeAlias(requestId, provider.name, resolved.requested, resolved.model);
     }
 
     // Automatic multi-agent debates. The prompt decides; a client can disable
@@ -1991,7 +2058,7 @@ app.post('/v1/messages', async (req, res) => {
         res.setHeader('Content-Type', 'text/event-stream');
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('Connection', 'keep-alive');
-        res.setHeader('x-danavam-model', resolved.model);
+        res.setHeader('x-danavam-model', headerValue(resolved.model));
         res.status(200);
         res.flushHeaders();
         onProgress = (event) => {
@@ -2042,7 +2109,7 @@ app.post('/v1/messages', async (req, res) => {
       });
 
       if (toolLog.length && !res.headersSent) {
-        res.setHeader('x-danavam-tools', toolLog.map(t => `${t.tool}:${t.ok ? 'ok' : 'error'}`).join(',').slice(0, 2000));
+        res.setHeader('x-danavam-tools', headerValue(toolLog.map(t => `${t.tool}:${t.ok ? 'ok' : 'error'}`).join(','), 2000));
       }
       if (heartbeat) clearInterval(heartbeat);
       if (liveProgress) {
@@ -2077,17 +2144,17 @@ app.post('/v1/messages', async (req, res) => {
       const finalContext = executor.getContextStatus();
       finalCompacted = loop.contextCompacted;
       if (!res.headersSent) {
-        res.setHeader('x-danavam-model', anthropicResponse.model);
-        res.setHeader('x-danavam-provider', loop.provider || providerId);
+        res.setHeader('x-danavam-model', headerValue(anthropicResponse.model));
+        res.setHeader('x-danavam-provider', headerValue(loop.provider || providerId));
         res.setHeader(
           'x-danavam-context',
           `${loop.contextCompacted ? 'compacted' : 'ok'}; ${finalContext.totalTokens}/${finalContext.maxTokens} tokens; ` +
           `${finalContext.usagePercent}%`
         );
         // C031: Additional headers for CLI --json output
-        res.setHeader('x-danavam-fallbacks', fallbacks.map(f => f.to).join(','));
+        res.setHeader('x-danavam-fallbacks', headerValue(fallbacks.map(f => f.to).join(','), 500));
         res.setHeader('x-danavam-compacted', loop.contextCompacted ? 'true' : 'false');
-        if (finalUsage) res.setHeader('x-danavam-usage', JSON.stringify(finalUsage));
+        if (finalUsage) res.setHeader('x-danavam-usage', headerValue(JSON.stringify(finalUsage), 500));
       }
 
       // A free limit crossed a warning band: show it in every client,
@@ -2214,8 +2281,8 @@ app.post('/v1/messages', async (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
-    res.setHeader('x-danavam-model', streamModel);
-    res.setHeader('x-danavam-provider', streamProviderId);
+    res.setHeader('x-danavam-model', headerValue(streamModel));
+    res.setHeader('x-danavam-provider', headerValue(streamProviderId));
     res.setHeader(
       'x-danavam-context',
       `${streamContext.compacted ? 'compacted' : 'ok'}; ` +
@@ -2223,7 +2290,7 @@ app.post('/v1/messages', async (req, res) => {
       `${streamContext.status.usagePercent}%`
     );
     // C031: Additional headers for CLI --json output
-    res.setHeader('x-danavam-fallbacks', fallbacks.map(f => f.to).join(','));
+    res.setHeader('x-danavam-fallbacks', headerValue(fallbacks.map(f => f.to).join(','), 500));
     res.setHeader('x-danavam-compacted', streamContext.compacted ? 'true' : 'false');
     res.flushHeaders();
 
@@ -2599,6 +2666,11 @@ app.get('/health', async (req, res) => {
     }
   }
   
+  const claudeMode = readClaudeMode();
+  const activeModel = claudeMode && claudeMode.provider === providerId && claudeMode.model
+    ? claudeMode.model
+    : DEFAULT_MODELS[providerId];
+
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
@@ -2606,6 +2678,8 @@ app.get('/health', async (req, res) => {
     pid: process.pid,
     version: require('../package.json').version,
     provider: providerId,
+    provider_name: provider ? provider.name : providerId,
+    active_model: activeModel || null,
     provider_configured: !!apiKey,
     port: PORT,
     tools_available: executor.getFunctionDefinitions().length,
@@ -2769,6 +2843,13 @@ const SHUTDOWN_TIMEOUT_MS = Number(process.env.DANAVAM_SHUTDOWN_TIMEOUT_MS || 30
 
 function startServer() {
   return new Promise((resolve, reject) => {
+    const unsafe = unsafeBindReason();
+    if (unsafe) {
+      log.error('Refusing to start: unsafe bind address', { host: HOST });
+      const error = new Error(unsafe);
+      error.code = 'DANAVAM_UNSAFE_BIND';
+      return reject(error);
+    }
     server = app.listen(PORT, HOST, () => {
       writeProxyPid();
       log.info('Proxy server started', { host: HOST, port: PORT, url: `http://${HOST}:${PORT}` });
@@ -2851,7 +2932,11 @@ process.on('SIGINT', () => startShutdown('SIGINT'));
 
 if (require.main === module) {
   startServer().catch(err => {
-    log.error('Failed to start proxy server', { error: err.message, stack: err.stack });
+    if (err.code === 'DANAVAM_UNSAFE_BIND') {
+      console.error(`\n  Danavam refused to start.\n\n  ${err.message}\n`);
+    } else {
+      log.error('Failed to start proxy server', { error: err.message, stack: err.stack });
+    }
     process.exit(1);
   });
 }
@@ -2859,6 +2944,8 @@ if (require.main === module) {
 module.exports = {
   app,
   startServer,
+  unsafeBindReason,
+  headerValue,
   PROVIDERS,
   executor,
   resolveModel,

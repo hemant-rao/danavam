@@ -66,6 +66,7 @@ it('reports browser mode and running commands in /health', async () => {
     env: {
       ...process.env,
       DANAVAM_HOME: home,
+      DANAVAM_NO_PID: '1',
       PORT: String(port),
       DANAVAM_HEADLESS: '1'
     },
