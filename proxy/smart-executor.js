@@ -531,6 +531,10 @@ class SmartExecutor {
 
     this.capabilities = null;
     this._capabilityPromise = null;
+    // A Playwright-only scan (the Studio tools panel) is reused on its own so
+    // it never masquerades as the full capability set used for routing.
+    this._browserCapabilities = null;
+    this._browserCapabilityPromise = null;
     // Exact loopback origins (http://127.0.0.1:PORT) that Danavam started
     // itself and may therefore open. See allowLoopbackOrigin and the SSRF
     // guard in _validateUrl. Empty by default: nothing is allowed implicitly.
@@ -653,7 +657,30 @@ class SmartExecutor {
     return this._capabilityPromise;
   }
 
-  async _detectCapabilities() {
+  /**
+   * Playwright-only capabilities for a caller that only needs browser
+   * availability, such as the Studio tools panel. The Claude Code probe can
+   * hang for up to its 10 s timeout, and the panel does not use it. The
+   * partial result is cached separately and never as `capabilities`, so the
+   * full scan still runs later and Claude Code routing is not disabled.
+   */
+  async detectBrowserCapabilities() {
+    if (this.capabilities) return this.capabilities;
+    if (this._browserCapabilities) return this._browserCapabilities;
+    // Share one in-flight browser-only scan between concurrent panel requests.
+    if (this._browserCapabilityPromise) return this._browserCapabilityPromise;
+
+    this._browserCapabilityPromise = this._detectCapabilities({ browserOnly: true })
+      .then(caps => {
+        this._browserCapabilities = caps;
+        return caps;
+      })
+      .finally(() => { this._browserCapabilityPromise = null; });
+
+    return this._browserCapabilityPromise;
+  }
+
+  async _detectCapabilities({ browserOnly = false } = {}) {
     this._info('Detecting system capabilities');
 
     const caps = {
@@ -694,27 +721,30 @@ class SmartExecutor {
     }
 
     // Check Claude Code. A hanging version command must not hang the proxy's
-    // health endpoint or the whole capability scan.
-    try {
-      const candidates = process.platform === 'win32'
-        ? ['claude.exe', 'claude.cmd']
-        : ['claude'];
-      let version = null;
+    // health endpoint or the whole capability scan. A browser-only scan skips
+    // it entirely; execution still does the full scan before routing.
+    if (!browserOnly) {
+      try {
+        const candidates = process.platform === 'win32'
+          ? ['claude.exe', 'claude.cmd']
+          : ['claude'];
+        let version = null;
 
-      for (const bin of candidates) {
-        version = await probeVersion(bin);
-        if (version) break;
+        for (const bin of candidates) {
+          version = await probeVersion(bin);
+          if (version) break;
+        }
+
+        if (!version) throw new Error('Claude Code not found');
+        caps.claudeCode = true;
+        caps.claudeCodeVersion = version;
+        this._info('Claude Code available', { version });
+      } catch {
+        this._warn('Claude Code not installed');
       }
-
-      if (!version) throw new Error('Claude Code not found');
-      caps.claudeCode = true;
-      caps.claudeCodeVersion = version;
-      this._info('Claude Code available', { version });
-    } catch {
-      this._warn('Claude Code not installed');
     }
 
-    this.capabilities = caps;
+    if (!browserOnly) this.capabilities = caps;
     return caps;
   }
 

@@ -209,3 +209,48 @@ describe('File tool round-trip', () => {
     assert.match(secondExec.stdout, /third value/);
   });
 });
+
+describe('Capability detection', () => {
+  it('skips the Claude Code probe in a browser-only scan and keeps it out of the full cache', async () => {
+    const probe = new SmartExecutor({ workingDir: sandboxDir, quiet: true });
+    const caps = await probe.detectBrowserCapabilities();
+
+    // The browser-only scan never runs the Claude Code probe, so it reports
+    // the default `false` even on a machine where Claude Code is installed.
+    assert.strictEqual(caps.claudeCode, false);
+    assert.strictEqual(caps.claudeCodeVersion, null);
+    assert.strictEqual(typeof caps.playwright, 'boolean');
+    // It must not be stored as the full capability set: routing would then
+    // believe Claude Code is missing for the rest of the process.
+    assert.strictEqual(probe.capabilities, null);
+  });
+
+  it('runs the browser-only scan once and shares an in-flight scan', async () => {
+    const probe = new SmartExecutor({ workingDir: sandboxDir, quiet: true });
+    const options = [];
+    probe._detectCapabilities = async opts => {
+      options.push(opts);
+      return { playwright: true, browsers: ['chromium'], claudeCode: false };
+    };
+
+    const [first, second] = await Promise.all([
+      probe.detectBrowserCapabilities(),
+      probe.detectBrowserCapabilities()
+    ]);
+    const third = await probe.detectBrowserCapabilities();
+
+    assert.strictEqual(options.length, 1, 'one scan for three callers');
+    assert.deepStrictEqual(options[0], { browserOnly: true });
+    assert.strictEqual(first, second);
+    assert.strictEqual(third, first);
+  });
+
+  it('prefers the full capability set once it exists', async () => {
+    const probe = new SmartExecutor({ workingDir: sandboxDir, quiet: true });
+    const full = { playwright: true, browsers: ['chromium'], claudeCode: true, claudeCodeVersion: '9.9.9' };
+    probe.capabilities = full;
+    probe._detectCapabilities = async () => { throw new Error('should not scan again'); };
+
+    assert.strictEqual(await probe.detectBrowserCapabilities(), full);
+  });
+});

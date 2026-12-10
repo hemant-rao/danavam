@@ -27,7 +27,11 @@ let project;
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-async function waitFor(check, timeoutMs = 4000) {
+// 4 s was not enough: `node --test` runs all 94 suites in parallel, and the
+// per-tool approval test needed 9.4 s of wall clock in a full run while passing
+// in 0.4 s alone. Every call site waits for a condition that must become true,
+// and no test asserts the timeout, so a patient default only removes flakiness.
+async function waitFor(check, timeoutMs = 20000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     const value = check();
@@ -1181,6 +1185,37 @@ describe('jarvis agent', () => {
 
     const ready = service.tools({ playwright: true, browsers: ['chromium'] });
     assert.ok(ready.every(tool => tool.available === true));
+  });
+
+  it('asks for the browser-only scan when the executor offers one', async () => {
+    const executor = createExecutor();
+    const calls = [];
+    executor.detectBrowserCapabilities = async () => {
+      calls.push('browser');
+      return { playwright: false };
+    };
+    executor.detectCapabilities = async () => {
+      calls.push('full');
+      return { playwright: true, browsers: ['chromium'] };
+    };
+    const service = serviceWith({ router: createRouter(), executor });
+
+    const tools = await service.toolsWithCapabilities();
+    // The panel needs Playwright only, and the full scan also probes the
+    // Claude Code binary, which can take seconds to time out.
+    assert.deepStrictEqual(calls, ['browser']);
+    assert.strictEqual(tools.find(tool => tool.name === 'browser.navigate').available, false);
+    assert.strictEqual(tools.find(tool => tool.name === 'system.exec').available, true);
+  });
+
+  it('lists every tool when capability detection throws', async () => {
+    const executor = createExecutor();
+    executor.detectBrowserCapabilities = async () => { throw new Error('probe failed'); };
+    const service = serviceWith({ router: createRouter(), executor });
+
+    const tools = await service.toolsWithCapabilities();
+    assert.ok(tools.length > 0);
+    assert.ok(tools.every(tool => tool.available !== false), 'nothing is marked unavailable');
   });
 });
 

@@ -398,13 +398,22 @@ bug or a clearly better idea wins over the next unchecked item.
 - [ ] **Say "Timed out" on an expired card.** `finishApproval` renders
   `Denied (timeout).` when nobody answers. Use a specific label so a timeout
   reads the same as the countdown said and stays clear after a reload.
-- [ ] **Browser-only capability check for the tools panel.** The new
+- [x] **Browser-only capability check for the tools panel.** The new
   `toolsWithCapabilities()` calls `SmartExecutor.detectCapabilities`, which also
   probes the Claude Code binary; the sidebar only needs Playwright. A browser-only
   option (or exposing the cached capabilities without the Claude probe) would make
   the first `GET /jarvis/tools` answer instant.
+  Done 2026-12-10: `SmartExecutor.detectBrowserCapabilities()` runs
+  `_detectCapabilities({ browserOnly: true })`, which skips the Claude Code
+  probe, and caches it in `_browserCapabilities` only - never as
+  `capabilities`, so routing still sees a full scan later.
+  `toolsWithCapabilities()` prefers it and falls back to the full scan.
 
 ## Done
+
+- [x] 2026-12-10 - **Unblocked the 1.2.0 publish.** The full suite is the `prepublishOnly` gate, and the per-tool approval test timed out only in a full run, so the release could not be published at all. `waitFor` in `test/jarvis.test.js` measured a 4 s budget in wall clock while `node --test` ran 94 suites in parallel; the default is 20 s now. New bug noticed and not fixed: `waitFor` at `test/jarvis.test.js:1038` still passes an explicit 2 s for the detach-grace stop, which is 33x the 60 ms grace but is the same wall-clock trap under load. New idea noticed: the suite has no shared test helper module, so each file re-invents `waitFor` and this class of flake can come back elsewhere. Tests: 61/61 `test/jarvis.test.js`.
+
+- [x] 2026-12-10 - **Browser-only capability check for the tools panel.** `detectBrowserCapabilities()` skips the `claude --version` probe (10 s timeout) that the panel never needed, shares one in-flight scan between concurrent requests, returns the full set when it is already cached, and stores its partial result separately so Claude Code routing is untouched. New idea noticed while testing: the Studio could refresh the panel once the full scan lands, so a row greyed out by a cold scan updates without a reload. Tests: three `Capability detection` cases in `test/executor.test.js` (no probe + `capabilities` stays `null`, one scan for three callers with `{ browserOnly: true }`, full cache preferred) and two in `test/jarvis.test.js` (browser-only method preferred, every tool listed when detection throws). Tests: 31/31 `test/executor.test.js`, 61/61 `test/jarvis.test.js`.
 
 - [x] 2026-12-10 - **Cheap closed-panel badge refresh.** `loadAudit` asks for `limit=1` while `#auditModal` is hidden and updates only `auditTotal`; the open panel still loads 200 rows with filters and Load more. The browser test asserts a `limit=1` request while closed and `limit=200` after opening. Tests: 59/59 `test/jarvis.test.js`, 9/9 `test/jarvis-browser.test.js`.
 - [x] 2026-12-10 - **Badge refresh for the other audit writes.** Clearing the per-tool allow list and a confirmed workspace widening now call `loadAudit()`; `state.sessionWorkingDir` tracks the conversation's server folder so only a real widening refreshes. Browser tests assert the closed-panel badge reads `1` after the widening and `3` after the clear. Tests: 59/59 `test/jarvis.test.js`, 9/9 `test/jarvis-browser.test.js`; full `npm test` 602 pass, 0 fail, 0 skipped.

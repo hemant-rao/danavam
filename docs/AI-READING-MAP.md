@@ -506,7 +506,9 @@ One user turn:
    `ModelRouter.chat` with the tool registry schemas (plus `jarvis.memory`).
    The sidebar's **Danavam tools** panel calls `GET /jarvis/tools`, which awaits
    `toolsWithCapabilities()` so a missing Playwright/browser is reported before
-   a call is attempted.
+   a call is attempted. That asks the executor for
+   `detectBrowserCapabilities()` (Playwright only, no Claude Code probe) when
+   it exists, so the panel never waits on the probe's 10 s timeout.
 3. On the first real tool call the service lazily creates its own
    `SmartExecutor` (unless a test passed one). The executor's
    `approvalHandler` calls `JarvisService.requestApproval`, and its
@@ -742,13 +744,14 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 | `runToolLoop` | `proxy/server.js` | call model → run tools → repeat |
 | `JarvisService.chat` / `requestApproval` | `lib/jarvis-agent.js` | Jarvis turn loop, tool calls and approval events; each request carries `expiresAt` from `approvalTimeoutMs` |
 | `JarvisService.workspaceGate` / `_auditWorkspace` | `lib/jarvis-agent.js` | allow the default workspace and subfolders; require `allowWidening` outside it; audit a confirmed change |
-| `JarvisService.tools` / `toolsWithCapabilities` | `lib/jarvis-agent.js` | category, risk and availability; capability detection runs once for the sidebar |
+| `JarvisService.tools` / `toolsWithCapabilities` | `lib/jarvis-agent.js` | category, risk and availability; prefers the executor's browser-only scan, falls back to the full one, and lists everything when detection throws |
 | `transcriptInputJson` | `lib/jarvis-agent.js` | bounded redacted tool arguments saved on a `tool` transcript entry for reloaded cards |
 | `createJarvisServer` / `streamChat` | `lib/jarvis-studio-server.js` | loopback HTTP/SSE API and static UI; widening check before SSE |
 | `jarvisStore.saveSession` / `addFact` / `audit` | `lib/jarvis-store.js` | sessions, personal memory and approval audit |
 | `jarvisStore.readAudit` | `lib/jarvis-store.js` | whole-log `total`, filtered `matched` before the limit, newest page with `offset` |
 | `jarvisStore.listSessions` / `sessionIndexFile` | `lib/jarvis-store.js` | index-backed session summaries; rebuilds when a stamp or id does not match |
 | `SmartExecutor.execute` | `proxy/smart-executor.js` | dispatch one tool call |
+| `detectCapabilities` / `detectBrowserCapabilities` / `_detectCapabilities` | `proxy/smart-executor.js` | full scan cached as `capabilities`; `detectBrowserCapabilities` passes `{ browserOnly: true }`, skips the Claude Code probe and caches separately in `_browserCapabilities`, so the full scan still decides routing |
 | `_guardCandidates` | `proxy/smart-executor.js` | normalise a command before classification |
 | `_requireApproval` | `proxy/smart-executor.js` | call the approval handler |
 | `loadContext` / `maybeCompact` | `proxy/smart-executor.js` | proxy context window |
