@@ -31,9 +31,17 @@ const teamRuns = require('../lib/team-runs');
 const teams = require('../lib/teams');
 const { getLogger, configureLogger } = require('../lib/logger');
 
-// Initialize logger early
+// Initialize logger early.
+// The console sink is opt-in for the CLI. The commands print their own
+// output, and a machine-readable one (`--version`, `--json`, `danavam
+// feedback --json`) must stay parseable, so raw INFO/WARN lines must not be
+// mixed into stdout. Everything still goes to `~/.danavam/logs/danavam.log`.
+// `DANAVAM_LOG_CONSOLE=1` brings the console lines back; the proxy server
+// turns its own console sink on when it is loaded (`proxy/server.js`).
 const log = getLogger();
-configureLogger({ console: true, file: true });
+const wantsConsoleLog = ['1', 'true', 'yes', 'on']
+  .includes(String(process.env.DANAVAM_LOG_CONSOLE || '').trim().toLowerCase());
+configureLogger({ console: wantsConsoleLog, file: true });
 
 const PROXY_PORT = (() => {
   const port = parseInt(process.env.DANAVAM_PORT || '8083', 10);
@@ -484,7 +492,7 @@ function clearPersistedDanavamEnv({ quiet = false } = {}) {
 
 function showNormalClaudeInstructions() {
   console.log(chalk.cyan('\nNext steps:'));
-  console.log(chalk.gray('  1. Open a new terminal (or run ') + chalk.bold('. $PROFILE') + chalk.gray(' in PowerShell).'));
+  console.log(chalk.gray('  1. Open a new terminal (or run ') + chalk.bold(reloadShellCommand(claudeLauncherState().present[0])) + chalk.gray(').'));
   console.log(chalk.gray('  2. Run ') + chalk.bold('claude') + chalk.gray(' — that is normal Claude Code.'));
   console.log(chalk.gray('  3. If Claude says your OAuth session expired, run ') + chalk.bold('claude auth login') + chalk.gray(' once.'));
   console.log(chalk.gray('  4. To use Danavam again later, run ') + chalk.bold('claude danavam') + chalk.gray(' (or ') + chalk.bold('danavam launch claude') + chalk.gray(').\n'));
@@ -500,7 +508,7 @@ function restoreNormalClaude() {
   if (settingsChanged) {
     console.log(chalk.green('✅  Removed Danavam settings from ~/.claude/settings.json'));
     console.log(chalk.gray('    Normal `claude` will use your own Anthropic login and settings.'));
-    const danavamCommand = process.platform === 'win32' ? 'claude danavam' : 'danavam launch claude';
+    const danavamCommand = 'claude danavam';
     console.log(chalk.gray('    Danavam mode is still configured: ') + chalk.cyan(danavamCommand));
   }
 
@@ -546,6 +554,21 @@ function restoreNormalClaude() {
   showNormalClaudeInstructions();
 }
 
+// Is the Claude Code program on PATH? A cheap PATH lookup, not `claude
+// --version`, which can take seconds.
+function claudeCodeInstalled() {
+  try {
+    const raw = execSync(process.platform === 'win32' ? 'where claude' : 'command -v claude', {
+      encoding: 'utf8',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+    return Boolean(String(raw).trim());
+  } catch {
+    return false;
+  }
+}
+
 function getClaudeExecutable() {
   try {
     const raw = execSync('where claude', { encoding: 'utf8', windowsHide: true });
@@ -570,10 +593,135 @@ function getPowerShellProfilePath() {
   return path.join(homeDir, 'Documents', 'WindowsPowerShell', 'profile.ps1');
 }
 
+// The shell start-up files that should hold the `claude danavam` wrapper on
+// macOS and Linux. The file for the user's own shell is always included (it is
+// created when missing), plus any other common one that already exists, so the
+// wrapper is there whichever of them the terminal loads.
+// Where to get Claude Code, per platform. Printed whenever Danavam needs it
+// and cannot find it.
+const CLAUDE_CODE_INSTALL = Object.freeze({
+  npm: 'npm install -g @anthropic-ai/claude-code',
+  darwin: 'curl -fsSL https://claude.ai/install.sh | bash',
+  linux: 'curl -fsSL https://claude.ai/install.sh | bash',
+  win32: 'irm https://claude.ai/install.ps1 | iex'
+});
+
+function claudeCodeInstallHint(platform = process.platform) {
+  const native = CLAUDE_CODE_INSTALL[platform];
+  return native ? CLAUDE_CODE_INSTALL.npm + '   (or: ' + native + ')' : CLAUDE_CODE_INSTALL.npm;
+}
+
+// Is the `claude danavam` wrapper actually present in the files the user's
+// shell reads? Installing Claude Code *after* `danavam setup` used to leave
+// Danavam mode configured but unreachable, with nothing saying so.
+function claudeLauncherState() {
+  const files = process.platform === 'win32'
+    ? [getPowerShellProfilePath()].filter(Boolean)
+    : posixShellProfiles();
+  const present = [];
+  const missing = [];
+  for (const file of files) {
+    let content = '';
+    try {
+      if (fs.existsSync(file)) content = fs.readFileSync(file, 'utf8');
+    } catch { /* unreadable counts as missing */ }
+    if (content.includes(claudeLauncher.PROFILE_START)) present.push(file);
+    else missing.push(file);
+  }
+  const shim = process.platform === 'win32'
+    ? path.join(process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming'), 'npm', 'claude-danavam.cmd')
+    : null;
+  let shimPresent = false;
+  try { shimPresent = Boolean(shim && fs.existsSync(shim)); } catch {}
+  // The wrapper is a zsh/bash function. Another shell (fish, nushell, csh)
+  // never loads it, so saying "ready" there would be a lie.
+  const shell = String(process.env.SHELL || '');
+  const shellSupported = claudeLauncher.shellLoadsWrapper(shell, process.platform);
+  return {
+    files,
+    present,
+    missing,
+    shell,
+    shellSupported,
+    installed: (present.length > 0 || shimPresent) && shellSupported
+  };
+}
+
+// The command that loads a start-up file into the terminal the user is in.
+function reloadShellCommand(profilePath) {
+  if (process.platform === 'win32') return '. $PROFILE.CurrentUserAllHosts';
+  if (!profilePath) return 'source ~/.zshrc';
+  // Show it as ~/.zshrc, whatever separators the path arrived with.
+  let shown = profilePath;
+  try {
+    const inside = path.relative(homeDir, profilePath);
+    if (inside && !inside.startsWith('..') && !path.isAbsolute(inside)) {
+      shown = '~/' + inside.split(path.sep).join('/');
+    }
+  } catch { /* show the path as it is */ }
+  return 'source ' + shown;
+}
+
+function posixShellProfiles() {
+  if (process.platform === 'win32') return [];
+  return claudeLauncher.posixProfileCandidates({
+    home: homeDir,
+    shell: process.env.SHELL || '',
+    platform: process.platform,
+    fileExists: (file) => fs.existsSync(file),
+    join: path.join
+  });
+}
+
+// Write a managed block into one start-up file, replacing an older Danavam
+// block. Returns 'written', 'foreign' (the user has their own claude wrapper)
+// or 'failed'. Never touches anything outside the markers.
+function applyManagedBlock(profilePath, block, foreignPattern) {
+  let current = '';
+  try {
+    if (fs.existsSync(profilePath)) current = fs.readFileSync(profilePath, 'utf8');
+  } catch {
+    return 'failed';
+  }
+
+  const next = claudeLauncher.insertManagedBlock(current, block, foreignPattern);
+  if (next.status === 'foreign') return 'foreign';
+
+  try {
+    fs.mkdirSync(path.dirname(profilePath), { recursive: true });
+    fs.writeFileSync(profilePath, next.content, 'utf8');
+  } catch {
+    return 'failed';
+  }
+  return 'written';
+}
+
+// macOS and Linux: the same `claude danavam` command as Windows, as a shell
+// function in the user's start-up files.
+function ensurePosixClaudeDanavamLauncher(mcpConfig) {
+  const block = claudeLauncher.buildPosixLauncherBlock({
+    browserPrompt: browserTools.CHAT_BROWSER_PROMPT,
+    port: PROXY_PORT
+  });
+  const foreign = claudeLauncher.FOREIGN_POSIX_CLAUDE;
+
+  const profilePaths = [];
+  let sawForeign = false;
+  for (const profilePath of posixShellProfiles()) {
+    const result = applyManagedBlock(profilePath, block, foreign);
+    if (result === 'written') profilePaths.push(profilePath);
+    else if (result === 'foreign') sawForeign = true;
+  }
+  if (profilePaths.length === 0) {
+    return { installed: false, reason: sawForeign ? 'existing-claude-wrapper' : 'no-profile', mcpConfig };
+  }
+  return { installed: true, profilePath: profilePaths[0], profilePaths, mcpConfig };
+}
+
 function ensureClaudeDanavamLauncher() {
   const mcpConfig = ensureDanavamBrowserMcpConfig();
   if (process.platform !== 'win32') {
-    return { installed: false, reason: 'windows-only', mcpConfig };
+    return ensurePosixClaudeDanavamLauncher(mcpConfig);
   }
 
   const profilePath = getPowerShellProfilePath();
@@ -583,25 +731,10 @@ function ensureClaudeDanavamLauncher() {
     browserPrompt: browserTools.CHAT_BROWSER_PROMPT
   });
 
-  let content = '';
-  if (fs.existsSync(profilePath)) {
-    content = fs.readFileSync(profilePath, 'utf8');
-  }
-
-  const stripped = stripManagedProfileBlocks(content);
-  if (stripped.removed > 0) {
-    const before = stripped.content.slice(0, stripped.at).replace(/\s+$/, '');
-    const after = stripped.content.slice(stripped.at).replace(/^\s+/, '');
-    content = (before ? before + '\n\n' : '') + block + '\n' + (after ? '\n' + after : '');
-  } else {
-    if (/^\s*function\s+claude\b/m.test(content) || /^\s*Set-Alias\s+claude\b/m.test(content)) {
-      return { installed: false, reason: 'existing-claude-wrapper', profilePath, mcpConfig };
-    }
-    content = content.replace(/\s+$/, '') + (content.trim() ? '\n\n' : '') + block + '\n';
-  }
-
-  fs.mkdirSync(path.dirname(profilePath), { recursive: true });
-  fs.writeFileSync(profilePath, content, 'utf8');
+  // Same writer as macOS and Linux, so both platforms behave identically.
+  const applied = applyManagedBlock(profilePath, block, claudeLauncher.FOREIGN_POWERSHELL_CLAUDE);
+  if (applied === 'foreign') return { installed: false, reason: 'existing-claude-wrapper', profilePath, mcpConfig };
+  if (applied === 'failed') return { installed: false, reason: 'no-profile', profilePath, mcpConfig };
 
   // A cmd-friendly fallback for shells that do not load the PowerShell profile.
   const npmBin = path.join(homeDir, 'AppData', 'Roaming', 'npm');
@@ -637,22 +770,32 @@ function ensureClaudeDanavamLauncher() {
   return { installed: true, profilePath, mcpConfig };
 }
 
-// Remove the `claude danavam` PowerShell function and the cmd shim.
-function removeClaudeDanavamLauncher() {
-  if (process.platform !== 'win32') return false;
-  let removed = false;
-  const profilePath = getPowerShellProfilePath();
+// Strip every Danavam-managed block from one start-up file.
+function removeManagedBlock(profilePath) {
   try {
-    if (profilePath && fs.existsSync(profilePath)) {
-      const content = fs.readFileSync(profilePath, 'utf8');
-      const stripped = stripManagedProfileBlocks(content);
-      if (stripped.removed > 0) {
-        const next = stripped.content.replace(/\n{3,}/g, '\n\n').trim();
-        fs.writeFileSync(profilePath, next ? next + '\n' : '', 'utf8');
-        removed = true;
-      }
+    if (!profilePath || !fs.existsSync(profilePath)) return false;
+    const content = fs.readFileSync(profilePath, 'utf8');
+    const stripped = stripManagedProfileBlocks(content);
+    if (stripped.removed === 0) return false;
+    const next = stripped.content.replace(/\n{3,}/g, '\n\n').trim();
+    fs.writeFileSync(profilePath, next ? next + '\n' : '', 'utf8');
+    return true;
+  } catch {
+    return false; // best-effort
+  }
+}
+
+// Remove the `claude danavam` wrapper: the PowerShell function and cmd shim on
+// Windows, the shell function in every start-up file on macOS and Linux.
+function removeClaudeDanavamLauncher() {
+  if (process.platform !== 'win32') {
+    let removedAny = false;
+    for (const profilePath of posixShellProfiles()) {
+      if (removeManagedBlock(profilePath)) removedAny = true;
     }
-  } catch { /* best-effort */ }
+    return removedAny;
+  }
+  let removed = removeManagedBlock(getPowerShellProfilePath());
   const cmdPath = path.join(process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming'), 'npm', 'claude-danavam.cmd');
   try {
     if (fs.existsSync(cmdPath)) { fs.unlinkSync(cmdPath); removed = true; }
@@ -1333,11 +1476,15 @@ async function setupToolProvider(toolId, providerId, apiKey, model, autoRun, { q
         console.log(chalk.gray('    Open a new terminal for normal `claude`; `claude danavam` is unaffected.'));
       }
       if (launcher.installed) {
-        console.log(chalk.yellow('    Open a new terminal (or run ') + chalk.bold('. $PROFILE.CurrentUserAllHosts') + chalk.yellow(') before using `claude danavam`.'));
+        console.log(chalk.yellow('    Open a new terminal (or run ') + chalk.bold(reloadShellCommand(launcher.profilePath)) + chalk.yellow(') before using `claude danavam`.'));
+        if (launcher.profilePaths && launcher.profilePaths.length > 1) {
+          console.log(chalk.gray('    Wrapper written to: ') + chalk.gray(launcher.profilePaths.join(', ')));
+        }
       } else if (launcher.reason === 'existing-claude-wrapper') {
-        console.log(chalk.yellow('    Existing claude wrapper detected; use ') + chalk.bold('danavam launch claude') + chalk.yellow(' for Danavam mode.'));
-      } else if (launcher.reason === 'windows-only') {
-        console.log(chalk.gray('    On this platform start Danavam mode with: ') + chalk.bold('danavam launch claude'));
+        console.log(chalk.yellow('    You already have your own `claude` wrapper, so Danavam left it alone.'));
+        console.log(chalk.gray('    Start Danavam mode with: ') + chalk.bold('danavam launch claude'));
+      } else if (launcher.reason === 'no-profile') {
+        console.log(chalk.gray('    No shell start-up file could be written. Start Danavam mode with: ') + chalk.bold('danavam launch claude'));
       }
       console.log();
     }
@@ -2717,10 +2864,71 @@ for (const [toolId, tool] of Object.entries(TOOLS)) {
         if (persisted.errors.length > 0) {
           console.log(chalk.yellow('  Could not read persisted env: ' + persisted.errors.join('; ')));
         }
+        // Claude Code itself, and the `claude danavam` wrapper. Installing
+        // Claude Code after `danavam setup` used to leave Danavam mode
+        // configured but with no way to start it, and nothing said so.
+        const claudeInstalled = claudeCodeInstalled();
+        const launcherState = claudeLauncherState();
+        const configured = Boolean(settings && Object.keys(settings.env || {}).length);
+        console.log('  Claude Code CLI:    ' + (claudeInstalled ? chalk.green('installed') : chalk.yellow('not found')));
+        console.log('  `claude danavam`:   ' + (launcherState.installed ? chalk.green('ready') : chalk.yellow('not installed')));
+        // How this user starts Danavam mode. A shell that never loads the
+        // wrapper (fish, nushell, csh) has `danavam launch claude` instead.
+        const startCommand = launcherState.shellSupported ? 'claude danavam' : 'danavam launch claude';
+        if (!launcherState.shellSupported) {
+          console.log(chalk.gray('\n  Your shell (' + launcherState.shell + ') does not load the `claude danavam` wrapper.'));
+          console.log(chalk.gray('  Start Danavam mode with: ') + chalk.bold('danavam launch claude'));
+        }
+        if (!claudeInstalled) {
+          console.log(chalk.gray('\n  Install Claude Code: ') + chalk.bold(claudeCodeInstallHint()));
+          console.log(chalk.gray(configured
+            ? '  Then open a new terminal and run: ' : '  Then run: ') +
+            chalk.bold(configured ? startCommand : 'danavam claude <provider>') +
+            chalk.gray(configured ? '' : '  (for example: danavam claude groq)'));
+        } else if (launcherState.shellSupported && !launcherState.installed) {
+          console.log(chalk.yellow('\n  Claude Code is installed but the `claude danavam` command is missing.'));
+          console.log(chalk.gray('  Fix: ') + chalk.bold(configured ? 'danavam claude install' : 'danavam claude <provider>'));
+        }
         if (overridden) {
           console.log(chalk.gray('\n  Fix: ') + chalk.bold('danavam claude off') +
             chalk.gray(', then open a new terminal.'));
           console.log(chalk.gray('  `claude danavam` keeps working; normal `claude` uses your Anthropic login.'));
+        }
+        return;
+      }
+
+      // `danavam claude install` — put the `claude danavam` wrapper back
+      // without asking for a provider or a key again. This is the repair for
+      // the common case: Claude Code was installed after `danavam setup`.
+      if (toolId === 'claude' && ['install', 'wrapper', 'repair', 'fix'].includes(providerId)) {
+        const settings = readDanavamClaudeSettings();
+        if (!settings || !Object.keys(settings.env || {}).length) {
+          throw new DanavamError('Danavam mode is not configured yet. Run: danavam claude <provider>' +
+            '\n   For example: danavam claude groq');
+        }
+        if (!claudeCodeInstalled()) {
+          console.log(chalk.yellow('Claude Code is not installed yet.'));
+          console.log(chalk.gray('  Install it: ') + chalk.bold(claudeCodeInstallHint()));
+          console.log(chalk.gray('  The wrapper is still written, so `claude danavam` works as soon as Claude Code is there.'));
+        }
+        const result = ensureClaudeDanavamLauncher();
+        if (result.installed) {
+          const state = claudeLauncherState();
+          console.log(chalk.green('✅  `claude danavam` is installed.'));
+          if (!state.shellSupported) {
+            console.log(chalk.yellow('    Your shell (' + state.shell + ') does not load it. Use: ') + chalk.bold('danavam launch claude') + chalk.yellow(' instead.'));
+          }
+          const paths = result.profilePaths || [result.profilePath].filter(Boolean);
+          if (paths.length > 0) console.log(chalk.gray('    Written to: ') + paths.join(', '));
+          if (state.shellSupported) {
+            console.log(chalk.gray('    Open a new terminal (or run ') + chalk.bold(reloadShellCommand(result.profilePath)) + chalk.gray(') to use it now.'));
+          }
+        } else if (result.reason === 'existing-claude-wrapper') {
+          console.log(chalk.yellow('You already have your own `claude` wrapper, so Danavam left it alone.'));
+          console.log(chalk.gray('  Start Danavam mode with: ') + chalk.bold('danavam launch claude'));
+        } else {
+          console.log(chalk.yellow('Could not write a shell start-up file.'));
+          console.log(chalk.gray('  Start Danavam mode with: ') + chalk.bold('danavam launch claude'));
         }
         return;
       }
@@ -3087,7 +3295,7 @@ program
 
 program
   .command('uninstall')
-  .description('Undo everything Danavam changed (proxy, autostart, PowerShell launcher); --purge also deletes keys')
+  .description('Undo everything Danavam changed (proxy, autostart, the `claude danavam` wrapper); --purge also deletes keys')
   .option('--purge', 'Also delete ~/.danavam and the API keys Danavam saved')
   .option('-y, --yes', 'Do not ask for confirmation')
   .addHelpText('after', examples(['danavam uninstall            # keeps your keys and settings', 'danavam uninstall --purge    # removes everything', 'npm uninstall -g danavam     # then remove the package']))
@@ -3161,9 +3369,30 @@ program
     else bad('Node.js', process.version + ' (needs ≥ 22.13)', 'Install Node.js 22.13+ from https://nodejs.org');
     if (chromiumInstalled()) ok('Browser engine', 'Chromium installed');
     else warn('Browser engine', 'Chromium missing (browser tools unavailable)', 'danavam setup   (downloads Chromium)');
-    const claudeExe = getClaudeExecutable();
-    if (claudeExe) ok('Claude Code', 'found');
-    else warn('Claude Code', 'not installed (optional)', 'npm install -g @anthropic-ai/claude-code');
+    const claudeInstalled = claudeCodeInstalled();
+    if (claudeInstalled) ok('Claude Code', 'found');
+    else warn('Claude Code', 'not installed (optional)', claudeCodeInstallHint());
+
+    // Claude Code installed after `danavam setup` left Danavam mode
+    // configured with no `claude danavam` command and nothing to say so.
+    try {
+      const danavamClaude = readDanavamClaudeSettings();
+      const configured = Boolean(danavamClaude && Object.keys(danavamClaude.env || {}).length);
+      const launcherState = claudeLauncherState();
+      if (!configured) {
+        warn('claude danavam', 'Danavam mode not configured', 'danavam claude groq   (or another provider)');
+      } else if (launcherState.installed) {
+        ok('claude danavam', 'ready');
+      } else if (!launcherState.shellSupported) {
+        warn('claude danavam', launcherState.shell + ' does not load the wrapper', 'danavam launch claude   (starts Danavam mode in any shell)');
+      } else if (!claudeInstalled) {
+        warn('claude danavam', 'waiting for Claude Code', claudeCodeInstallHint() + ', then: danavam claude install');
+      } else {
+        bad('claude danavam', 'command missing (Claude Code is installed)', 'danavam claude install   (then open a new terminal)');
+      }
+    } catch {
+      warn('claude danavam', 'could not check');
+    }
 
     // A non-Claude model in ~/.claude/settings.json makes normal `claude` fail
     // with `not_found_error`. Danavam mode keeps its own model, so the explicit

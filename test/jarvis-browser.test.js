@@ -60,7 +60,7 @@ function modelResult(message) {
  * One server + service per test. The router and executor are scripted, but
  * they go through the real JarvisService, real HTTP server and real UI.
  */
-async function startTestServer(script) {
+async function startTestServer(script, { approvalTimeoutMs = 10000 } = {}) {
   // One fresh home per test so sessions, memory and audit logs cannot leak
   // from one browser test into the next.
   const testEnv = { ...env, DANAVAM_HOME: path.join(root, `home-${++serverCounter}`) };
@@ -103,7 +103,7 @@ async function startTestServer(script) {
     router,
     executor,
     workingDir: project,
-    approvalTimeoutMs: 10000
+    approvalTimeoutMs
   });
 
   const { server, port } = await startJarvisServer({ env: testEnv, port: 0, service, open: false });
@@ -225,6 +225,15 @@ describe('Jarvis Studio real-browser UI', () => {
         { timeout: UI_WAIT }
       );
       assert.match(await page.textContent('#toast'), /Result copied/);
+      assert.strictEqual(
+        (await page.locator('#backgroundAnnouncer').textContent()).trim(),
+        'Result copied.',
+        'a toast is announced politely'
+      );
+      assert.ok(
+        !(await page.textContent('#statusAnnouncer')).includes('Result copied'),
+        'the toast does not use the assertive region'
+      );
 
       // The final answer is streamed and then replaced, not duplicated.
       await page.waitForFunction(
@@ -357,6 +366,1013 @@ describe('Jarvis Studio real-browser UI', () => {
     }
   });
 
+  it('says a timed-out approval was a timeout, not a denial', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const script = [
+      { message: { role: 'assistant', content: '', tool_calls: [toolCall('p_timeout', 'system.exec', { command: 'echo slow' })] } },
+      { message: { role: 'assistant', content: 'I could not run it.' } }
+    ];
+    // A short real timeout: the browser sees the server's approval_result
+    // event, not a hand-made one.
+    const { server, base, service } = await startTestServer(script, { approvalTimeoutMs: 400 });
+    const browser = await chromium.launch();
+
+    try {
+      const page = await browser.newPage();
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.fill('#input', 'Run the slow command');
+      await page.click('#sendBtn');
+
+      await page.waitForSelector('.approval-card', { timeout: 20000 });
+      const card = page.locator('.approval-card').first();
+      const done = card.locator('.approval-done');
+      await done.waitFor({ state: 'visible', timeout: UI_WAIT });
+      assert.match(await done.innerText(), /^Timed out/);
+      assert.doesNotMatch(await done.innerText(), /Denied/);
+      assert.strictEqual(await card.locator('.approval-actions').count(), 0, 'nothing is left to answer');
+
+      // The refused call ends the turn, so the composer is usable again.
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Ready',
+        null,
+        { timeout: UI_WAIT }
+      );
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('cancels a waiting approval when the message is stopped', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const script = [
+      { message: { role: 'assistant', content: '', tool_calls: [toolCall('stop_approval', 'system.exec', { command: 'echo never' })] } },
+      async request => {
+        if (request.signal?.aborted) {
+          const error = new Error('cancelled');
+          error.errorClass = 'cancelled';
+          throw error;
+        }
+        return { role: 'assistant', content: 'This should not run.' };
+      }
+    ];
+    const { server, base, service } = await startTestServer(script);
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.fill('#input', 'Run the command, then I will stop it');
+      await page.click('#sendBtn');
+
+      await page.waitForSelector('.approval-card', { timeout: 20000 });
+      const card = page.locator('.approval-card').first();
+      await page.click('#stopBtn');
+
+      // Aborting the stream loses the server's approval_result, so the UI must
+      // close the card itself instead of leaving live buttons behind.
+      const done = card.locator('.approval-done');
+      await done.waitFor({ state: 'visible', timeout: UI_WAIT });
+      assert.match(await done.innerText(), /^Cancelled/);
+      assert.doesNotMatch(await done.innerText(), /Denied/);
+      assert.strictEqual(await card.locator('.approval-actions').count(), 0, 'nothing is left to answer');
+      assert.strictEqual(await page.locator('#approvalBadge').isVisible(), false, 'no approval is pending');
+
+      // The server records the same decision, so the log badge and the saved
+      // audit agree with the card.
+      await page.waitForFunction(
+        () => document.querySelector('#auditCount')?.textContent === '1',
+        null,
+        { timeout: UI_WAIT }
+      );
+      const sessionId = await page.evaluate(() => localStorage.getItem('jarvis.studio.lastSession.v1'));
+      const audit = await (await fetch(`${base}/jarvis/audit?limit=50`)).json();
+      const cancelled = audit.entries.find(entry => entry.sessionId === sessionId && entry.approvalId);
+      assert.ok(cancelled, 'the stop wrote an audit line');
+      assert.strictEqual(cancelled.approved, false);
+      assert.strictEqual(cancelled.decidedBy, 'cancelled');
+      assert.match(String(cancelled.note), /stopped the message/i);
+
+      // A stop is noted once. The live button adds it, and a page that rejoins
+      // while the server is still finishing can replay a `stopped` event over
+      // a transcript that already holds the note.
+      const stopNotes = page.locator('.message.note', { hasText: 'Stopped by you.' });
+      assert.strictEqual(await stopNotes.count(), 1, 'the live stop is noted once');
+
+      let replayCalls = 0;
+      let secondReplay;
+      const secondReplayDone = new Promise(resolve => { secondReplay = resolve; });
+      await page.route('**/jarvis/events**', async route => {
+        replayCalls += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(replayCalls === 1
+            ? {
+                running: true,
+                seq: 1,
+                available: true,
+                events: [{ seq: 1, event: { type: 'stopped' } }]
+              }
+            : { running: false, seq: 1, available: true, events: [] })
+        });
+        if (replayCalls === 2) secondReplay();
+      });
+
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(
+        () => document.querySelector('#stopBtn')?.hidden === false,
+        null,
+        { timeout: 20000 }
+      );
+      await secondReplayDone;
+      await page.waitForFunction(
+        () => document.querySelector('#stopBtn')?.hidden === true
+          && Array.from(document.querySelectorAll('.message.note')).some(node => /Rejoining/.test(node.innerText)),
+        null,
+        { timeout: 20000 }
+      );
+      assert.strictEqual(
+        await page.locator('.message.note', { hasText: 'Stopped by you.' }).count(),
+        1,
+        'a replayed stopped event does not add a second note'
+      );
+
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('says the answer had already finished when a late stop finds no running turn', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    let releaseModel;
+    const modelGate = new Promise(resolve => { releaseModel = resolve; });
+    const script = [
+      async () => {
+        await modelGate;
+        return { role: 'assistant', content: 'Finished before the stop arrived, Sir.' };
+      }
+    ];
+    const { server, base, service } = await startTestServer(script);
+    const browser = await chromium.launch();
+    const errors = [];
+    let releaseStop;
+    const stopGate = new Promise(resolve => { releaseStop = resolve; });
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.fill('#input', 'Finish the answer, then I will press Stop');
+      await page.click('#sendBtn');
+      await page.waitForFunction(
+        () => document.querySelector('#stopBtn')?.hidden === false,
+        null,
+        { timeout: UI_WAIT }
+      );
+      const sessionId = await page.evaluate(() => localStorage.getItem('jarvis.studio.lastSession.v1'));
+      assert.strictEqual(service.getSession(sessionId).running, true);
+
+      // Hold the stop request until the turn has actually finished on the
+      // server, so `stop()` answers `{ stopped: false }` as in the race.
+      let stopArrived;
+      const stopSeen = new Promise(resolve => { stopArrived = resolve; });
+      await page.route('**/jarvis/stop', async route => {
+        stopArrived();
+        await stopGate;
+        await route.continue();
+      });
+
+      await page.click('#stopBtn');
+      await stopSeen;
+      releaseModel();
+      for (let i = 0; i < 200 && service.getSession(sessionId).running; i++) await delay(25);
+      assert.strictEqual(service.getSession(sessionId).running, false, 'the turn finished on the server');
+      releaseStop();
+
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Already finished',
+        null,
+        { timeout: UI_WAIT }
+      );
+      await page.waitForFunction(
+        () => Array.from(document.querySelectorAll('.message.assistant .content'))
+          .some(node => /Finished before the stop arrived/.test(node.innerText)),
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.strictEqual(await page.locator('#statusAnnouncer').textContent(), 'The answer had already finished');
+      assert.strictEqual(
+        await page.locator('.message.note', { hasText: 'Stopped by you.' }).count(),
+        0,
+        'no local-only stop note is left behind'
+      );
+
+      const saved = await (await fetch(`${base}/jarvis/session?id=${encodeURIComponent(sessionId)}`)).json();
+      assert.ok(saved.session.transcript.some(entry => entry.type === 'assistant' && /Finished before the stop arrived/.test(entry.text)));
+      assert.ok(!saved.session.transcript.some(entry => entry.type === 'note' && entry.text === 'Stopped by you.'));
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      releaseModel();
+      releaseStop();
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('labels a hung stop request as unconfirmed instead of claiming Stopped', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    let releaseModel;
+    const modelGate = new Promise(resolve => { releaseModel = resolve; });
+    const script = [
+      async () => {
+        await modelGate;
+        return { role: 'assistant', content: 'This should have been stopped, Sir.' };
+      }
+    ];
+    const { server, base, service } = await startTestServer(script);
+    const browser = await chromium.launch();
+    const errors = [];
+    let releaseStop;
+    const stopGate = new Promise(resolve => { releaseStop = resolve; });
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.fill('#input', 'Wait until I press Stop');
+      await page.click('#sendBtn');
+      await page.waitForFunction(
+        () => document.querySelector('#stopBtn')?.hidden === false,
+        null,
+        { timeout: UI_WAIT }
+      );
+      const sessionId = await page.evaluate(() => localStorage.getItem('jarvis.studio.lastSession.v1'));
+
+      // Hold the stop POST forever. Meanwhile let the turn finish on the
+      // server, so claiming Stopped would contradict the saved transcript.
+      let stopArrived;
+      const stopSeen = new Promise(resolve => { stopArrived = resolve; });
+      await page.route('**/jarvis/stop', async route => {
+        stopArrived();
+        await stopGate;
+        try { await route.continue(); } catch { /* page closed */ }
+      });
+
+      const clickedAt = Date.now();
+      await page.click('#stopBtn');
+      await stopSeen;
+      releaseModel();
+      for (let i = 0; i < 200 && service.getSession(sessionId).running; i++) await delay(25);
+      assert.strictEqual(service.getSession(sessionId).running, false, 'the turn finished on the server');
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Stop not confirmed'
+          && Array.from(document.querySelectorAll('.message.note'))
+            .some(node => /Stop not confirmed/.test(node.innerText)),
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.ok(Date.now() - clickedAt >= 4000, 'the fallback waits for the stop timeout');
+      assert.strictEqual(await page.locator('#statusAnnouncer').textContent(), 'Stop not confirmed');
+      assert.strictEqual(
+        await page.locator('.message.note', { hasText: 'Stopped by you.' }).count(),
+        0,
+        'a timed-out stop does not claim the turn was stopped'
+      );
+      assert.strictEqual(await page.locator('#stopBtn').isVisible(), false, 'the page is no longer busy');
+      const saved = await (await fetch(`${base}/jarvis/session?id=${encodeURIComponent(sessionId)}`)).json();
+      assert.ok(saved.session.transcript.some(entry => entry.type === 'assistant' && /This should have been stopped/.test(entry.text)));
+      assert.ok(!saved.session.transcript.some(entry => entry.type === 'note' && entry.text === 'Stopped by you.'));
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      releaseModel();
+      releaseStop();
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('labels a failed stop request as unconfirmed instead of claiming Stopped', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    let releaseModel;
+    const modelGate = new Promise(resolve => { releaseModel = resolve; });
+    const script = [
+      async () => {
+        await modelGate;
+        return { role: 'assistant', content: 'This should have been stopped, Sir.' };
+      }
+    ];
+    const { server, base, service } = await startTestServer(script);
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.fill('#input', 'Wait until I press Stop');
+      await page.click('#sendBtn');
+      await page.waitForFunction(
+        () => document.querySelector('#stopBtn')?.hidden === false,
+        null,
+        { timeout: UI_WAIT }
+      );
+      const sessionId = await page.evaluate(() => localStorage.getItem('jarvis.studio.lastSession.v1'));
+
+      // Make the stop POST fail immediately like an offline server. The page
+      // must not claim Stopped when the request never reached the server.
+      await page.evaluate(() => {
+        const original = window.fetch.bind(window);
+        window.fetch = (url, options) => {
+          if (String(url).includes('/jarvis/stop')) {
+            return Promise.reject(new TypeError('Failed to fetch'));
+          }
+          return original(url, options);
+        };
+      });
+
+      await page.click('#stopBtn');
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Stop not confirmed'
+          && Array.from(document.querySelectorAll('.message.note'))
+            .some(node => /Stop not confirmed/.test(node.innerText)),
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.strictEqual(await page.locator('#statusAnnouncer').textContent(), 'Stop not confirmed');
+      assert.strictEqual(
+        await page.locator('.message.note', { hasText: 'Stopped by you.' }).count(),
+        0,
+        'a failed stop does not claim the turn was stopped'
+      );
+      assert.strictEqual(await page.locator('#stopBtn').isVisible(), false, 'the page is no longer busy');
+
+      releaseModel();
+      for (let i = 0; i < 200 && service.getSession(sessionId).running; i++) await delay(25);
+      assert.strictEqual(service.getSession(sessionId).running, false, 'the turn finished on the server');
+      const saved = await (await fetch(`${base}/jarvis/session?id=${encodeURIComponent(sessionId)}`)).json();
+      assert.ok(saved.session.transcript.some(entry => entry.type === 'assistant' && /This should have been stopped/.test(entry.text)));
+      assert.ok(!saved.session.transcript.some(entry => entry.type === 'note' && entry.text === 'Stopped by you.'));
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      releaseModel();
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('reconciles an unconfirmed stop when the server actually stopped the turn', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const script = [
+      { message: { role: 'assistant', content: '', tool_calls: [toolCall('reconcile_stop', 'system.exec', { command: 'echo never' })] } },
+      async request => {
+        if (request.signal?.aborted) {
+          const error = new Error('cancelled');
+          error.errorClass = 'cancelled';
+          throw error;
+        }
+        return { role: 'assistant', content: 'This should not run.' };
+      }
+    ];
+    const { server, base, service } = await startTestServer(script);
+    const browser = await chromium.launch();
+    const errors = [];
+    let releaseStop;
+    const stopGate = new Promise(resolve => { releaseStop = resolve; });
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      await page.addInitScript(() => {
+        window.__announced = [];
+        document.addEventListener('DOMContentLoaded', () => {
+          const region = document.getElementById('statusAnnouncer');
+          if (!region) return;
+          new MutationObserver(() => {
+            const text = region.textContent.trim();
+            if (text) window.__announced.push(text);
+          }).observe(region, { childList: true, characterData: true, subtree: true });
+        });
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.fill('#input', 'Run the command, then I will stop it');
+      await page.click('#sendBtn');
+      await page.waitForSelector('.approval-card', { timeout: 20000 });
+      const sessionId = await page.evaluate(() => localStorage.getItem('jarvis.studio.lastSession.v1'));
+
+      // Let the server process the stop (so it saves "Stopped by you.") but
+      // hold the response past the page's 5 s timeout, forcing an unconfirmed
+      // outcome that must then be reconciled from the saved transcript.
+      let stopProcessed;
+      const stopSeen = new Promise(resolve => { stopProcessed = resolve; });
+      await page.route('**/jarvis/stop', async route => {
+        try {
+          const response = await route.fetch();
+          stopProcessed();
+          await stopGate;
+          await route.fulfill({ response });
+        } catch { /* page closed or request aborted */ }
+      });
+
+      await page.click('#stopBtn');
+      await stopSeen;
+      for (let i = 0; i < 200 && service.getSession(sessionId).running; i++) await delay(25);
+      assert.strictEqual(service.getSession(sessionId).running, false, 'the server stopped the turn');
+      const savedBefore = await (await fetch(`${base}/jarvis/session?id=${encodeURIComponent(sessionId)}`)).json();
+      assert.ok(savedBefore.session.transcript.some(entry => entry.type === 'note' && entry.text === 'Stopped by you.'));
+
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Stopped'
+          && Array.from(document.querySelectorAll('.message.note'))
+            .some(node => node.querySelector('.content')?.textContent.trim() === 'Stopped by you.'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.strictEqual(await page.locator('.message.note', { hasText: 'Stop not confirmed' }).count(), 0);
+      assert.strictEqual(await page.locator('.message.note', { hasText: 'Stopped by you.' }).count(), 1);
+      const announced = await page.evaluate(() => window.__announced || []);
+      const unconfirmedAt = announced.indexOf('Stop not confirmed');
+      const stoppedAt = announced.indexOf('Stopped', unconfirmedAt + 1);
+      assert.ok(
+        unconfirmedAt >= 0 && stoppedAt > unconfirmedAt,
+        `the page first reports unconfirmed and then Stopped (saw ${JSON.stringify(announced)})`
+      );
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      releaseStop();
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('reconciles an unconfirmed stop that the server saves seconds later', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const script = [
+      { message: { role: 'assistant', content: '', tool_calls: [toolCall('late_reconcile_stop', 'system.exec', { command: 'echo never' })] } },
+      async request => {
+        if (request.signal?.aborted) {
+          const error = new Error('cancelled');
+          error.errorClass = 'cancelled';
+          throw error;
+        }
+        return { role: 'assistant', content: 'This should not run.' };
+      }
+    ];
+    const { server, base, service } = await startTestServer(script);
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      await page.addInitScript(() => {
+        window.__announced = [];
+        document.addEventListener('DOMContentLoaded', () => {
+          const region = document.getElementById('statusAnnouncer');
+          if (!region) return;
+          new MutationObserver(() => {
+            const text = region.textContent.trim();
+            if (text) window.__announced.push(text);
+          }).observe(region, { childList: true, characterData: true, subtree: true });
+        });
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.fill('#input', 'Run the command, then I will stop it late');
+      await page.click('#sendBtn');
+      await page.waitForSelector('.approval-card', { timeout: 20000 });
+      const sessionId = await page.evaluate(() => localStorage.getItem('jarvis.studio.lastSession.v1'));
+
+      // Fail the stop request at once, so the page reports unconfirmed and runs
+      // its first transcript check straight away. Hold the server's stop past
+      // the old three-second window; only the later checks can then see the note.
+      await page.evaluate(() => {
+        const original = window.fetch.bind(window);
+        window.fetch = (url, options) => {
+          if (String(url).includes('/jarvis/stop')) {
+            return Promise.reject(new TypeError('Failed to fetch'));
+          }
+          return original(url, options);
+        };
+      });
+      const firstCheck = page.waitForResponse(
+        response => response.url().includes('/jarvis/session?id=') && response.request().method() === 'GET',
+        { timeout: UI_WAIT }
+      );
+      await page.click('#stopBtn');
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Stop not confirmed'
+          && Array.from(document.querySelectorAll('.message.note'))
+            .some(node => node.querySelector('.content')?.textContent.trim() === 'Stop not confirmed — the server did not answer.'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      await firstCheck;
+      await delay(4000);
+      assert.strictEqual(service.getSession(sessionId).running, true, 'the server had not stopped yet');
+      service.stop(sessionId);
+      for (let i = 0; i < 200 && service.getSession(sessionId).running; i++) await delay(25);
+      assert.strictEqual(service.getSession(sessionId).running, false, 'the server stopped the turn');
+      const saved = await (await fetch(`${base}/jarvis/session?id=${encodeURIComponent(sessionId)}`)).json();
+      assert.ok(
+        saved.session.transcript.some(entry => entry.type === 'note' && entry.text === 'Stopped by you.'),
+        'the stop note was saved long after the first page check'
+      );
+
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Stopped'
+          && Array.from(document.querySelectorAll('.message.note'))
+            .some(node => node.querySelector('.content')?.textContent.trim() === 'Stopped by you.'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.strictEqual(await page.locator('.message.note', { hasText: 'Stop not confirmed' }).count(), 0);
+      assert.strictEqual(await page.locator('.message.note', { hasText: 'Stopped by you.' }).count(), 1);
+      const announced = await page.evaluate(() => window.__announced || []);
+      const unconfirmedAt = announced.indexOf('Stop not confirmed');
+      const stoppedAt = announced.indexOf('Stopped', unconfirmedAt + 1);
+      assert.ok(
+        unconfirmedAt >= 0 && stoppedAt > unconfirmedAt,
+        `the page first reports unconfirmed and then Stopped (saw ${JSON.stringify(announced)})`
+      );
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('reconciles an unconfirmed stop when the tab becomes visible again', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const script = [
+      { message: { role: 'assistant', content: '', tool_calls: [toolCall('visible_reconcile_stop', 'system.exec', { command: 'echo never' })] } },
+      async request => {
+        if (request.signal?.aborted) {
+          const error = new Error('cancelled');
+          error.errorClass = 'cancelled';
+          throw error;
+        }
+        return { role: 'assistant', content: 'This should not run.' };
+      }
+    ];
+    const { server, base, service } = await startTestServer(script, { approvalTimeoutMs: 60000 });
+    const browser = await chromium.launch();
+    const errors = [];
+    let sessionChecks = 0;
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      page.on('response', response => {
+        if (response.url().includes('/jarvis/session?id=') && response.request().method() === 'GET') sessionChecks++;
+      });
+      await page.addInitScript(() => {
+        window.__announced = [];
+        document.addEventListener('DOMContentLoaded', () => {
+          const region = document.getElementById('statusAnnouncer');
+          if (!region) return;
+          new MutationObserver(() => {
+            const text = region.textContent.trim();
+            if (text) window.__announced.push(text);
+          }).observe(region, { childList: true, characterData: true, subtree: true });
+        });
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.fill('#input', 'Run the command, then I will stop it after the checks');
+      await page.click('#sendBtn');
+      await page.waitForSelector('.approval-card', { timeout: 20000 });
+      const sessionId = await page.evaluate(() => localStorage.getItem('jarvis.studio.lastSession.v1'));
+
+      // The stop request fails at once, so the page reports unconfirmed and
+      // runs its timed checks. The server does not stop the turn until all of
+      // them are over, so only returning to the tab can reconcile the note.
+      await page.evaluate(() => {
+        const original = window.fetch.bind(window);
+        window.fetch = (url, options) => {
+          if (String(url).includes('/jarvis/stop')) {
+            return Promise.reject(new TypeError('Failed to fetch'));
+          }
+          return original(url, options);
+        };
+      });
+      await page.click('#stopBtn');
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Stop not confirmed'
+          && Array.from(document.querySelectorAll('.message.note'))
+            .some(node => node.querySelector('.content')?.textContent.trim() === 'Stop not confirmed — the server did not answer.'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      for (let i = 0; i < 300 && sessionChecks < 4; i++) await delay(100);
+      assert.ok(sessionChecks >= 4, `all four timed checks ran (saw ${sessionChecks})`);
+      await delay(250);
+      assert.strictEqual(service.getSession(sessionId).running, true, 'the server had not stopped yet');
+      service.stop(sessionId);
+      for (let i = 0; i < 200 && service.getSession(sessionId).running; i++) await delay(25);
+      assert.strictEqual(service.getSession(sessionId).running, false, 'the server stopped the turn');
+      const saved = await (await fetch(`${base}/jarvis/session?id=${encodeURIComponent(sessionId)}`)).json();
+      assert.ok(saved.session.transcript.some(entry => entry.type === 'note' && entry.text === 'Stopped by you.'));
+      assert.strictEqual(await page.locator('#statusText').textContent(), 'Stop not confirmed');
+
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Stopped'
+          && Array.from(document.querySelectorAll('.message.note'))
+            .some(node => node.querySelector('.content')?.textContent.trim() === 'Stopped by you.'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.strictEqual(await page.locator('.message.note', { hasText: 'Stop not confirmed' }).count(), 0);
+      assert.strictEqual(await page.locator('.message.note', { hasText: 'Stopped by you.' }).count(), 1);
+      const announced = await page.evaluate(() => window.__announced || []);
+      const unconfirmedAt = announced.indexOf('Stop not confirmed');
+      const stoppedAt = announced.indexOf('Stopped', unconfirmedAt + 1);
+      assert.ok(
+        unconfirmedAt >= 0 && stoppedAt > unconfirmedAt,
+        `the page first reports unconfirmed and then Stopped (saw ${JSON.stringify(announced)})`
+      );
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('reconciles an unconfirmed stop when the next message is sent', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const script = [
+      { message: { role: 'assistant', content: '', tool_calls: [toolCall('send_reconcile_stop', 'system.exec', { command: 'echo never' })] } },
+      { message: { role: 'assistant', content: 'All done, Sir.' } }
+    ];
+    const { server, base, service } = await startTestServer(script, { approvalTimeoutMs: 60000 });
+    const browser = await chromium.launch();
+    const errors = [];
+    let sessionChecks = 0;
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      page.on('response', response => {
+        if (response.url().includes('/jarvis/session?id=') && response.request().method() === 'GET') sessionChecks++;
+      });
+      await page.addInitScript(() => {
+        window.__announced = [];
+        document.addEventListener('DOMContentLoaded', () => {
+          const region = document.getElementById('statusAnnouncer');
+          if (!region) return;
+          new MutationObserver(() => {
+            const text = region.textContent.trim();
+            if (text) window.__announced.push(text);
+          }).observe(region, { childList: true, characterData: true, subtree: true });
+        });
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.fill('#input', 'Run the command, then I will stop it before the next send');
+      await page.click('#sendBtn');
+      await page.waitForSelector('.approval-card', { timeout: 20000 });
+      const sessionId = await page.evaluate(() => localStorage.getItem('jarvis.studio.lastSession.v1'));
+
+      // The stop request fails at once, so the page reports unconfirmed and
+      // runs its timed checks while the tab stays visible. The server stops
+      // the turn only after those checks, so only a later user action can
+      // reconcile the note.
+      await page.evaluate(() => {
+        const original = window.fetch.bind(window);
+        window.fetch = (url, options) => {
+          if (String(url).includes('/jarvis/stop')) {
+            return Promise.reject(new TypeError('Failed to fetch'));
+          }
+          return original(url, options);
+        };
+      });
+      await page.click('#stopBtn');
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Stop not confirmed'
+          && Array.from(document.querySelectorAll('.message.note'))
+            .some(node => node.querySelector('.content')?.textContent.trim() === 'Stop not confirmed — the server did not answer.'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      for (let i = 0; i < 300 && sessionChecks < 4; i++) await delay(100);
+      assert.ok(sessionChecks >= 4, `all four timed checks ran (saw ${sessionChecks})`);
+      await delay(250);
+      assert.strictEqual(service.getSession(sessionId).running, true, 'the server had not stopped yet');
+      service.stop(sessionId);
+      for (let i = 0; i < 200 && service.getSession(sessionId).running; i++) await delay(25);
+      assert.strictEqual(service.getSession(sessionId).running, false, 'the server stopped the turn');
+      const saved = await (await fetch(`${base}/jarvis/session?id=${encodeURIComponent(sessionId)}`)).json();
+      assert.ok(saved.session.transcript.some(entry => entry.type === 'note' && entry.text === 'Stopped by you.'));
+      assert.strictEqual(await page.locator('#statusText').textContent(), 'Stop not confirmed');
+
+      // Sending the next message is the user action that checks the waiting
+      // note before the new user entry makes the old one impossible to find.
+      await page.fill('#input', 'What next?');
+      await page.click('#sendBtn');
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Ready'
+          && Array.from(document.querySelectorAll('.message.note'))
+            .some(node => node.querySelector('.content')?.textContent.trim() === 'Stopped by you.'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.strictEqual(await page.locator('.message.note', { hasText: 'Stop not confirmed' }).count(), 0);
+      assert.strictEqual(await page.locator('.message.note', { hasText: 'Stopped by you.' }).count(), 1);
+      assert.strictEqual(await page.locator('.message.user', { hasText: 'What next?' }).count(), 1);
+      assert.match(await page.locator('.message.assistant').last().innerText(), /All done, Sir\./);
+      const announced = await page.evaluate(() => window.__announced || []);
+      const unconfirmedAt = announced.indexOf('Stop not confirmed');
+      const stoppedAt = announced.indexOf('Stopped', unconfirmedAt + 1);
+      assert.ok(
+        unconfirmedAt >= 0 && stoppedAt > unconfirmedAt,
+        `the page first reports unconfirmed and then Stopped (saw ${JSON.stringify(announced)})`
+      );
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('confirms an earlier unconfirmed stop after the next turn finishes', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const script = [
+      { message: { role: 'assistant', content: '', tool_calls: [toolCall('old_reconcile_stop', 'system.exec', { command: 'echo never' })] } },
+      { message: { role: 'assistant', content: 'All done, Sir.' } }
+    ];
+    const { server, base, service } = await startTestServer(script, { approvalTimeoutMs: 60000 });
+    const browser = await chromium.launch();
+    const errors = [];
+    let sessionChecks = 0;
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      page.on('response', response => {
+        if (response.url().includes('/jarvis/session?id=') && response.request().method() === 'GET') sessionChecks++;
+      });
+      await page.addInitScript(() => {
+        window.__announced = [];
+        window.__polite = [];
+        document.addEventListener('DOMContentLoaded', () => {
+          const region = document.getElementById('statusAnnouncer');
+          if (region) {
+            new MutationObserver(() => {
+              const text = region.textContent.trim();
+              if (text) window.__announced.push(text);
+            }).observe(region, { childList: true, characterData: true, subtree: true });
+          }
+          const polite = document.getElementById('backgroundAnnouncer');
+          if (polite) {
+            new MutationObserver(() => {
+              const text = polite.textContent.trim();
+              if (text) window.__polite.push(text);
+            }).observe(polite, { childList: true, characterData: true, subtree: true });
+          }
+        });
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.fill('#input', 'Stop this turn, then ask again');
+      await page.click('#sendBtn');
+      await page.waitForSelector('.approval-card', { timeout: 20000 });
+      const sessionId = await page.evaluate(() => localStorage.getItem('jarvis.studio.lastSession.v1'));
+
+      // The stop request fails and the server does not stop the turn until
+      // after all timed checks, so the page keeps the honest unconfirmed note.
+      await page.evaluate(() => {
+        const original = window.fetch.bind(window);
+        window.fetch = (url, options) => {
+          if (String(url).includes('/jarvis/stop')) {
+            return Promise.reject(new TypeError('Failed to fetch'));
+          }
+          return original(url, options);
+        };
+      });
+      await page.click('#stopBtn');
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Stop not confirmed'
+          && Array.from(document.querySelectorAll('.message.note'))
+            .some(node => node.querySelector('.content')?.textContent.trim() === 'Stop not confirmed — the server did not answer.'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      for (let i = 0; i < 300 && sessionChecks < 4; i++) await delay(100);
+      assert.ok(sessionChecks >= 4, `all four timed checks ran (saw ${sessionChecks})`);
+      await delay(250);
+      service.stop(sessionId);
+      for (let i = 0; i < 200 && service.getSession(sessionId).running; i++) await delay(25);
+      assert.strictEqual(service.getSession(sessionId).running, false, 'the server stopped the turn');
+
+      // The next message starts a new turn even though the old stop note is
+      // still unconfirmed: fail the send-time transcript read once so the page
+      // cannot confirm it before the new user entry is saved.
+      await page.evaluate(() => {
+        const original = window.fetch.bind(window);
+        let failSessionOnce = true;
+        window.fetch = (url, options = {}) => {
+          const target = String(url);
+          if (target.includes('/jarvis/stop')) {
+            return Promise.reject(new TypeError('Failed to fetch'));
+          }
+          if (failSessionOnce && target.includes('/jarvis/session?id=')
+            && (!options.method || options.method === 'GET')) {
+            failSessionOnce = false;
+            return Promise.resolve(new Response(
+              JSON.stringify({ error: 'temporarily unavailable' }),
+              { status: 503, headers: { 'Content-Type': 'application/json' } }
+            ));
+          }
+          return original(url, options);
+        };
+      });
+      await page.fill('#input', 'What next?');
+      await page.click('#sendBtn');
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Ready'
+          && Array.from(document.querySelectorAll('.message.assistant'))
+            .some(node => node.innerText.includes('All done, Sir.')),
+        null,
+        { timeout: UI_WAIT }
+      );
+
+      // After the new turn ends the waiting note is checked by its place in the
+      // transcript, so the old turn's stop is confirmed behind the new turn.
+      await page.waitForFunction(
+        () => !Array.from(document.querySelectorAll('.message.note'))
+          .some(node => node.querySelector('.content')?.textContent.trim() === 'Stop not confirmed — the server did not answer.')
+          && Array.from(document.querySelectorAll('.message.note'))
+            .some(node => node.querySelector('.content')?.textContent.trim() === 'Stopped by you.'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.strictEqual(await page.locator('.message.note', { hasText: 'Stopped by you.' }).count(), 1);
+      assert.strictEqual(await page.locator('.message.note', { hasText: 'Stop not confirmed' }).count(), 0);
+      assert.strictEqual(await page.locator('.message.user').count(), 2);
+      const noteBeforeNewTurn = await page.evaluate(() => {
+        const nodes = [...document.querySelectorAll('#messages .message')];
+        const note = nodes.findIndex(node => node.classList.contains('note')
+          && node.querySelector('.content')?.textContent.trim() === 'Stopped by you.');
+        const lastUser = nodes.map(node => node.classList.contains('user')).lastIndexOf(true);
+        return note >= 0 && note < lastUser;
+      });
+      assert.ok(noteBeforeNewTurn, 'the old stop note stays with its turn');
+      assert.strictEqual(await page.locator('#statusText').textContent(), 'Ready');
+      await page.waitForFunction(
+        () => (window.__polite || []).includes('Earlier stop confirmed'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      const announced = await page.evaluate(() => window.__announced || []);
+      assert.ok(!announced.includes('Stopped'), `an old note does not take over the assertive region (saw ${JSON.stringify(announced)})`);
+      const polite = await page.evaluate(() => window.__polite || []);
+      assert.ok(polite.includes('Earlier stop confirmed'), `the earlier stop is confirmed politely (saw ${JSON.stringify(polite)})`);
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('replaces an unconfirmed stop note when a replayed stop event arrives', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const { server, base, service } = await startTestServer([]);
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      // The chat response is a stream this test controls. A failed stop then
+      // leaves the fake stream readable, so a replayed `stopped` event can
+      // arrive after the local "Stop not confirmed" note, exactly the race
+      // that used to add a second note.
+      await page.addInitScript(() => {
+        const original = window.fetch.bind(window);
+        window.fetch = async (url, options = {}) => {
+          const target = String(url);
+          if (target.includes('/jarvis/chat')) {
+            const stream = new ReadableStream({
+              start(controller) { window.__chatController = controller; }
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream' }
+            });
+          }
+          if (target.includes('/jarvis/stop')) {
+            return Promise.reject(new TypeError('Failed to fetch'));
+          }
+          return original(url, options);
+        };
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.fill('#input', 'Stop this turn before the event replays');
+      await page.click('#sendBtn');
+      await page.waitForFunction(() => Boolean(window.__chatController), null, { timeout: UI_WAIT });
+
+      await page.click('#stopBtn');
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Stop not confirmed'
+          && Array.from(document.querySelectorAll('.message.note'))
+            .some(node => node.querySelector('.content')?.textContent.trim() === 'Stop not confirmed — the server did not answer.'),
+        null,
+        { timeout: UI_WAIT }
+      );
+
+      await page.evaluate(() => {
+        window.__chatController.enqueue(new TextEncoder().encode('data: {"type":"stopped"}\n\n'));
+      });
+      await page.waitForFunction(
+        () => Array.from(document.querySelectorAll('.message.note'))
+          .some(node => node.querySelector('.content')?.textContent.trim() === 'Stopped by you.'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      await delay(150);
+
+      assert.strictEqual(
+        await page.locator('.message.note', { hasText: 'Stop not confirmed' }).count(),
+        0,
+        'the local unconfirmed note is replaced'
+      );
+      assert.strictEqual(
+        await page.locator('.message.note', { hasText: 'Stopped by you.' }).count(),
+        1,
+        'the replayed event adds no second note'
+      );
+      assert.strictEqual(await page.locator('#statusText').textContent(), 'Stopped');
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
   it('asks once before a conversation uses a folder outside the workspace', async t => {
     if (!playwrightAvailable) return t.skip('Playwright browser not installed');
 
@@ -407,7 +1423,13 @@ describe('Jarvis Studio real-browser UI', () => {
 
       await page.fill('#input', 'Use the wide folder');
       await page.click('#sendBtn');
-      await page.waitForSelector('.message.assistant .content', { timeout: 20000 });
+      // The answer streams in, so wait for the final text instead of reading
+      // the element as soon as it exists (which can be a partial word).
+      await page.waitForFunction(
+        () => /All done/.test(document.querySelector('.message.assistant .content')?.innerText || ''),
+        null,
+        { timeout: 20000 }
+      );
       assert.match(await page.locator('.message.assistant .content').first().innerText(), /All done/);
 
       // The conversation really moved, and the automatic widening is audited.
@@ -518,11 +1540,10 @@ describe('Jarvis Studio real-browser UI', () => {
         { timeout: UI_WAIT }
       );
       // With the panel closed only the badge total is needed, so the refresh
-      // must ask for one row, not a whole page.
-      assert.ok(
-        auditRequests.some(url => /[?&]limit=1(&|$)/.test(url)),
-        'the closed panel asks for one row'
-      );
+      // must ask for a count-only response, not a whole page.
+      const closedAudit = auditRequests.find(url => /[?&]limit=1(&|$)/.test(url));
+      assert.ok(closedAudit, 'the closed panel asks for one row');
+      assert.match(closedAudit, /[?&]countOnly=1(&|$)/, 'the closed panel asks for a count-only response');
 
       // The log says "Showing X of Y decisions": X is the page of rows, Y is
       // how many match the filters. The sidebar badge keeps the whole-log count.
@@ -537,6 +1558,8 @@ describe('Jarvis Studio real-browser UI', () => {
         auditRequests.some(url => /[?&]limit=200(&|$)/.test(url)),
         'opening the panel asks for a full page'
       );
+      const openAudit = auditRequests.find(url => /[?&]limit=200(&|$)/.test(url));
+      assert.ok(!/[?&]countOnly=1(&|$)/.test(openAudit), 'the open panel needs its rows');
       const shownBefore = Number((await page.locator('#auditShown').textContent()).trim());
       const matchedBefore = Number((await page.locator('#auditMatched').textContent()).trim());
       const badgeBefore = Number((await page.locator('#auditCount').textContent()).trim());
@@ -706,6 +1729,315 @@ describe('Jarvis Studio real-browser UI', () => {
     }
   });
 
+  it('labels timeouts, cancellations, clears and widenings honestly in the log and export', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const { server, base, service } = await startTestServer([]);
+    // Oldest first; the panel shows newest first. A timeout and a cancellation
+    // are refusals but not denials, while a clear and a widening are settings
+    // changes; none of them is an approved action. The panel and the export
+    // use the same words.
+    const decisions = [
+      { label: 'Approved call', approved: true, decidedBy: 'ui' },
+      { label: 'Denied call', approved: false, decidedBy: 'ui' },
+      { label: 'Timed out call', approved: false, decidedBy: 'timeout' },
+      { label: 'Cancelled call', approved: false, decidedBy: 'cancelled' },
+      { label: 'Cleared call', approved: false, decidedBy: 'ui', outcome: 'cleared' },
+      { label: 'Changed call', approved: true, decidedBy: 'ui', outcome: 'changed' }
+    ];
+    for (const decision of decisions) {
+      jarvisStore.audit(service.env, {
+        approvalId: `ap_${decision.label}`,
+        tool: 'system.exec',
+        summary: decision.label,
+        ...decision
+      });
+    }
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      // The export name uses local time. At the fixed instant below, UTC+14 is
+      // already the next day, so a UTC stamp cannot pass these assertions.
+      const context = await browser.newContext({ timezoneId: 'Pacific/Kiritimati' });
+      const page = await context.newPage();
+      await page.clock.install({ time: new Date('2026-12-14T23:30:00Z') });
+      await page.clock.setFixedTime(new Date('2026-12-14T23:30:00Z'));
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      // Keep the exported Blob and download name so the CSV text and file name
+      // can be read after the download.
+      await page.addInitScript(() => {
+        window.__jarvisBlobs = [];
+        window.__jarvisDownloads = [];
+        window.__auditProgress = [];
+        window.__announcements = [];
+        document.addEventListener('DOMContentLoaded', () => {
+          // Export announcements belong to the polite background region; keep
+          // every message so the test can check the sequence.
+          const background = document.getElementById('backgroundAnnouncer');
+          if (background) {
+            new MutationObserver(() => {
+              if (background.textContent) window.__announcements.push(background.textContent);
+            }).observe(background, { childList: true, characterData: true, subtree: true });
+          }
+          const progress = document.getElementById('auditExportProgress');
+          if (!progress) return;
+          new MutationObserver(() => {
+            if (!progress.hidden) window.__auditProgress.push(progress.textContent);
+          }).observe(progress, {
+            childList: true,
+            characterData: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['hidden']
+          });
+        });
+        const create = URL.createObjectURL.bind(URL);
+        URL.createObjectURL = blob => {
+          window.__jarvisBlobs.push(blob);
+          return create(blob);
+        };
+        const click = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function() {
+          if (this.download) window.__jarvisDownloads.push(this.download);
+          return click.call(this);
+        };
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(
+        () => document.querySelector('#auditCount')?.textContent === '6',
+        null,
+        { timeout: UI_WAIT }
+      );
+      await page.click('#auditBtn');
+      await page.waitForFunction(
+        () => document.querySelectorAll('#auditList .audit-item').length === 6,
+        null,
+        { timeout: UI_WAIT }
+      );
+
+      const rows = await page.$$eval('#auditList .audit-item', items => items.map(item => ({
+        state: item.querySelector('.audit-state')?.textContent.trim(),
+        className: item.className,
+        summary: item.querySelector('.audit-summary')?.textContent.trim()
+      })));
+      assert.deepStrictEqual(
+        rows.map(row => row.state),
+        ['changed', 'cleared', 'cancelled', 'timed out', 'denied', 'approved']
+      );
+      assert.ok(rows[0].className.includes('changed'));
+      assert.ok(rows[1].className.includes('cleared'));
+      assert.ok(rows[2].className.includes('cancelled'));
+      assert.ok(rows[3].className.includes('timeout'));
+      assert.ok(rows[4].className.includes('denied'));
+      assert.ok(rows[5].className.includes('approved'));
+
+      // The Denied radio asks for real denials only. The timeout and the
+      // cancellation are refusals, but no person denied them.
+      await page.click('input[name="auditFilter"][value="denied"]');
+      await page.waitForFunction(
+        () => document.querySelectorAll('#auditList .audit-item').length === 1,
+        null,
+        { timeout: UI_WAIT }
+      );
+      const deniedRows = await page.$$eval('#auditList .audit-item', items => items.map(item => ({
+        state: item.querySelector('.audit-state')?.textContent.trim(),
+        summary: item.querySelector('.audit-summary')?.textContent.trim()
+      })));
+      assert.deepStrictEqual(deniedRows, [{ state: 'denied', summary: 'Denied call' }]);
+      assert.strictEqual((await page.locator('#auditMatched').textContent()).trim(), '1');
+
+      // The changed row has approved=true, but it is a settings change, so the
+      // Approved radio must not list it as an approved action.
+      await page.click('input[name="auditFilter"][value="approved"]');
+      // Both filters leave one row, so wait for the row itself, not just the
+      // length, before reading it.
+      await page.waitForFunction(
+        () => {
+          const items = document.querySelectorAll('#auditList .audit-item');
+          return items.length === 1
+            && items[0].querySelector('.audit-state')?.textContent.trim() === 'approved';
+        },
+        null,
+        { timeout: UI_WAIT }
+      );
+      const approvedRows = await page.$$eval('#auditList .audit-item', items => items.map(item => ({
+        state: item.querySelector('.audit-state')?.textContent.trim(),
+        summary: item.querySelector('.audit-summary')?.textContent.trim()
+      })));
+      assert.deepStrictEqual(approvedRows, [{ state: 'approved', summary: 'Approved call' }]);
+      assert.strictEqual((await page.locator('#auditMatched').textContent()).trim(), '1');
+
+      // The Settings radio collects the clear and the widening, newest first.
+      await page.click('input[name="auditFilter"][value="settings"]');
+      await page.waitForFunction(
+        () => document.querySelectorAll('#auditList .audit-item').length === 2,
+        null,
+        { timeout: UI_WAIT }
+      );
+      const settingsRows = await page.$$eval('#auditList .audit-item', items => items.map(item => ({
+        state: item.querySelector('.audit-state')?.textContent.trim(),
+        summary: item.querySelector('.audit-summary')?.textContent.trim()
+      })));
+      assert.deepStrictEqual(settingsRows, [
+        { state: 'changed', summary: 'Changed call' },
+        { state: 'cleared', summary: 'Cleared call' }
+      ]);
+      assert.strictEqual((await page.locator('#auditMatched').textContent()).trim(), '2');
+
+      // A filtered export names the filter, so two files are easy to tell apart.
+      // Hold the audit response so the in-progress label is observable.
+      let releaseExport;
+      let exportHandled;
+      const exportGate = new Promise(resolve => { releaseExport = resolve; });
+      const handledExport = new Promise(resolve => { exportHandled = resolve; });
+      const auditRoute = '**/jarvis/audit**';
+      await page.route(auditRoute, async route => {
+        await exportGate;
+        try {
+          await route.continue();
+        } finally {
+          exportHandled();
+        }
+      });
+      // A chat announcement already sits in the assertive region. The export
+      // must leave it alone and speak through the polite background region.
+      await page.evaluate(() => {
+        document.getElementById('statusAnnouncer').textContent = 'chat status';
+      });
+      await page.click('#auditExportCsv');
+      await page.waitForFunction(
+        () => {
+          const csv = document.querySelector('#auditExportCsv');
+          const json = document.querySelector('#auditExportJson');
+          return csv?.textContent === 'Exporting…' && csv.disabled
+            && json?.textContent === 'Exporting…' && json.disabled
+            && csv.getAttribute('aria-busy') === 'true'
+            && json.getAttribute('aria-busy') === 'true'
+            && document.querySelector('#backgroundAnnouncer')?.textContent === 'Exporting approval log';
+        },
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.strictEqual(
+        (await page.locator('#backgroundAnnouncer').textContent()).trim(),
+        'Exporting approval log'
+      );
+      assert.strictEqual(
+        (await page.locator('#statusAnnouncer').textContent()).trim(),
+        'chat status',
+        'the export must not replace a chat announcement'
+      );
+      releaseExport();
+      await handledExport;
+      await page.unroute(auditRoute);
+      await page.waitForFunction(
+        () => document.querySelector('#auditExportCsv')?.textContent === 'Export CSV',
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.strictEqual(await page.locator('#auditExportJson').textContent(), 'Export JSON');
+      assert.strictEqual(await page.locator('#auditExportCsv').isEnabled(), true);
+      assert.strictEqual(await page.locator('#auditExportJson').getAttribute('aria-busy'), null);
+      assert.strictEqual(await page.locator('#auditExportCsv').getAttribute('aria-busy'), null);
+      // The polite region speaks one message at a time, so the result arrives
+      // after the start and progress lines instead of replacing them at once.
+      await page.waitForFunction(
+        () => document.querySelector('#backgroundAnnouncer')?.textContent === 'Exported 2 decisions as CSV.',
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.strictEqual(
+        (await page.locator('#statusAnnouncer').textContent()).trim(),
+        'chat status',
+        'the export result must not replace a chat announcement'
+      );
+      assert.strictEqual(
+        await page.locator('#toast').textContent(),
+        'Exported 2 decisions as CSV.'
+      );
+      const filteredName = await page.evaluate(() => (window.__jarvisDownloads || []).slice(-1)[0] || '');
+      assert.strictEqual(filteredName, 'jarvis-audit-settings-2026-12-15T13-30-00.csv');
+      const progressTexts = await page.evaluate(() => window.__auditProgress || []);
+      assert.ok(
+        progressTexts.includes('Exporting 2 of 2 decisions…'),
+        `the filtered export shows its progress (saw ${JSON.stringify(progressTexts)})`
+      );
+      const announcements = await page.evaluate(() => window.__announcements || []);
+      assert.ok(
+        announcements.includes('Exporting approval log')
+          && announcements.includes('Exporting 2 of 2 decisions…')
+          && announcements.includes('Exported 2 decisions as CSV.'),
+        `the background region announces start, progress and result (saw ${JSON.stringify(announcements)})`
+      );
+
+      await page.click('input[name="auditFilter"][value="all"]');
+      await page.waitForFunction(
+        () => document.querySelectorAll('#auditList .audit-item').length === 6,
+        null,
+        { timeout: UI_WAIT }
+      );
+
+      // The export uses the same outcome, so a timeout is not written as a
+      // denial into a file someone may keep and read later.
+      await page.evaluate(() => { window.__announcements = []; });
+      await page.click('#auditExportCsv');
+      await page.waitForFunction(
+        () => document.querySelector('#toast')?.textContent === 'Exported 6 decisions as CSV.',
+        null,
+        { timeout: UI_WAIT }
+      );
+      // Wait for the spoken result too; the toast is immediate but the polite
+      // region may still be reading the previous lines.
+      await page.waitForFunction(
+        () => (window.__announcements || []).includes('Exported 6 decisions as CSV.'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      const csv = await page.evaluate(async () => {
+        const blobs = window.__jarvisBlobs || [];
+        return blobs.length ? blobs[blobs.length - 1].text() : '';
+      });
+      assert.match(csv, /^at,outcome,decidedBy,/);
+      assert.ok(csv.includes('"cleared","ui"'), 'a settings change keeps its own outcome');
+      assert.ok(csv.includes('"changed","ui"'), 'a widening keeps its own outcome');
+      assert.ok(csv.includes('"timed out","timeout"'), 'the timeout row keeps its own outcome');
+      assert.ok(csv.includes('"cancelled","cancelled"'), 'the cancelled row keeps its own outcome');
+      assert.ok(csv.includes('"denied","ui"'), 'a real denial stays denied');
+      assert.ok(csv.includes('"approved","ui"'), 'an approval stays approved');
+
+      // An unfiltered export keeps the short name, without a filter word, and
+      // still uses local time rather than the UTC date.
+      const fullName = await page.evaluate(() => (window.__jarvisDownloads || []).slice(-1)[0] || '');
+      assert.strictEqual(fullName, 'jarvis-audit-2026-12-15T13-30-00.csv');
+      const allProgressTexts = await page.evaluate(() => window.__auditProgress || []);
+      assert.ok(
+        allProgressTexts.includes('Exporting 6 of 6 decisions…'),
+        `the full export shows its progress (saw ${JSON.stringify(allProgressTexts)})`
+      );
+      const allAnnouncements = await page.evaluate(() => window.__announcements || []);
+      assert.ok(
+        allAnnouncements.includes('Exporting 6 of 6 decisions…')
+          && allAnnouncements.includes('Exported 6 decisions as CSV.'),
+        `the background region announces progress and result (saw ${JSON.stringify(allAnnouncements)})`
+      );
+      assert.strictEqual(
+        (await page.locator('#statusAnnouncer').textContent()).trim(),
+        'chat status',
+        'later exports also leave chat announcements alone'
+      );
+
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
   it('shows a 30-day usage range, a context meter and compacts on request', async t => {
     if (!playwrightAvailable) return t.skip('Playwright browser not installed');
 
@@ -780,8 +2112,370 @@ describe('Jarvis Studio real-browser UI', () => {
         { timeout: 10000 }
       );
       assert.match(await page.locator('.message.note').last().innerText(), /compacted/i);
+      assert.strictEqual(
+        (await page.locator('#backgroundAnnouncer').textContent()).trim(),
+        'Context compacted',
+        'the manual compact result is announced politely'
+      );
       assert.ok(session.messages.length < 81, 'the model history really shrank');
 
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('announces fallback and compaction politely, not assertively', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const script = [
+      async request => {
+        request.onEvent({
+          type: 'llm_fallback',
+          from: 'test:fake-model',
+          to: 'test:backup-model',
+          reason: 'rate limited'
+        });
+        return { role: 'assistant', content: 'Switched to the backup model, Sir.' };
+      }
+    ];
+    const { server, base, service } = await startTestServer(script);
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      // Record what each live region says, so the test can prove which one
+      // received the informational event.
+      await page.addInitScript(() => {
+        window.__backgroundAnnounced = [];
+        window.__assertiveAnnounced = [];
+        document.addEventListener('DOMContentLoaded', () => {
+          const watch = (id, list) => {
+            const region = document.getElementById(id);
+            if (!region) return;
+            new MutationObserver(() => {
+              if (region.textContent) list.push(region.textContent);
+            }).observe(region, { childList: true, characterData: true, subtree: true });
+          };
+          watch('backgroundAnnouncer', window.__backgroundAnnounced);
+          watch('statusAnnouncer', window.__assertiveAnnounced);
+        });
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+
+      await page.fill('#input', 'Use a fallback model if you need one');
+      await page.click('#sendBtn');
+      await page.waitForFunction(
+        () => (window.__backgroundAnnounced || []).includes('Switching to fallback model'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.ok(
+        !(await page.evaluate(() => window.__assertiveAnnounced || []))
+          .includes('Switching to fallback model'),
+        'the fallback note is not assertive'
+      );
+      assert.match(await page.locator('.message.note').last().innerText(), /fallback/i);
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Ready',
+        null,
+        { timeout: UI_WAIT }
+      );
+
+      // A long history forces fitContext to compact during the next turn.
+      const sessionId = await page.evaluate(() => localStorage.getItem('jarvis.studio.lastSession.v1'));
+      const session = service.getSession(sessionId);
+      for (let i = 0; i < 40; i++) {
+        session.messages.push({ role: 'user', content: `step ${i} ${'x'.repeat(4000)}` });
+        session.messages.push({ role: 'assistant', content: `answer ${i} ${'y'.repeat(4000)}` });
+      }
+      await page.fill('#input', 'Now answer one short question');
+      await page.click('#sendBtn');
+      await page.waitForFunction(
+        () => (window.__backgroundAnnounced || []).includes('Context compacted'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.ok(
+        !(await page.evaluate(() => window.__assertiveAnnounced || []))
+          .includes('Context compacted'),
+        'the compaction note is not assertive'
+      );
+
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('speaks polite announcements one at a time', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const { server, base, service } = await startTestServer([
+      { message: { role: 'assistant', content: 'Ready, Sir.' } }
+    ]);
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      // Timestamp every change to the polite region so the test can see that a
+      // second message waited instead of replacing the first immediately.
+      await page.addInitScript(() => {
+        window.__polite = [];
+        document.addEventListener('DOMContentLoaded', () => {
+          const region = document.getElementById('backgroundAnnouncer');
+          if (!region) return;
+          new MutationObserver(() => {
+            const text = region.textContent.trim();
+            if (text) window.__polite.push({ text, at: Date.now() });
+          }).observe(region, { childList: true, characterData: true, subtree: true });
+        });
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+
+      // Two different confirmations back to back: turning auto-approve on is a
+      // synchronous toast, and the refresh toast follows the local audit
+      // request a few milliseconds later. Both use the polite region.
+      await page.evaluate(() => {
+        const auto = document.getElementById('autoApproveInput');
+        auto.checked = true;
+        auto.dispatchEvent(new Event('change'));
+        document.getElementById('auditRefresh').click();
+      });
+      const autoToast = 'Auto-approve is ON for normal actions. Deletes still ask twice.';
+      const refreshToast = 'Approval log refreshed.';
+      await page.waitForFunction(
+        text => (window.__polite || []).some(item => item.text === text),
+        refreshToast,
+        { timeout: UI_WAIT }
+      );
+
+      const spoken = await page.evaluate(() => window.__polite || []);
+      const first = spoken.findIndex(item => item.text === autoToast);
+      const second = spoken.findIndex(item => item.text === refreshToast);
+      assert.ok(
+        first >= 0 && second > first,
+        `both messages are spoken in order (saw ${JSON.stringify(spoken)})`
+      );
+      assert.ok(
+        spoken[second].at - spoken[first].at >= 1000,
+        `the second message waits for the first (saw ${JSON.stringify(spoken)})`
+      );
+
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('waits longer for a long polite announcement', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const { server, base, service } = await startTestServer([
+      { message: { role: 'assistant', content: 'Ready, Sir.' } }
+    ]);
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      await page.addInitScript(() => {
+        window.__polite = [];
+        document.addEventListener('DOMContentLoaded', () => {
+          const region = document.getElementById('backgroundAnnouncer');
+          if (!region) return;
+          new MutationObserver(() => {
+            const text = region.textContent.trim();
+            if (text) window.__polite.push({ text, at: Date.now() });
+          }).observe(region, { childList: true, characterData: true, subtree: true });
+        });
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+
+      // The auto-approve toast is a ten-word sentence (about 3 s of dwell at
+      // 300 ms per word); the short refresh toast must wait for it.
+      await page.evaluate(() => {
+        const auto = document.getElementById('autoApproveInput');
+        auto.checked = true;
+        auto.dispatchEvent(new Event('change'));
+        document.getElementById('auditRefresh').click();
+      });
+      const longToast = 'Auto-approve is ON for normal actions. Deletes still ask twice.';
+      const shortToast = 'Approval log refreshed.';
+      await page.waitForFunction(
+        text => (window.__polite || []).some(item => item.text === text),
+        shortToast,
+        { timeout: UI_WAIT }
+      );
+
+      const spoken = await page.evaluate(() => window.__polite || []);
+      const first = spoken.findIndex(item => item.text === longToast);
+      const second = spoken.findIndex(item => item.text === shortToast);
+      assert.ok(
+        first >= 0 && second > first,
+        `both messages are spoken in order (saw ${JSON.stringify(spoken)})`
+      );
+      assert.ok(
+        spoken[second].at - spoken[first].at >= 2500,
+        `the long message is given more time than the 1.4 s floor (saw ${JSON.stringify(spoken)})`
+      );
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('deduplicates a repeated waiting polite announcement', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const { server, base, service } = await startTestServer([
+      { message: { role: 'assistant', content: 'Ready, Sir.' } }
+    ]);
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      await page.addInitScript(() => {
+        window.__polite = [];
+        document.addEventListener('DOMContentLoaded', () => {
+          const region = document.getElementById('backgroundAnnouncer');
+          if (!region) return;
+          new MutationObserver(() => {
+            const text = region.textContent.trim();
+            if (text) window.__polite.push({ text, at: Date.now() });
+          }).observe(region, { childList: true, characterData: true, subtree: true });
+        });
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+
+      // X is spoken immediately. While it is on screen, queue A, then B, then
+      // A again in one tick. A is already waiting, so it must not be repeated
+      // after B.
+      await page.evaluate(() => {
+        const model = document.getElementById('modelSelect');
+        const option = document.createElement('option');
+        option.value = 'mock-model';
+        option.textContent = 'Mock model';
+        model.appendChild(option);
+        model.value = 'mock-model';
+        model.dispatchEvent(new Event('change'));
+        const dir = document.getElementById('workingDirInput');
+        dir.dispatchEvent(new Event('change'));
+        model.value = 'auto';
+        model.dispatchEvent(new Event('change'));
+        dir.dispatchEvent(new Event('change'));
+      });
+      const firstToast = 'Model selected.';
+      const repeatToast = 'Workspace updated for the next message.';
+      const secondToast = 'Using the free-model waterfall.';
+      await page.waitForFunction(
+        text => (window.__polite || []).some(item => item.text === text),
+        secondToast,
+        { timeout: UI_WAIT }
+      );
+      // Wait past secondToast's dwell so a queued duplicate would be spoken.
+      await delay(1700);
+
+      const spoken = await page.evaluate(() => window.__polite || []);
+      const texts = spoken.map(item => item.text);
+      assert.deepStrictEqual(
+        texts,
+        [firstToast, repeatToast, secondToast],
+        `each waiting announcement is spoken once in order (saw ${JSON.stringify(spoken)})`
+      );
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('speaks the same polite announcement again after it finishes', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const { server, base, service } = await startTestServer([
+      { message: { role: 'assistant', content: 'Ready, Sir.' } }
+    ]);
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(message.text());
+      });
+      await page.addInitScript(() => {
+        window.__polite = [];
+        document.addEventListener('DOMContentLoaded', () => {
+          const region = document.getElementById('backgroundAnnouncer');
+          if (!region) return;
+          new MutationObserver(() => {
+            const text = region.textContent.trim();
+            if (text) window.__polite.push({ text, at: Date.now() });
+          }).observe(region, { childList: true, characterData: true, subtree: true });
+        });
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+
+      const message = 'Using the free-model waterfall.';
+      const announce = () => page.evaluate(text => {
+        const model = document.getElementById('modelSelect');
+        model.value = 'auto';
+        model.dispatchEvent(new Event('change'));
+      });
+      await announce();
+      await page.waitForFunction(
+        text => (window.__polite || []).some(item => item.text === text),
+        message,
+        { timeout: UI_WAIT }
+      );
+      // Wait past the 1.4 s dwell so the region and backgroundSpoken clear.
+      await delay(1700);
+      await announce();
+      await page.waitForFunction(
+        text => (window.__polite || []).filter(item => item.text === text).length === 2,
+        message,
+        { timeout: UI_WAIT }
+      );
+
+      const spoken = await page.evaluate(() => window.__polite || []);
+      const times = spoken.filter(item => item.text === message).map(item => item.at);
+      assert.strictEqual(times.length, 2, `the same toast is spoken twice (saw ${JSON.stringify(spoken)})`);
+      assert.ok(times[1] - times[0] >= 1400, 'the second toast comes after the first dwell');
       assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
     } finally {
       await browser.close();

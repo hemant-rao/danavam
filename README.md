@@ -1,6 +1,6 @@
 # Danavam 🔥
 
-[![version](https://img.shields.io/badge/version-1.2.0-blue?style=for-the-badge)](https://github.com/hemant-rao/danavam/releases)
+[![version](https://img.shields.io/badge/version-1.3.0-blue?style=for-the-badge)](https://github.com/hemant-rao/danavam/releases)
 [![GitHub stars](https://img.shields.io/github/stars/hemant-rao/danavam?style=for-the-badge&logo=github&color=444)](https://github.com/hemant-rao/danavam)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](./LICENSE)
 [![node >= 22.13](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen?style=for-the-badge&logo=node.js)](https://nodejs.org)
@@ -77,7 +77,7 @@ npm install -g github:hemant-rao/danavam
 npm install -g danavam
 ```
 
-Both commands install the same `1.2.0` build.
+Both commands install the same `1.3.0` build.
 
 **2. Set up** (once — one command does everything):
 
@@ -103,6 +103,13 @@ danavam ask "open https://example.com and tell me the main heading"
 danavam chat              # interactive session: give tasks one after another
 claude danavam            # Claude Code through Danavam (your normal `claude` is untouched)
 ```
+
+`claude danavam` needs Claude Code itself. Install it on any OS with
+`npm install -g @anthropic-ai/claude-code` (macOS/Linux also:
+`curl -fsSL https://claude.ai/install.sh | bash`; Windows also:
+`irm https://claude.ai/install.ps1 | iex`). If you install it **after**
+`danavam setup`, run `danavam claude install` once and open a new terminal —
+[details](#installing-claude-code).
 
 That's it. Everything below is optional.
 
@@ -149,7 +156,7 @@ After that, pick the section you need from [Contents](#contents). You do not hav
 
 | I want to… | Go to |
 |---|---|
-| Understand what Danavam can do | [What's in 1.2.0](#whats-in-120) |
+| Understand what Danavam can do | [What's in 1.3.0](#whats-in-130) |
 | Give the AI one task | [Ask the AI to do things](#ask-the-ai-to-do-things-danavam-ask) |
 | Work interactively | [Work interactively](#work-interactively-danavam-chat) |
 | Use Claude Code with a free model | [Claude Code modes](#claude-code-normal-mode-vs-danavam-mode) |
@@ -162,10 +169,10 @@ After that, pick the section you need from [Contents](#contents). You do not hav
 
 ---
 
-## What's in 1.2.0
+## What's in 1.3.0
 
-Everything below ships in `1.2.0`. [CHANGELOG.md](./CHANGELOG.md) lists what changed
-since `1.1.0`, including four security fixes.
+Everything below ships in `1.3.0`. [CHANGELOG.md](./CHANGELOG.md) lists what changed
+since `1.2.0`, including the cross-platform `claude danavam` wrapper and a quiet self-test.
 
 | Area | What you get |
 |---|---|
@@ -174,7 +181,7 @@ since `1.1.0`, including four security fixes.
 | **Everyday AI** | `danavam ask` for one task, `danavam chat` for a session with live command hints. |
 | **Free-model manager** | `danavam free` shows every free model, its limits and what is left; usage warnings and an automatic waterfall keep work going. |
 | **Large code** | Model-aware context windows, tool-schema counting, automatic compaction and a retry when a prompt is too long. |
-| **Claude Code** | `claude danavam` uses any provider; normal `claude` is never changed. |
+| **Claude Code** | `claude danavam` uses any provider on macOS, Linux and Windows; normal `claude` is never changed. `danavam claude install` writes the wrapper again when Claude Code is installed after Danavam. |
 | **Other tools** | Aider, Cursor and Continue. |
 | **26 built-in tools** | Browser, shell, files, screenshots, forms, scraping and background processes. |
 | **Autonomous tasks** | 12 agents discover, plan, implement, validate, browser-test, review and report. |
@@ -183,6 +190,7 @@ since `1.1.0`, including four security fixes.
 | **Jarvis Studio** | Voice + chat assistant with the same free models and real tools, live tool cards with duration, copy buttons and arguments that survive a reload, a 7-day usage trend, approvals, a workspace-widening confirmation, memory and wake-word listening. |
 | **Schedules** | Cron, interval, file-watch, git and webhook triggers. |
 | **Learning** | `danavam improve` turns real use into lessons. |
+| **Honest reporting** | `danavam doctor` and `danavam claude status` name Claude Code and the `claude danavam` wrapper separately, print the install command for this OS, and say when a shell (fish, nushell, csh) cannot load the wrapper. |
 | **Safety** | Loopback-only proxy, token, file sandbox, command guard, two-step deletes, an SSRF guard that resolves names before opening them, and no telemetry. |
 
 ---
@@ -195,7 +203,7 @@ since `1.1.0`, including four security fixes.
 - [Your first 10 minutes](#your-first-10-minutes)
 - [Words you will see](#words-you-will-see)
 - [Choose your path](#choose-your-path)
-- [What's in 1.2.0](#whats-in-120)
+- [What's in 1.3.0](#whats-in-130)
 - [Everyday use](#everyday-use)
   - [Ask the AI to do things](#ask-the-ai-to-do-things-danavam-ask)
   - [Work interactively](#work-interactively-danavam-chat)
@@ -348,11 +356,45 @@ Danavam **never takes over** your normal `claude` command. The two modes live si
 |---|---|
 | `claude` | **Normal Claude Code** — your own login, model, settings and limits |
 | `claude danavam` | **Danavam mode** — Claude Code through Danavam (NVIDIA, Groq, OpenAI, OpenRouter…) |
-| `claude-danavam` | Same as `claude danavam`, for `cmd.exe` and shells without the PowerShell profile |
+| `claude-danavam` | Same as `claude danavam`, for `cmd.exe` and shells without the PowerShell profile (Windows) |
 | `danavam launch claude` | Same as `claude danavam`, in any terminal on any OS |
+| `danavam claude install` | Puts the `claude danavam` command back — run it if you installed Claude Code **after** Danavam |
+| `danavam claude status` | Shows whether Claude Code and `claude danavam` are both there, and whether plain `claude` is clean |
 | `danavam claude off` | Removes Danavam mode and stale redirects; open a new terminal, then confirm with `danavam claude status`. Also clears a non-Claude model left in `~/.claude/settings.json` |
 
-On Windows, setup adds a small `claude danavam` wrapper to your PowerShell profile — open a new PowerShell window once (or run `. $PROFILE.CurrentUserAllHosts`). On macOS/Linux use `danavam launch claude`.
+### Installing Claude Code
+
+Danavam does not install Claude Code. Install it yourself, on any OS:
+
+| OS | Command |
+|---|---|
+| macOS | `npm install -g @anthropic-ai/claude-code`  ·  or `curl -fsSL https://claude.ai/install.sh \| bash` |
+| Linux | `npm install -g @anthropic-ai/claude-code`  ·  or `curl -fsSL https://claude.ai/install.sh \| bash` |
+| Windows (PowerShell) | `npm install -g @anthropic-ai/claude-code`  ·  or `irm https://claude.ai/install.ps1 \| iex` |
+
+Check it with `claude --version`. The npm way needs Node.js 18+ (Danavam needs 22.13+ anyway).
+
+**Order does not matter.** If you installed Claude Code *after* `danavam setup`, run:
+
+```bash
+danavam claude install    # writes the `claude danavam` command
+```
+
+Then open a new terminal. `danavam claude status` and `danavam doctor` both report it when the command is missing.
+
+### Where `claude danavam` lives
+
+Setup writes a small wrapper so `claude danavam` works as a normal command:
+
+| OS | File | Reload without a new terminal |
+|---|---|---|
+| Windows | PowerShell profile (`$PROFILE.CurrentUserAllHosts`), plus a `claude-danavam.cmd` shim | `. $PROFILE.CurrentUserAllHosts` |
+| macOS | `~/.zshrc` (and `~/.bashrc` / `~/.bash_profile` if you have them) | `source ~/.zshrc` |
+| Linux | `~/.bashrc` (and `~/.zshrc` / `~/.bash_profile` if you have them) | `source ~/.bashrc` |
+
+If your shell is **fish, nushell, csh or tcsh**, it never loads a zsh/bash function, so `claude danavam` will not exist there. `danavam claude status` and `danavam doctor` say so, and `danavam launch claude` starts Danavam mode in any shell.
+
+The wrapper only intercepts `claude danavam`; every other `claude` command goes straight to Claude Code. If you already have your own `claude` function or alias, Danavam leaves it alone and tells you to use `danavam launch claude` instead. `danavam uninstall` removes the wrapper; `danavam claude off` keeps it, because its normal branch is what protects plain `claude` from stale variables.
 
 **Hard rule: plain `claude` must never call the Danavam proxy.** If it does, Claude Code can show a Claude model name while the request is answered by NVIDIA, Groq, OpenAI or OpenRouter. That is a configuration bug, not "normal Claude". Check it with:
 
@@ -756,7 +798,7 @@ danavam logs -l error
 | Variable | Default | Purpose |
 |---|---|---|
 | `DANAVAM_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error`, `silent` |
-| `DANAVAM_LOG_CONSOLE` | `1` (0 in tests) | `1` = log to console, `0` = disable console output |
+| `DANAVAM_LOG_CONSOLE` | `0` for the `danavam` CLI, `1` for the proxy server | `1` = also print structured log lines to the console. The CLI keeps them out of its own output, so `--version`, `--json` and the self-test report stay clean; the log file always has them |
 | `DANAVAM_LOG_FILE` | `1` | `1` = log to file, `0` = disable file logging |
 | `DANAVAM_LOG_JSON_CONSOLE` | `0` | `1` = output structured JSON to console |
 | `DANAVAM_LOG_DIR` | `~/.danavam/logs` | Custom log directory |
@@ -937,6 +979,7 @@ Every command has examples: run `danavam <command> --help`.
 | `danavam ask "<task>"` | Give the AI a task with browser + shell tools |
 | `danavam chat` | Interactive session: several tasks, shared conversation and browser |
 | `danavam selftest` | Live-test every feature on this machine (offline, ~30 s) |
+| | Its Security checks ask for paths outside the sandbox on purpose. The refusals are the expected result and are no longer printed as WARN/ERROR lines |
 | `danavam selftest --live` | …also test your key, streaming and tool use with the real AI |
 | `danavam doctor` | Diagnose problems and print the fix for each (`--online` also tests keys) |
 | `danavam status` | Configured tools, keys (masked), proxy and autostart state |
@@ -946,7 +989,8 @@ Every command has examples: run `danavam <command> --help`.
 | Command | What it does |
 |---|---|
 | `danavam claude <provider> [-m model]` | Configure Claude Code's Danavam mode |
-| `danavam claude status` | Show whether plain `claude` is clean or redirected |
+| `danavam claude status` | Show whether plain `claude` is clean or redirected, and whether Claude Code and `claude danavam` are installed |
+| `danavam claude install` | Write the `claude danavam` wrapper again (use it when Claude Code was installed after Danavam) |
 | `danavam claude off` | Back to normal Claude; removes stale proxy variables from settings and the Windows user environment |
 | `danavam aider\|cursor\|continue <provider>` | Configure another tool |
 | `danavam configure` | Guided configuration for one tool |
@@ -1017,22 +1061,23 @@ Every command has examples: run `danavam <command> --help`.
 - **Free models first.** The normal free-model waterfall picks the model. If one is rate-limited, Danavam moves to the next and shows a small note in the chat.
 - **Real tools, not pretend tools.** Jarvis builds a real `SmartExecutor` on first use and calls the same 26 guarded `system.*`, `browser.*` and `composite.*` tools, plus `jarvis.memory`, so it can read and write files, run commands, drive a visible browser and do multi-step research. Each call appears as a live card with its arguments and output. A failed tool is reported back to the model instead of stopping the turn. The **Danavam tools** panel also shows what can run here: browser and composite rows are greyed out with the reason in their tooltip when Playwright or its browser is missing, instead of failing only when called. That check looks for Playwright only, so the panel answers at once instead of waiting for the Claude Code probe. The tool card keeps a small redacted copy of the arguments (up to 2,000 characters), so a conversation reopened after a restart still shows the Arguments pane and its **Copy arguments** button; secrets are masked before the copy is saved.
 - **Approvals stay on.** Risky commands, pushes, publishes, deploys and deletes raise an approval card with **Allow once**, **Always allow `<tool>`**, **Allow everything** and **Deny**.
-  - Each card shows **Expires in `m:ss`** and counts down, so an unanswered request is visible instead of silently blocking the turn. When time runs out the action is refused, the card says time is up, and the decision is recorded as a `timeout`. The limit comes from `--approval-timeout <ms>` and defaults to 30 minutes.
+  - Each card shows **Expires in `m:ss`** and counts down, so an unanswered request is visible instead of silently blocking the turn. When time runs out the action is refused, the card says **Timed out**, and the decision is recorded as a `timeout`. The limit comes from `--approval-timeout <ms>` and defaults to 30 minutes.
+  - **Stop** cancels a waiting card: the page closes it as **Cancelled**, and the server records the same decision as `cancelled` in `/jarvis/audit`, because stopping aborts the stream that would otherwise carry the answer. The chat adds one **Stopped by you.** note and announces **Stopped**; a reload that replays the same event does not add a second note. If the model's answer has already arrived when the stop lands, the answer is kept and the note is saved after it, so a reload tells the same story. If the stop reaches the server after the turn has fully finished (`{ stopped: false }`), no note is added: the page reloads the saved answer if it had not arrived, shows **Already finished** and announces that the answer had already finished. If `/jarvis/stop` fails or does not answer within 5 seconds, the page aborts the request and shows **Stop not confirmed** with a **Stop not confirmed — the server did not answer.** note instead of claiming the turn stopped, because the request may never have reached the server or may have arrived after the answer finished. It then checks the saved transcript now and again after 1.5, 4.5 and 10.5 seconds: if the server did stop the turn, the note becomes **Stopped by you.**, the status changes to **Stopped**, and **Stopped** is announced; a replayed `stopped` event that arrives first confirms that same note in place instead of adding a second one. If the note is saved after those checks, returning to the tab checks the transcript once more, and sending the next message checks it again before the new turn starts. A note still unconfirmed when the new turn starts stays on screen and is checked again after that turn ends, plus on the next return or send; its place in the transcript identifies the old turn, so the old stop can be confirmed behind the new turn without changing the new turn's status or announcing **Stopped**; a screen-reader user then hears **Earlier stop confirmed** through the polite background region instead of being left with the earlier unconfirmed message.
   - **Allow once** approves just that call.
   - **Always allow `<tool>`** stops asking for that one tool in that one conversation. Every other tool still asks. The choice is saved on the conversation (`autoApproveTools`), survives a restart, is listed in **Settings → Tools allowed without asking**, and can be taken back there with one button (which writes its own audit line). Each automatic yes is still recorded with `decidedBy: "auto-approve"` and a note naming the tool.
   - **Allow everything** turns on the explicit full auto-approve flag for the conversation: normal actions then run without asking, every automatic yes is written to `~/.danavam/jarvis/audit.jsonl` with `decidedBy: "auto-approve"`, and the chat shows a note saying so.
   - The safety floor does not change: deletes still ask twice (two cards, 1 of 2 and 2 of 2) even with auto-approve on, and **neither** "always" button is offered or honoured for them; system-destroying commands (disk format, `rm -rf /`, shutdown, registry wipes) are always blocked; file tools stay inside the workspace folder and commands start there.
-  - The **Approval log** panel in the sidebar shows the newest 200 decisions — time, tool, summary, approved/denied and who decided — so automatic approvals are visible, not hidden. A **Load more** button pages through the rest of the log 200 at a time and says how many decisions are left, so a long history is not cut off at the first page. It has radio-button filters for **approved/denied** and **auto-approved/manual** (both really filter), says **Showing X of Y decisions** where X is the rows on screen and Y is how many decisions match the filters, and the sidebar badge keeps the whole-log count even while a filter is on. The badge is refreshed by every approval or auto-approval, and when the per-tool allow list is cleared or a workspace widening is confirmed, so it stays accurate while the log panel is closed. While the panel is closed that refresh asks for one row instead of the whole page, so a busy turn updates the badge without downloading the log. It can export every decision matching the current filters as **JSON** or **CSV**, paging through the whole log rather than only the rows on screen. In the CSV, a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'` so a spreadsheet shows it as text instead of running it as a formula. The log file is capped: once `audit.jsonl` passes 2 MB the oldest decisions are dropped so it never grows without bound.
+  - The **Approval log** panel in the sidebar shows the newest 200 decisions — time, tool, summary, the real outcome (`approved`, `denied`, `timed out`, `cancelled`, `cleared` or `changed`) and who decided — so automatic approvals are visible, not hidden. A **Load more** button pages through the rest of the log 200 at a time and says how many decisions are left, so a long history is not cut off at the first page. It has radio-button filters for **approved/denied/settings** and **auto-approved/manual** (both really filter; **Denied** means a person refused, so timed-out, cancelled and settings-change rows are not listed there; **Approved** leaves settings changes out too, and **Settings** collects the per-tool clears and workspace widenings), says **Showing X of Y decisions** where X is the rows on screen and Y is how many decisions match the filters, and the sidebar badge keeps the whole-log count even while a filter is on. The badge is refreshed by every approval or auto-approval, and when the per-tool allow list is cleared or a workspace widening is confirmed, so it stays accurate while the log panel is closed. While the panel is closed that refresh asks for a count-only response, which the server answers from a small cached total keyed by the file's size, so a busy turn updates the badge without downloading or parsing the log. It can export every decision matching the current filters as **JSON** or **CSV**, paging through the whole log rather than only the rows on screen. An export with a filter on puts the filter words in its file name (`jarvis-audit-settings-2026-...csv`), so two exports are easy to tell apart; an unfiltered export keeps the shorter `jarvis-audit-<time>` name. The time in the name is local time, the same time the panel shows. While a long export pages through the log, both buttons say **Exporting…** instead of only going grey and are marked busy for assistive technology, then return to their labels. A line above the list counts the pages (**Exporting 500 of 5000 decisions…**) as each one arrives. The start, each page count and the final row count are announced through a separate polite background region, so an export never interrupts a chat announcement or the reverse; model fallbacks, automatic context compaction and the manual Compact action use the same polite region instead of cutting into an approval or error. Toast notices (a copied result, a saved setting, a refused action) go through that region too, so every short confirmation is spoken without interrupting the chat. The region speaks one message at a time and waits longer for a long sentence — about 0.3 s per word, with a 1.4 s minimum and an 8 s maximum — so two confirmations close together do not cut each other off; a burst keeps the newest waiting messages and drops stale progress, so nothing is read after the work it describes has finished, and a message already waiting is not queued twice (A, B, A in one burst speaks A once). After the last message has had its reading time the region is cleared, so the same confirmation fired again later (for example clicking Refresh twice) is spoken again instead of being skipped as a duplicate. Both exports use an `outcome` field with the same word, so a timeout or a settings change is never saved as a denial. In the CSV, a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'` so a spreadsheet shows it as text instead of running it as a formula. The log file is capped: once `audit.jsonl` passes 2 MB the oldest decisions are dropped so it never grows without bound.
 - **Every tool card says why it ran.** A finished card carries a small badge — `you approved`, `tool allowed`, `allow all`, `auto-approved`, `denied`, `timed out` or `cancelled` — and a card with no badge needed no approval at all. The badge is saved with the conversation, so a reopened chat still explains why each call was allowed.
 - **Voice.** The microphone button uses the browser's speech recognition (Chrome or Edge). Replies can be spoken with a selected system voice, speed and language. Hands-free mode pauses the microphone while Jarvis answers, waits until the spoken reply finishes, then listens again. The wake word makes Jarvis send only speech that starts with “Jarvis …” or “Danavam …”.
-- **Memory and sessions.** Conversations and personal facts stay in `~/.danavam/jarvis/` (`sessions/`, `memory.json`, `audit.jsonl`). Say “remember that …” or use the Memory panel. Saved conversations reopen after a restart, and a message sent to a saved conversation continues it instead of quietly starting a new one. The sidebar and Usage panel read a small `sessions/index.json` summary cache instead of parsing every conversation on each request; it is rewritten when a conversation is saved and rebuilt from the folder when a file changes, a conversation is deleted or the cache is missing or corrupt. The final answer is revealed word by word; the whole reveal is capped at about a second, so a long answer is never padded. A saved conversation can be renamed from the sidebar (double-click) without opening it first.
+- **Memory and sessions.** Conversations and personal facts stay in `~/.danavam/jarvis/` (`sessions/`, `memory.json`, `audit.jsonl`). Say “remember that …” or use the Memory panel. Saved conversations reopen after a restart, and a message sent to a saved conversation continues it instead of quietly starting a new one. Deleting a conversation that is still running stops its turn and cancels any waiting approval first (audited as `cancelled`), and the unwinding turn cannot recreate the deleted conversation file. The sidebar and Usage panel read a small `sessions/index.json` summary cache instead of parsing every conversation on each request; it is rewritten when a conversation is saved and rebuilt from the folder when a file changes, a conversation is deleted or the cache is missing or corrupt. The final answer is revealed word by word; the whole reveal is capped at about a second, so a long answer is never padded. A saved conversation can be renamed from the sidebar (double-click) without opening it first; renaming a running conversation patches the live session in place, so **Stop** still stops its turn and later saves keep the new title.
 - **Usage, over a week or a month.** The Usage panel shows today's tokens, turns and tool calls, all-time totals, the number of conversations, and a bar list of recent days. The **7d / 30d** toggle switches the range; both come from the same per-day ledger each conversation already keeps (60 days), so no new storage format is involved. `GET /jarvis/usage?days=30` serves it; `days` is clamped to 1–60. Today's numbers come from that ledger, so reopening an older conversation does not inflate them.
-- **A context meter and manual compaction.** The small meter next to the composer shows how much of the model's window the conversation is using, measured on each turn. Click it to compact the conversation now: old tool results are shortened and the oldest steps are dropped with the same `fitContext` the turn loop uses, and the chat you can read is left untouched. `POST /jarvis/compact` does the same; it refuses with `409` while a turn is running.
+- **A context meter and manual compaction.** The small meter next to the composer shows how much of the model's window the conversation is using, measured on each turn. Click it to compact the conversation now: old tool results are shortened and the oldest steps are dropped with the same `fitContext` the turn loop uses, and the chat you can read is left untouched. The result (or "Nothing to compact yet.") is announced through the polite live region, so a screen reader hears the same note. `POST /jarvis/compact` does the same; it refuses with `409` while a turn is running.
 - **Text attachments as chips.** The paperclip puts each file beside the composer as a removable chip instead of pasting its text into the box, and `POST /jarvis/chat` carries them as a structured `attachments: [{ name, text }]` list. Up to 6 files, 24,000 characters per file and 32,000 characters per message (typed text plus attachments) — all three served by `GET /jarvis/status` and enforced again by the server. A file over the per-file limit offers to attach its first part, clearly marked as a beginning so Jarvis reads the rest from disk rather than treating it as whole. The transcript keeps only each file's name and size, so a reopened conversation does not replay a whole file into the chat. A refused send gives the draft and the chips back.
 - **A reload no longer loses a running turn.** Each turn's events are also kept in a small in-memory replay buffer (last 400 events). If the page reloads or the stream drops, the service holds the turn for a grace period (2 minutes by default) and the reopened page rejoins it through `GET /jarvis/events?id=<session>&since=<seq>`: the answer, the tool cards and any waiting approval come back. If nobody rejoins inside the grace period the service stops the turn itself, and pressing **Stop** still stops it immediately.
 - **Local only.** The studio binds to `127.0.0.1`, refuses non-loopback `Host` headers and cross-site requests, and sends nothing anywhere except your model provider.
 
-The **Workspace folder** setting limits file and command tools to one folder. The default is the folder where you start the studio. A folder outside that default asks for confirmation once (when you change the field or start a new conversation); accepting the change writes a `workspace` line to `~/.danavam/jarvis/audit.jsonl` with `decidedBy: "ui"`, and declining keeps the default. Conversations that already use a wider folder reopen without asking again. While a conversation is using a folder outside the default, a **Wide: `<folder>`** chip stays in the header (the full path is in its tooltip, and clicking it opens the setting), so the wider reach is visible between confirmations rather than only in the Approval log. The API enforces the same rule: `POST /jarvis/session` and `POST /jarvis/chat` return `428` with `code: "workspace_widening"` and the resolved `workingDir` unless the request also sends `allowWidening: true`. Choose a wider folder (for example `C:\`) only when you really want full system reach; approvals still apply.
+The **Workspace folder** setting limits file and command tools to one folder. The default is the folder where you start the studio. A folder outside that default asks for confirmation once (when you change the field or start a new conversation); accepting the change writes a `workspace` line to `~/.danavam/jarvis/audit.jsonl` with `outcome: "changed"` and `decidedBy: "ui"`, and declining keeps the default. Conversations that already use a wider folder reopen without asking again. While a conversation is using a folder outside the default, a **Wide: `<folder>`** chip stays in the header (the full path is in its tooltip, and clicking it opens the setting), so the wider reach is visible between confirmations rather than only in the Approval log. The API enforces the same rule: `POST /jarvis/session` and `POST /jarvis/chat` return `428` with `code: "workspace_widening"` and the resolved `workingDir` unless the request also sends `allowWidening: true`. Choose a wider folder (for example `C:\`) only when you really want full system reach; approvals still apply.
 
 Local HTTP API (loopback only; every state-changing request must send `Content-Type: application/json` and pass the same-origin check). `GET /jarvis/events` re-attaches a running turn, so it counts as state-changing and is same-origin too; every other `GET` only reads and stays open to the CLI:
 
@@ -1043,16 +1088,16 @@ Local HTTP API (loopback only; every state-changing request must send `Content-T
 | `GET /jarvis/models` | The free-first model list, with provider name, label, free flag, tool support and context window. |
 | `GET /jarvis/tools` | Every tool Jarvis can call, with its category, risk and availability (plus the reason an unavailable tool cannot run). |
 | `GET /jarvis/sessions` | Recent conversations, newest first, from the `sessions/index.json` summary cache. |
-| `GET /jarvis/session?id=` · `POST /jarvis/session` · `PATCH /jarvis/session` · `DELETE /jarvis/session?id=` | Read, create, rename (`{ id, title }`, 200 characters) and delete one conversation. |
+| `GET /jarvis/session?id=` · `POST /jarvis/session` · `PATCH /jarvis/session` · `DELETE /jarvis/session?id=` | Read, create, rename (`{ id, title }`, 200 characters) and delete one conversation. Renaming a running one keeps the live session attached to **Stop** and keeps the new title. Deleting a running one stops its turn and cancels its waiting approvals first, and its final saves do not bring the file back. |
 | `POST /jarvis/chat` | Run one turn and stream SSE events. Body: `sessionId`, `text`, optional `attachments`, `workingDir`, `autoApprove`, `model`, `allowWidening`. |
 | `GET /jarvis/events?id=&since=` | Replay a running turn's buffered events after a page reload, and re-attach to it. Same-origin only. |
-| `POST /jarvis/stop` | Stop the running turn. |
+| `POST /jarvis/stop` | Stop the running turn now and cancel a waiting approval (audited as `cancelled`). Answers `{ stopped: false }` when no turn is running; the page then keeps the saved answer and reports that it had already finished. If the request fails or does not answer within 5 seconds, the page aborts it, reports **Stop not confirmed**, and re-checks the saved transcript four times over the next 10 seconds, then once more whenever the tab becomes visible or the next message is sent, keeping the check armed across a new turn so an old note is confirmed after it ends (announced politely as **Earlier stop confirmed** rather than changing the new turn's status), to update the note and status to **Stopped** if the server did stop the turn; a replayed `stopped` event confirms the temporary note in place instead of adding a second one. |
 | `POST /jarvis/approve` | Answer an approval card. Body: `sessionId`, `id`, `approved`, and optionally `alwaysTool` (this tool, this conversation) or `always` (everything). |
-| `POST /jarvis/approvals/clear` | Forget the per-tool allow list for one conversation and audit it. |
+| `POST /jarvis/approvals/clear` | Forget the per-tool allow list for one conversation (audited as `cleared`). |
 | `POST /jarvis/compact` | Compact one conversation's model history now. |
 | `GET /jarvis/usage?days=N` | Totals plus an N-day trend (1–60, default 7). |
 | `GET /jarvis/memory` · `POST /jarvis/memory` | Read facts, or run `add`, `list`, `forget`, `edit`, `search`, `export`, `import`, `forgetAll`. A refused action answers `400`. |
-| `GET /jarvis/audit?limit=&offset=&approved=&autoApproved=` | The newest approval decisions first (1–500 per page), the whole-log `total`, and `matched` (decisions passing the filters before the limit). `offset` pages through the filtered list, newest first. |
+| `GET /jarvis/audit?limit=&offset=&approved=&autoApproved=&outcome=&countOnly=` | The newest approval decisions first (1-500 per page), the whole-log `total`, and `matched` (decisions passing the filters before the limit). `outcome` is `approved`, `denied`, `timeout`, `cancelled`, `cleared`, `changed` or `settings`; `denied` leaves timeouts, cancellations and settings changes (clears and widenings) out, `approved` leaves settings changes out too, and `settings` selects both kinds of settings change. `approved` and `autoApproved` are legacy boolean filters; `approved=true` leaves settings changes out and `approved=false` leaves clears out, so prefer `outcome`. `offset` pages through the filtered list, newest first. `countOnly=1` returns no rows and only the whole-log total (the closed-panel badge refresh), answered from a cached count while `audit.jsonl` is unchanged. |
 
 Environment variables, honoured both by `danavam jarvis studio` and by running the server directly (`node lib/jarvis-studio-server.js`): `JARVIS_PORT` (default `8084`), `JARVIS_OPEN=0` (do not open a browser), `JARVIS_WORKDIR` (default workspace). The CLI flags take precedence: `--port`, `--no-open`, `--workdir`, `--turns` (1–25), `--approval-timeout` (ms, ≥1000) and `--host` (loopback names only — anything else is clamped back to `127.0.0.1`).
 
@@ -1196,6 +1241,7 @@ Start with **`danavam doctor`** — it detects most problems and prints the fix.
 | Key rejected | `danavam validate claude nvidia`; create a new key and run `danavam claude nvidia` |
 | Model not found (404) | `danavam models`, then `danavam claude nvidia -m <model-id>` |
 | Rate-limited (429) | Free tiers have limits; wait a minute or pick another model |
+| `claude danavam` says "command not found" (or Claude treats `danavam` as a prompt) | Install Claude Code, then run `danavam claude install` and open a new terminal. `danavam claude status` shows both. [Details](#installing-claude-code) |
 | Browser tools unavailable | `danavam setup` (downloads Chromium) or `npx playwright install chromium`. In terminal Danavam mode, run `danavam claude auto on` once to refresh `claude danavam` and `~/.danavam/browser-mcp.json` |
 | Chat tab opens a separate browser window | That is normal and automatic: the chat uses the installed Chrome/Edge with a Danavam overlay. To use your everyday Chrome profile instead, run `danavam browser connect` once, tick "Allow remote debugging for this browser instance", then click Allow |
 | A browser tool says it needs Full access | Click, type, select and page `eval` are off in Safe mode. Tick **Full access** in the chat header (or start the chat with Full access) when you trust the folder and the page |
@@ -1435,7 +1481,7 @@ danavam import ~/danavam-backup.json
 | `DANAVAM_SKIP_LAUNCHER` | — | `1` = don't edit the PowerShell profile |
 | `DANAVAM_DEBUG` | — | `1` = print full error stacks |
 | `DANAVAM_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error`, `silent` |
-| `DANAVAM_LOG_CONSOLE` | `1` (0 in tests) | `1` = log to console, `0` = disable console output |
+| `DANAVAM_LOG_CONSOLE` | `0` for the `danavam` CLI, `1` for the proxy server | `1` = also print structured log lines to the console. The CLI keeps them out of its own output, so `--version`, `--json` and the self-test report stay clean; the log file always has them |
 | `DANAVAM_LOG_FILE` | `1` | `1` = log to file, `0` = disable file logging |
 | `DANAVAM_LOG_JSON_CONSOLE` | `0` | `1` = output structured JSON to console |
 | `DANAVAM_LOG_DIR` | `~/.danavam/logs` | Custom log directory |
@@ -1568,9 +1614,9 @@ npm run test:slow        # browser QA, slow attach, integration, orchestrator
 npm pack --dry-run       # list the files that will ship
 
 # Install this checkout exactly as npm will install it
-npm pack                 # builds danavam-1.2.0.tgz
-npm install -g ./danavam-1.2.0.tgz
-danavam --version        # must print 1.2.0
+npm pack                 # builds danavam-1.3.0.tgz
+npm install -g ./danavam-1.3.0.tgz
+danavam --version        # must print 1.3.0
 ```
 
 `npm test` does **not** cover everything: `test/browser-qa.test.js` and

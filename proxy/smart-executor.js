@@ -567,8 +567,13 @@ class SmartExecutor {
     this.pendingCloses = new Map();
     this.executionHistory = [];
     this.quiet = userConfig.quiet === true;
+    // Structured events ("Executing tool", "Strategy failed", ...). The
+    // self-test deliberately triggers security blocks, so it turns these off:
+    // otherwise a correct refusal is printed as WARN/ERROR and reads like a
+    // broken install. Everything else keeps logging as before.
+    this.logEvents = userConfig.logEvents !== false;
 
-    log.info('SmartExecutor initialized', {
+    if (this.logEvents) log.info('SmartExecutor initialized', {
       workingDir: this.userConfig.workingDir,
       preferredStrategy: this.userConfig.preferredStrategy,
       headless: this.userConfig.headless,
@@ -628,19 +633,19 @@ class SmartExecutor {
 
   // Use the new structured logger for important events
   _info(message, context) {
-    log.info(message, context);
+    if (this.logEvents) log.info(message, context);
   }
 
   _warn(message, context) {
-    log.warn(message, context);
+    if (this.logEvents) log.warn(message, context);
   }
 
   _error(message, context) {
-    log.error(message, context);
+    if (this.logEvents) log.error(message, context);
   }
 
   _debug(message, context) {
-    log.debug(message, context);
+    if (this.logEvents) log.debug(message, context);
   }
 
   /**
@@ -980,6 +985,12 @@ class SmartExecutor {
       try {
         // C016: Per-tool timeout with clear error shape
         const toolTimeout = this.userConfig.timeout || 60000;
+        // The timer must be cleared once the call settles. It was left
+        // running, so every tool call held an open 60 s timer: a short CLI
+        // command (and the self-test's child processes) sat idle for a
+        // minute before Node could exit. `unref()` as well, so a stray timer
+        // can never be the last thing keeping the process alive.
+        let timeoutHandle;
         const result = await Promise.race([
           this._executeWithStrategy(strategy, mappedToolName, safeParams, {
             ...context,
@@ -988,10 +999,14 @@ class SmartExecutor {
             attempt: i + 1,
             capabilities: caps
           }),
-          new Promise((_, reject) => 
-            setTimeout(() => reject(new Error(`Tool ${mappedToolName} timed out after ${toolTimeout}ms`)), toolTimeout)
-          )
-        ]);
+          new Promise((_, reject) => {
+            timeoutHandle = setTimeout(
+              () => reject(new Error(`Tool ${mappedToolName} timed out after ${toolTimeout}ms`)),
+              toolTimeout
+            );
+            if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref();
+          })
+        ]).finally(() => clearTimeout(timeoutHandle));
 
         // Remember the call for duplicate detection, but keep the fresh result.
         this._recentToolCalls.set(callKey, { timestamp: now });
@@ -1009,13 +1024,21 @@ class SmartExecutor {
 
       } catch (error) {
         lastError = error;
+
+        // A security block is the guard doing its job, not a fault: log it
+        // once, as a warning, and never as "failed". Three ERROR lines for a
+        // refusal that worked made a healthy install look broken.
+        if (error.securityBlock) {
+          this._warn('Blocked by the security guard (this is the guard working, not a fault)', {
+            tool: mappedToolName, strategy, reason: error.message
+          });
+          break;
+        }
+
         this._warn('Strategy failed', { strategy, tool: mappedToolName, error: error.message, attempt: i + 1, totalStrategies: strategies.length });
 
         // Security refusals must never be retried through another engine.
-        if (error.securityBlock || !this.userConfig.enableFallback || i === strategies.length - 1) {
-          if (error.securityBlock) {
-            this._error('Security block - not retrying', { strategy, tool: mappedToolName });
-          }
+        if (!this.userConfig.enableFallback || i === strategies.length - 1) {
           break;
         }
         
@@ -1025,7 +1048,9 @@ class SmartExecutor {
       }
     }
 
-    this._error('All strategies failed', { tool: mappedToolName, strategies: strategies.join(', '), lastError: lastError?.message });
+    if (!lastError?.securityBlock) {
+      this._error('All strategies failed', { tool: mappedToolName, strategies: strategies.join(', '), lastError: lastError?.message });
+    }
     this._recordFailure(mappedToolName, safeParams, lastError, { ...context, strategy: primaryStrategy });
     throw lastError || new Error(`All strategies failed for ${mappedToolName}`);
   }

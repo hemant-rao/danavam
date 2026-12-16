@@ -8,6 +8,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { spawnSync } = require('child_process');
 
 const SmartExecutor = require('../proxy/smart-executor');
 
@@ -207,6 +208,96 @@ describe('File tool round-trip', () => {
     await executor.execute('system.write', { path: relative, content: 'third value' }, { sessionId: 'cache-test' });
     const secondExec = await executor.execute('system.exec', { command }, { sessionId: 'cache-test' });
     assert.match(secondExec.stdout, /third value/);
+  });
+});
+
+describe('Tool timeout timer', () => {
+  // The per-tool timeout used to stay armed after the call settled, so every
+  // tool call left a 60 s timer behind: a short command, and the self-test's
+  // helper processes, could not exit for a minute after the work was done.
+  it('clears the timeout once the call settles', async () => {
+    const ex = new SmartExecutor({ workingDir: sandboxDir, quiet: true, logEvents: false, timeout: 60000 });
+    ex.capabilities = { playwright: false, browsers: [], claudeCode: false, claudeCodeVersion: null };
+
+    const before = process.getActiveResourcesInfo().filter(r => r === 'Timeout').length;
+    await ex.execute('system.write', { path: 'timer.txt', content: 'x' }, { sessionId: 'timer' });
+    await ex.execute('system.read', { path: 'timer.txt' }, { sessionId: 'timer' });
+    const after = process.getActiveResourcesInfo().filter(r => r === 'Timeout').length;
+
+    assert.ok(after <= before, `two calls left ${after - before} timer(s) armed`);
+  });
+
+  it('still times out a command that runs too long', async () => {
+    const ex = new SmartExecutor({ workingDir: sandboxDir, quiet: true, logEvents: false, timeout: 500, enableFallback: false });
+    ex.capabilities = { playwright: false, browsers: [], claudeCode: false, claudeCodeVersion: null };
+
+    await assert.rejects(
+      () => ex.execute('system.exec', { command: 'node -e "setTimeout(() => {}, 10000)"' }, { sessionId: 'timer' }),
+      /timed out after 500ms/
+    );
+  });
+});
+
+describe('Security block logging', () => {
+  // A refusal by the working-directory guard is the correct result, not a
+  // fault. It used to print three lines (Strategy failed / Security block -
+  // not retrying / All strategies failed) at WARN and ERROR, so a healthy
+  // install — and the self-test, which probes the guard on purpose — looked
+  // broken. It must now be one WARN line, and none at all with logEvents off.
+  function capture(ex) {
+    const lines = [];
+    for (const level of ['_info', '_warn', '_error']) {
+      const real = ex[level].bind(ex);
+      ex[level] = (message, context) => { lines.push({ level, message }); real(message, context); };
+    }
+    return lines;
+  }
+
+  it('logs one warning for a blocked path and no error', async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'danavam-outside-'));
+    fs.writeFileSync(path.join(outside, 'secret.txt'), 'outside');
+    const ex = new SmartExecutor({ workingDir: sandboxDir, quiet: true });
+    const lines = capture(ex);
+
+    await assert.rejects(
+      () => ex.execute('system.read', { path: path.join(outside, 'secret.txt') }, { sessionId: 'guard' }),
+      /outside the working directory/
+    );
+
+    const errors = lines.filter(l => l.level === '_error');
+    const warns = lines.filter(l => l.level === '_warn');
+    assert.deepStrictEqual(errors, [], 'a working guard must not log an error');
+    assert.strictEqual(warns.length, 1, `expected one warning, got ${JSON.stringify(warns)}`);
+    assert.match(warns[0].message, /Blocked by the security guard/);
+    fs.rmSync(outside, { recursive: true, force: true });
+  });
+
+  it('prints nothing on the console when logEvents is off (self-test mode)', () => {
+    // The self-test probes the guard on purpose, so its executor must stay
+    // silent. Checked in a child process with the console sink on, because
+    // that is exactly what a user saw during `danavam setup`.
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'danavam-outside-'));
+    const script = path.join(outside, 'probe.js');
+    fs.writeFileSync(script, `
+      const SmartExecutor = require(${JSON.stringify(path.join(__dirname, '..', 'proxy', 'smart-executor'))});
+      const ex = new SmartExecutor({ workingDir: process.argv[2], quiet: true, logEvents: process.argv[3] === 'on' });
+      // Skip the capability probe: this checks logging, not detection.
+      ex.capabilities = { playwright: false, browsers: [], claudeCode: false, claudeCodeVersion: null };
+      ex.execute('system.read', { path: process.argv[4] }, { sessionId: 'guard' }).catch(() => {});
+    `);
+    const env = { ...process.env, DANAVAM_LOG_CONSOLE: '1', DANAVAM_LOG_FILE: 'false' };
+    const target = path.join(outside, 'secret.txt');
+    fs.writeFileSync(target, 'outside');
+
+    const silent = spawnSync(process.execPath, [script, sandboxDir, 'off', target], { env, encoding: 'utf8' });
+    assert.strictEqual((silent.stdout + silent.stderr).trim(), '', `expected no output, got: ${silent.stdout}${silent.stderr}`);
+
+    const loud = spawnSync(process.execPath, [script, sandboxDir, 'on', target], { env, encoding: 'utf8' });
+    const output = loud.stdout + loud.stderr;
+    assert.match(output, /Blocked by the security guard/);
+    assert.ok(!/\[ERROR\]/.test(output), `a working guard must not log an error: ${output}`);
+
+    fs.rmSync(outside, { recursive: true, force: true });
   });
 });
 

@@ -1,6 +1,6 @@
 {
   "name": "danavam",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "One command connects Claude Code, Aider, Cursor and Continue to any AI provider (NVIDIA NIM and Groq free tiers, OpenAI, OpenRouter, Anthropic) — with a secure local proxy that lets the AI drive a real browser and your shell.",
   "main": "proxy/server.js",
   "bin": {

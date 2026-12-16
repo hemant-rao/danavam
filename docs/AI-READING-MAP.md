@@ -86,7 +86,7 @@ lib/
   chat-store.js              287  chat sessions on disk (~/.danavam/chats), validation, caps, list cache
   claude-chat.js             507  run the installed Claude Code CLI, profile env, stream-json parser, MCP args
   claude-env.js              316  classify/strip Danavam-owned ANTHROPIC_* vars; read/clear Windows User env
-  claude-launcher.js         168  managed `claude danavam` PowerShell/cmd wrapper (browser MCP, permission mode, normal-claude guard)
+  claude-launcher.js         340  managed `claude danavam` wrapper for PowerShell/cmd **and** zsh/bash (browser MCP, permission mode, normal-claude guard)
   chat-service.js            397  one live Claude turn per chat, persistence, browser events, per-chat MCP config
   browser-tools.js            76  browser tool names, the Safe/Full split and the shared browser prompt
   browser-mcp.js             351  stdio MCP server exposing only Danavam browser tools to Claude Code
@@ -101,17 +101,17 @@ lib/
   provider-health.js          191  per provider+model circuit breaker (~/.danavam/provider-health.json, DANAVAM_HEALTH=off)
   qa-cli.js                    83  `danavam qa [dir]`: browser QA of a web project, recorded as a task
   openjarvis.js              380  OpenJarvis bridge: CLI wrapper, agent mapping, skill/memory/daemon commands
-  jarvis-agent.js           1.5k  Jarvis Studio brain: ModelRouter + lazy SmartExecutor, approvals (session + per-tool), workspace gate, tool availability, attachments, context meter + compact, replay/detach, per-day usage + N-day trend, memory, sessions
-  jarvis-store.js            436  sessions (incl. autoApproveTools) + a rebuildable sessions/index.json summary cache, personal memory and the capped approval audit under ~/.danavam/jarvis (whole-log total + filtered matched, offset paging)
-  jarvis-studio-server.js    519  loopback HTTP + SSE API and static UI for Jarvis Studio
+  jarvis-agent.js           1.5k  Jarvis Studio brain: ModelRouter + lazy SmartExecutor, approvals (session + per-tool), workspace gate, tool availability, attachments, context meter + compact, replay/detach, stop-note reconciliation for a turn that finishes normally, per-day usage + N-day trend, memory, sessions (deleting a running one stops it and blocks late saves)
+  jarvis-store.js            527  sessions (incl. autoApproveTools) + a rebuildable sessions/index.json summary cache, personal memory and the capped approval audit under ~/.danavam/jarvis (whole-log total + filtered matched, outcome filters, legacy boolean filters that leave settings rows out, offset paging, count-only total with a size/mtime count cache; saveSession ignores a deleted session)
+  jarvis-studio-server.js    532  loopback HTTP + SSE API and static UI for Jarvis Studio
 
   center-ui/
     index.html                 155  dashboard markup
     app.js                    1.1k  dashboard logic (vanilla JS, no build step)
     app.css                    180  dashboard styles
-    jarvis-studio.html         389  Jarvis Studio page (chat, voice, settings, memory, usage 7d/30d, approval log, wide-workspace chip, context meter, attachment chips)
-    jarvis-studio.css          643  Jarvis Studio styles (reactor, tool cards + approval badges, unavailable tool rows, usage trend, approval cards + countdown, approval-log summary, chips, context meter)
-    jarvis-studio.js          2.4k  Jarvis Studio UI: SSE, replay/reconnect, speech, tool cards with saved arguments + approval badge, per-tool approvals, tool availability, approval-log filters/counts + one-row badge refresh when closed + Load more paging + export-all with formula-safe CSV, attachment chips, context meter, workspace chip, sessions, usage range
+    jarvis-studio.html         393  Jarvis Studio page (chat, voice, settings, memory, usage 7d/30d, approval log with Approved/Denied/Settings filters and an export progress line, assertive and polite live regions, wide-workspace chip, context meter, attachment chips)
+    jarvis-studio.css          648  Jarvis Studio styles (reactor, tool cards + approval badges, unavailable tool rows, usage trend, approval cards + countdown, approval-log summary + approved/denied/timed-out/cancelled/cleared/changed states + export progress line, chips, context meter)
+    jarvis-studio.js          2.8k  Jarvis Studio UI: SSE, replay/reconnect, speech, tool cards with saved arguments + approval badge, per-tool approvals, tool availability, approval-log filters/counts + count-only badge refresh when closed + Load more paging + export-all with filter-named files, local-time stamps, an Exporting… state with a page-count progress line announced through its own polite background region (start, each page, result) whose messages are queued one at a time (word-count dwell, 1.4 s floor, 8 s ceiling, current plus newest three waiting, duplicates skipped across screen and queue, region cleared after the last dwell so a later repeat speaks), informational fallback/compaction notices, the manual-compact result and every toast on the same polite region + formula-safe CSV + honest timeout/cancelled/cleared/changed log/export outcomes, approval cards + countdown + specific timeout/cancelled outcomes, stop closes waiting cards + notes and announces a stop once per turn (a replayed `stopped` event confirms a temporary note in place and adds no second bubble; `{ stopped: false }` reloads the saved transcript and reports **Already finished**; a hung or failed stop aborts after `STOP_TIMEOUT_MS` 5 s and reports **Stop not confirmed** instead of claiming Stopped, then checks the saved transcript four times over about 10 s, then again whenever the tab becomes visible or the next message is sent, and once after the next turn ends; the lookup is turn-relative so an old note is confirmed behind a new turn and announced politely as **Earlier stop confirmed**), attachment chips, context meter, workspace chip, sessions, usage range
 
 proxy/
   server.js                  2.5k  express server, API conversion, streaming, tool loop, health
@@ -131,8 +131,8 @@ test/
   auto-team.test.js           911  automatic detection, real debate, proxy injection/cache/stream/opt-out, concurrent dedupe, shared-run abort, usage ledger, operator cap
   center.test.js              255  dashboard API and browser page
   center-chat.test.js         577  dashboard Chat tab: store, stream parser, service, API, .cmd launch, MCP args
-  jarvis.test.js             1.7k  Jarvis Studio: store + audit rotation/counts, agent loop, real executor, approvals (session, per-tool, delete), approval notes, workspace gate, tool availability, attachments, replay/detach, context + compact, usage ranges, restart continuation, model/tool lists, audit, stop, HTTP/SSE API
-  jarvis-browser.test.js      964  real Chromium UI: send turn, approve tool, card copy/duration/approval badge, per-tool allow + clear, badge refresh after clear and workspace widening, closed-panel limit=1 vs open limit=200 audit requests, reloaded arguments, unavailable tool rows, ticking approval countdown, approval-log label + Approved/Denied filters + closed-panel badge + Load more paging + export-all with formula-safe CSV, attachment chips, 7d/30d usage, context meter + compact, reconnect after reload, phone-sized drawer + rename, workspace confirm + chip, console errors (skips without Playwright)
+  jarvis.test.js             2.1k  Jarvis Studio: store + audit rotation/counts/count-only cache/outcome filters, agent loop, real executor, approvals (session, per-tool, delete), approval notes, workspace gate, tool availability, attachments, replay/detach, context + compact, usage ranges, restart continuation, model/tool lists, audit, stop (including a stop during the answer reveal), deleting a running conversation (stops turn, cancels approval, no resurrection), renaming a running conversation (keeps stop control and title), HTTP/SSE API
+  jarvis-browser.test.js     2658  real Chromium UI: send turn, waits for the final streamed text before checking an answer, approve tool, card copy/duration/approval badge, real 400 ms timeout outcome label, stop cancels a waiting approval and a replayed `stopped` event does not duplicate its note, a late stop answered `{ stopped: false }` reloads the saved answer with no local stop note, a hung stop POST and a fast failed stop POST both reporting **Stop not confirmed** while the saved transcript keeps the completed answer, an unconfirmed stop reconciled to **Stopped** when the server actually processed it, one saved seconds later, one reconciled when the tab becomes visible again, one reconciled when the next message is sent, one confirmed after the next turn ends behind the new user message while the status stays **Ready** and the polite region speaks **Earlier stop confirmed**, one where a replayed `stopped` event confirms the temporary note in place, per-tool allow + clear, badge refresh after clear and workspace widening, closed-panel countOnly=1 vs open limit=200 audit requests, reloaded arguments, unavailable tool rows, ticking approval countdown, approval-log label + Approved/Denied/Settings filters (each excludes the other outcomes) + closed-panel badge + Load more paging + export-all with filter-named, local-time-stamped files, a held-route Exporting… check with aria-busy, a chat sentinel in the assertive region left untouched, polite background announcements, toast + fallback/compaction + manual-compact polite announcements, two polite toasts in one tick spoken in order at least a second apart, a long polite announcement waiting longer than the 1.4 s floor, an A-B-A burst speaking A only once, the same toast spoken again after its dwell, export progress counts, and formula-safe CSV + honest timeout/cancelled/cleared/changed log labels and export outcome, attachment chips, 7d/30d usage, context meter + compact, reconnect after reload, phone-sized drawer + rename, workspace confirm + chip, console errors (skips without Playwright)
   docs.test.js                145  the documentation gate: passes here, and really fails when docs fall behind
   experience.test.js          152  experience journal and self-improvement
   logger.test.js              282  structured logging, redaction, levels and rotation
@@ -358,8 +358,15 @@ Hindi, Chinese and emoji do not silently overflow the window.
 
 1. `bin/cli.js` (`ensureClaudeDanavamLauncher`) writes
    `~/.danavam/browser-mcp.json` (`ensureDanavamBrowserMcpConfig`) and a managed
-   PowerShell function / `.cmd` shim from `lib/claude-launcher.js`
-   (`buildLauncherBlock`).
+   wrapper from `lib/claude-launcher.js`: a PowerShell function plus a `.cmd`
+   shim on Windows (`buildLauncherBlock`), a shell function in `~/.zshrc`,
+   `~/.bashrc` and `~/.bash_profile` on macOS and Linux
+   (`buildPosixLauncherBlock`, `posixProfileCandidates`,
+   `ensurePosixClaudeDanavamLauncher`). Both platforms write through
+   `insertManagedBlock` / `applyManagedBlock`.
+   `danavam claude install` rewrites it on demand — the repair when Claude Code
+   was installed after Danavam. `claudeLauncherState()` is what
+   `danavam claude status` and `danavam doctor` report.
 2. The wrapper passes `--settings ~/.danavam/claude-settings.json`,
    `--mcp-config ~/.danavam/browser-mcp.json`, `--append-system-prompt` and the
    chosen `--permission-mode`. It sets `DANAVAM_BROWSER_PERMISSION_MODE` and
@@ -480,16 +487,16 @@ same-origin check):
 | `GET /jarvis/models` | `JarvisService.listModels` | `id`, `provider`, `providerName`, `label`, `free`, `tools`, `contextWindow` |
 | `GET /jarvis/tools` | `JarvisService.toolsWithCapabilities` | category, risk and availability from `lib/tool-registry.js` after capability detection |
 | `GET /jarvis/sessions` | `jarvisStore.listSessions` | newest first, from the `sessions/index.json` summary cache |
-| `GET/POST/PATCH/DELETE /jarvis/session` | `getSession`, `createSession`, `renameSession`, `deleteSession` | PATCH takes `{ id, title }` |
+| `GET/POST/PATCH/DELETE /jarvis/session` | `getSession`, `createSession`, `renameSession`, `deleteSession` | PATCH takes `{ id, title }` and patches the live session in place so a running turn keeps its controller and new title; DELETE stops a running turn and cancels waiting approvals first, and marks the live session deleted so late saves cannot recreate the file |
 | `POST /jarvis/chat` | `streamChat` → `JarvisService.chat` | SSE; body may carry `attachments` |
 | `GET /jarvis/events` | `JarvisService.events` | replay buffer + re-attach after a reload; same-origin (it changes state), listed in `STATEFUL_GETS` |
-| `POST /jarvis/stop` | `JarvisService.stop` | stops the running turn now |
+| `POST /jarvis/stop` | `JarvisService.stop` | stops the running turn now, cancelling a waiting approval as `cancelled`; a turn that still finishes normally saves one stop note in its `finally`; answers `{ stopped: false }` when no turn is running, and the page then keeps the saved answer and reports it had already finished; the page waits up to 5 s or a fast failure before reporting **Stop not confirmed**, then re-checks the saved transcript four times over the next 10 s, keeps the check armed across a new turn and checks again when the tab becomes visible, before the next message is sent, and after a new turn ends, updating the note and status to **Stopped** if the server confirmed it (announced politely as **Earlier stop confirmed** when the note belongs to an older turn); a replayed `stopped` event rewrites the temporary note instead of adding a second one |
 | `POST /jarvis/approve` | `JarvisService.decideApproval` | `always` (session) or `alwaysTool` (one tool) |
-| `POST /jarvis/approvals/clear` | `JarvisService.clearToolApprovals` | forgets the per-tool list, audited |
+| `POST /jarvis/approvals/clear` | `JarvisService.clearToolApprovals` | forgets the per-tool list, audited with `outcome: "cleared"` |
 | `POST /jarvis/compact` | `JarvisService.compact` | `409` while a turn runs |
 | `GET /jarvis/usage` | `JarvisService.usage` | `?days=N`, clamped 1–60, default 7 |
 | `GET/POST /jarvis/memory` | `memory`, `remember`, `forget`, `memoryAction` | tool actions are awaited; a refusal answers `400` |
-| `GET /jarvis/audit` | `JarvisService.auditLog` | `?limit=&offset=&approved=&autoApproved=`; returns `entries`, whole-log `total`, and `matched` before the limit |
+| `GET /jarvis/audit` | `JarvisService.auditLog` | `?limit=&offset=&approved=&autoApproved=&outcome=&countOnly=1`; returns `entries`, whole-log `total`, and `matched` before the limit; `countOnly=1` returns no rows and answers the whole-log total from a size/mtime cache; `outcome=denied` excludes timeout/cancelled/cleared/changed, `outcome=approved` excludes settings changes, and `outcome=settings` selects cleared + changed |
 
 One user turn:
 
@@ -538,7 +545,10 @@ One user turn:
 5. Sessions, transcript, usage, memory and the approval audit live under
    `~/.danavam/jarvis/`. Running turns stay in memory; `lib/jarvis-store.js`
    strips runtime fields (`controller`, `running`) before writing, so a
-   restart cannot leave a session permanently "running". `getSession` reloads
+   restart cannot leave a session permanently "running". Deleting a running
+   conversation calls `stop` and cancels waiting approvals first, marks the
+   live session object `deleted`, and `saveSession` ignores any later save
+   from its unwinding turn, so the deleted file is not recreated. `getSession` reloads
    a saved conversation from disk on first access after a restart and caches
    it, so the sidebar list still opens. The sidebar and Usage panel read
    summaries from `sessions/index.json`; every entry carries the file's size
@@ -546,21 +556,54 @@ One user turn:
    no longer matches, so an outside edit or a deleted file cannot be missed.
 6. `GET /jarvis/audit?limit=N&offset=M` returns the newest approval decisions
    first (1–500 per page) from the redacted `audit.jsonl`; the sidebar
-   **Approval log** renders them and refreshes after every approval or
+   **Approval log** renders them with the real outcome - `approved`, `denied`,
+   `timed out`, `cancelled`, `cleared` or `changed` - and refreshes after every approval or
    auto-approval, after a non-empty allow-list clear and after a confirmed
    workspace widening, even while the panel is closed (the badge stays
-   accurate). A closed panel asks for `limit=1` because only `total` is shown;
-   opening it loads the full page. Supports filter query parameters `approved=true|false` and
-   `autoApproved=true|false`; response includes `{ entries, total, matched }`
+   accurate). A closed panel sends `countOnly=1` because only `total` is shown,
+   and the store answers from a cached count keyed by the file's size and mtime
+   instead of parsing the log; opening the panel loads the full page. Supports filter query parameters `approved=true|false` (legacy: `true` leaves widenings out and `false` leaves clears out) and
+   `autoApproved=true|false` and `outcome=approved|denied|timeout|cancelled|cleared|changed|settings`;
+   `outcome=denied` keeps timeouts, cancellations and settings changes (clears
+   and widenings) out, because nobody denied those; `outcome=approved` keeps the
+   settings changes out too, and `outcome=settings` selects both kinds. Response
+   includes `{ entries, total, matched }`
    where `total` is the whole log and `matched` is the filtered count before
    the limit. `offset` pages through the filtered list, and the UI's
    **Load more (N left)** button appends the next page, drops a row that
    overlaps because a new decision arrived, and hides when nothing remains.
-   The UI maps its Approved/Denied radios to `true`/`false`, has filters for
-   both dimensions (All/Approved/Denied and All/Auto-approved/Manual), says
+   The UI maps its Approved/Denied/Settings radios to
+   `outcome=approved`/`outcome=denied`/`outcome=settings`,
+   has filters for both dimensions (All/Approved/Denied/Settings and All/Auto-approved/Manual), says
    "Showing X of Y decisions", keeps the all-time count on the sidebar badge,
    and exports every row matching the filters as JSON or CSV by paging the
-   API at 500 rows per request, not only the loaded page. CSV cells that start
+   API at 500 rows per request, not only the loaded page. `auditExportName`
+   puts the active outcome and auto/manual words in the file name (for example
+   `jarvis-audit-settings-...csv`); an unfiltered export keeps the short
+   `jarvis-audit-<time>` name. The time comes from `localExportStamp`, so it
+   matches the local times in the panel instead of a UTC date. While paging,
+   both buttons read **Exporting…** (disabled), carry `aria-busy`, and return
+   to their own labels afterwards; a line above the list counts the pages
+   (`Exporting 500 of 5000 decisions…`), and the polite background region
+   `#backgroundAnnouncer` announces the start, each page count and the final
+   count or error; model fallbacks, automatic context compaction, the manual
+   Compact action and every toast use the same region, so chat events on the
+   assertive `#statusAnnouncer` never collide with an export or a notice.
+   `announceInBackground` also queues the polite messages: `speakBackground`
+   writes one, waits `backgroundDwell(text)` — about
+   `BACKGROUND_DWELL_PER_WORD_MS` (300 ms) per word, clamped to
+   `BACKGROUND_DWELL_MS` (1400 ms) floor and `BACKGROUND_DWELL_MAX_MS`
+   (8000 ms) ceiling — then writes the next, so two confirmations close
+   together are both heard and a long sentence gets more time. A sentence equal
+   to `backgroundSpoken` or already in the queue is skipped, so A, B, A in one
+   burst speaks A once. When the last message's dwell ends and the queue is
+   empty, `speakBackground` clears `backgroundSpoken` and the region, so the
+   same announcement fired later is a new change and is spoken again. The
+   queue holds the current message plus the newest `BACKGROUND_QUEUE_MAX` (4)
+   waiting ones, so a burst of export progress cannot be read after the export
+   result. Both exports use the
+   same `outcome` (`approved`, `denied`, `timed out`, `cancelled`, `cleared`, `changed`) instead of
+   calling every refusal a denial. CSV cells that start
    with `=`, `+`, `-`, `@`, a tab or a carriage return are prefixed with `'`
    so a spreadsheet shows them as text instead of running them as a formula.
 7. **Pending approval badge:** the status pill shows a badge with the count of
@@ -582,8 +625,10 @@ One user turn:
     via a prompt. `PATCH /jarvis/session` endpoint accepts `id` and `title`
     (max 200 chars). `JarvisService.renameSession` loads a saved conversation
     through `getSession` first, so a row that has not been opened since a
-    restart can still be renamed. The list stays sorted newest-first by
-    `updatedAt`.
+    restart can still be renamed. It sets `title` on that live session object
+    and saves it rather than replacing the cached object, so a running turn
+    keeps its controller for **Stop** and its final saves keep the new title.
+    The list stays sorted newest-first by `updatedAt`.
 11. **Voice resilience and controls:** stop-speaking button appears when
     Jarvis speaks; push-to-talk visual indicator (Ctrl+Space shows cyan glow
     on mic); capped exponential backoff for `network`/`audio-capture` errors
@@ -600,7 +645,8 @@ One user turn:
     `sameWorkspacePath`); declining restores the previous/default folder. The
     exact confirmed folder is kept in memory and sent as `allowWidening: true`;
     the server still checks with `JarvisService.workspaceGate`, and
-    `_auditWorkspace` writes a `tool: "workspace"` line with `decidedBy: "ui"`.
+    `_auditWorkspace` writes a `tool: "workspace"` line with `outcome: "changed"`
+    and `decidedBy: "ui"`, so it is a settings change rather than an approval.
     Conversations that already use a wider folder mark it confirmed on open.
 14. **Usage panel:** the sidebar has a Usage panel showing today's tokens,
     turns, and tool calls, a Last 7 days bar list, plus all-time totals and
@@ -626,12 +672,18 @@ One user turn:
     Levels: debug, info, warn, error, silent. Events logged: server start/stop,
     chat start/end, tool calls (with arguments and results), approval requests/
     decisions, model responses, and errors. JSON or human-readable console
-    output. Controlled by `DANAVAM_LOG_*` env vars.
+    output. Controlled by `DANAVAM_LOG_*` env vars. `configureLogger` changes
+    the live config object in place and `child()` inherits it (`Object.create`),
+    so a change at runtime — `lib/selftest.js` turns the console sink off for
+    its run — reaches every module's child logger. An executor built with
+    `logEvents: false` logs no tool events at all, and a `securityBlock` is one
+    warning, never an error: the guard refusing a path is the expected result.
 15. **Accessibility:** focus trapping in modals with restoration on close,
     `role="alert"` and `aria-live="assertive"` on approval cards,
     `aria-live="assertive"` status announcer for tool/approval/status events,
+    `aria-live="polite"` background announcer for export progress, fallback/compaction, manual compact and toast notices, queued one message at a time with a word-count dwell (1.4 s floor, 8 s ceiling),
     `prefers-reduced-motion` media query disabling all animations/transitions,
-    `sr-only` status announcer, proper labels on all controls.
+    `sr-only` announcer elements, proper labels on all controls.
 16. **Text attachments as chips:** the paperclip reads a text file in the
     browser and pushes it onto `state.attachments`, rendered beside the
     composer by `renderAttachChips()`; the typed text is never touched.
@@ -664,7 +716,43 @@ One user turn:
     that timer. In the UI `resumeTurn` runs after `openSession`, replays the
     buffer through `handleEvent` (skipping the `user` event, already drawn) and
     then `pollReplay` polls every 700 ms until `running` is false. Pressing
-    **Stop** still stops the turn immediately.
+    **Stop** still stops the turn immediately; its note is drawn and announced
+    once per turn, so a replayed `stopped` event over a transcript that already
+    holds it adds no second bubble. If the model's answer has already landed,
+    `chat` finishes normally, so its `finally` appends the saved note once
+    (`stopNoted` keeps the cancelled branch from adding a second) and emits
+    `stopped`; the answer stays, with the note after it. If the stop POST
+    arrives after that `finally`, `/jarvis/stop` answers `{ stopped: false }`;
+    `stopChat` then adds no note, reloads the saved transcript when the final
+    had not arrived (`state.sawFinal` false), sets status **Already finished**
+    and announces "The answer had already finished". A true stop notes and
+    announces once, and `sendMessage`'s `finally` does not reset an aborted
+    turn's status to **Ready**. `stopChat` aborts the stop fetch after
+    `STOP_TIMEOUT_MS` (5000 ms); its catch applies `{ unconfirmed: true }` for
+    both a timeout and a fast network or HTTP failure, which shows **Stop not
+    confirmed**, adds the "Stop not confirmed — the server did not answer."
+    note and announces it (unless the stream already delivered the stop note),
+    so an unconfirmed stop is never misreported as stopped. That branch also
+    calls `reconcileUnconfirmedStop(sessionId, note)`, which arms
+    `pendingStopReconcile` at once and fetches the session now and again after
+    1.5, 4.5 and 10.5 s (`STOP_RECONCILE_DELAYS_MS`); when
+    `transcriptHasStopNote(transcript, userMessagesAfter(note))` finds
+    "Stopped by you." in the matching turn (0 is the newest turn, so counting
+    from the end also works after older entries are trimmed), it rewrites the
+    note to "Stopped by you."; only the newest idle turn sets **Stopped** and
+    announces **Stopped**, while an older note confirmed behind a new turn
+    leaves the status alone and calls
+    `announceInBackground('Earlier stop confirmed')`. A replayed `stopped`
+    event confirms the temporary note in
+    place through `stopNoteForCurrentTurn` instead of adding a second one, and
+    `checkSavedStopNote` returns early once the note is confirmed, before and
+    after its read. It stops retrying when the page switches conversation or
+    the note is removed, and a `stopped` event clears only a note from the
+    current turn. `pendingStopReconcile` stays armed across a new turn:
+    `reconcilePendingStopOnVisible` checks once on a `visibilitychange`,
+    `sendMessage` checks once before the next turn starts (the read is capped
+    by `STOP_SEND_CHECK_TIMEOUT_MS` = 2 s), and `sendMessage`'s `finally`
+    checks again after the new turn ends, so an old stop note still updates.
 19. **Wide-workspace chip:** `updateWideChip` shows a persistent `#wideChip`
     in the header whenever the conversation's folder is outside
     `state.defaultWorkingDir`, with the full path in its tooltip; clicking it
@@ -743,16 +831,19 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 | `unsafeBindReason` | `proxy/server.js` | refuse to listen off loopback without `DANAVAM_PROXY_TOKEN`; `startServer` never opens the socket then |
 | `runToolLoop` | `proxy/server.js` | call model → run tools → repeat |
 | `JarvisService.chat` / `requestApproval` | `lib/jarvis-agent.js` | Jarvis turn loop, tool calls and approval events; each request carries `expiresAt` from `approvalTimeoutMs` |
+| `JarvisService.deleteSession` | `lib/jarvis-agent.js` | stops a running turn and cancels waiting approvals before removing the conversation; the live object is marked deleted so `saveSession` cannot recreate it |
+| `JarvisService.renameSession` | `lib/jarvis-agent.js` | patches the live cached session in place and saves, so a running turn keeps Stop control and the new title |
 | `JarvisService.workspaceGate` / `_auditWorkspace` | `lib/jarvis-agent.js` | allow the default workspace and subfolders; require `allowWidening` outside it; audit a confirmed change |
 | `JarvisService.tools` / `toolsWithCapabilities` | `lib/jarvis-agent.js` | category, risk and availability; prefers the executor's browser-only scan, falls back to the full one, and lists everything when detection throws |
 | `transcriptInputJson` | `lib/jarvis-agent.js` | bounded redacted tool arguments saved on a `tool` transcript entry for reloaded cards |
 | `createJarvisServer` / `streamChat` | `lib/jarvis-studio-server.js` | loopback HTTP/SSE API and static UI; widening check before SSE |
 | `jarvisStore.saveSession` / `addFact` / `audit` | `lib/jarvis-store.js` | sessions, personal memory and approval audit |
-| `jarvisStore.readAudit` | `lib/jarvis-store.js` | whole-log `total`, filtered `matched` before the limit, newest page with `offset` |
+| `jarvisStore.readAudit` | `lib/jarvis-store.js` | whole-log `total`, filtered `matched` before the limit, newest page with `offset`; `countOnly` returns the total and no rows from the size/mtime cache; `outcome=denied` leaves timeout/cancelled/cleared/changed out, `outcome=approved` leaves settings changes out, and `outcome=settings` selects cleared + changed; the legacy `approved=true|false` also leaves changed/cleared rows out |
 | `jarvisStore.listSessions` / `sessionIndexFile` | `lib/jarvis-store.js` | index-backed session summaries; rebuilds when a stamp or id does not match |
 | `SmartExecutor.execute` | `proxy/smart-executor.js` | dispatch one tool call |
 | `detectCapabilities` / `detectBrowserCapabilities` / `_detectCapabilities` | `proxy/smart-executor.js` | full scan cached as `capabilities`; `detectBrowserCapabilities` passes `{ browserOnly: true }`, skips the Claude Code probe and caches separately in `_browserCapabilities`, so the full scan still decides routing |
 | `_guardCandidates` | `proxy/smart-executor.js` | normalise a command before classification |
+| `_info` / `_warn` / `_error` / `logEvents` | `proxy/smart-executor.js` | structured tool events. `logEvents: false` turns them off for a caller that triggers blocks on purpose (`lib/selftest.js`). A `securityBlock` is logged once as a warning and never as an error |
 | `_requireApproval` | `proxy/smart-executor.js` | call the approval handler |
 | `loadContext` / `maybeCompact` | `proxy/smart-executor.js` | proxy context window |
 | `markUntrusted` | `proxy/smart-executor.js` | prefix web/file content with `[UNTRUSTED CONTENT]` (C056) |
@@ -775,7 +866,9 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
 | `ChatService.send` | `lib/chat-service.js` | persist the user message, run the CLI, stream events |
 | `runClaudeTurn` | `lib/claude-chat.js` | spawn the CLI, parse one turn, kill the process tree |
 | `ChatService.writeBrowserMcpConfig` | `lib/chat-service.js` | per-chat `browser-mcp.json` (no secrets) and `--mcp-config` |
-| `buildLauncherBlock` / `stripManagedProfileBlocks` | `lib/claude-launcher.js` | managed `claude danavam` wrapper: `--mcp-config`, browser prompt, permission env, normal-claude guard |
+| `buildLauncherBlock` / `stripManagedProfileBlocks` | `lib/claude-launcher.js` | managed `claude danavam` wrapper (PowerShell): `--mcp-config`, browser prompt, permission env, normal-claude guard |
+| `buildPosixLauncherBlock` / `posixProfileCandidates` / `insertManagedBlock` | `lib/claude-launcher.js` | the same wrapper as a zsh/bash function, which start-up files it goes in, and the one writer both platforms use. `exec` runs the program after `unset -f claude`, never the `command` builtin, and `command -v claude` is tested in a subshell because it would otherwise find the function |
+| `claudeCodeInstalled` / `claudeCodeInstallHint` / `claudeLauncherState` | `bin/cli.js` | is Claude Code on PATH, how to install it on this OS, and whether `claude danavam` is really there (status, doctor, `danavam claude install`) |
 | `danavamOwnedEnv` / `stripDanavamEnv` | `lib/claude-env.js` | classify and remove only Danavam-owned `ANTHROPIC_*` vars before a normal Claude child runs |
 | `readPersistentDanavamEnv` / `clearPersistentDanavamEnv` | `lib/claude-env.js` | find and clear Windows User-scope redirects; report Machine scope |
 | `ensureDanavamBrowserMcpConfig` | `bin/cli.js` | write `~/.danavam/browser-mcp.json` for terminal Claude |
@@ -850,14 +943,32 @@ Test with a throwaway home: set `HOME` and `USERPROFILE` to a temp folder.
    The `handleEvent` function appends 'delta' tokens to the last assistant
    message and replaces that bubble with the `final` text (never a duplicate
    bubble). Approval cards show a countdown from the server's `expiresAt`
-   (`updateApprovalCountdowns`); it is removed when the decision arrives.
+   (`updateApprovalCountdowns`); it is removed when the decision arrives, and a
+   timeout card says **Timed out** instead of reading as a denial. **Stop**
+   aborts the chat stream, so `stopChat` closes the waiting cards itself as
+   **Cancelled** and refreshes the audit count after `/jarvis/stop` records the
+   same `cancelled` decision. If `/jarvis/stop` answers `{ stopped: false }`
+   (the turn had already finished), `stopChat` adds no note, reloads the saved
+   answer if needed, and reports **Already finished**. If the stop request
+   never answers or fails, `stopChat` aborts it after `STOP_TIMEOUT_MS` (5 s)
+   or on the error and reports **Stop not confirmed** with its own note and
+   announcement, without claiming the turn stopped; `reconcileUnconfirmedStop`
+   then checks the saved transcript now and again after 1.5, 4.5 and 10.5 s
+   and changes the note/status to **Stopped** if the server actually stopped
+   the turn. An unresolved note stays in `pendingStopReconcile` and is checked
+   once more when the tab becomes visible, before the next message is sent,
+   and after a new turn ends; the turn-relative transcript lookup confirms an
+   old note behind the new turn and announces **Earlier stop confirmed** on the
+   polite region. A `stopped` event that arrives first rewrites the same
+   temporary note instead of adding another.
    Voice controls: stop-speaking button,
    push-to-talk indicator, capped backoff for recognition errors, mic blocked hint.
    Mobile: sidebar drawer with backdrop (`#sidebarBackdrop`), touch targets ≥44px,
    breakpoints 920px/560px/390px, auto-close on session/quick/suggestion/modal.
    Accessibility: focus trapping in modals (`trapFocus`), `role="alert"` on approval cards,
    `aria-live="assertive"` on status announcer and approval cards,
-   `prefers-reduced-motion` support, `sr-only` announcer element.
+   `aria-live="polite"` on the background announcer (export progress, fallback/compaction, manual compact, toast notices and earlier stop confirmations, queued one message at a time with a word-count dwell, 1.4 s floor / 8 s ceiling),
+   `prefers-reduced-motion` support, `sr-only` announcer elements.
 4. Persistence: `lib/jarvis-store.js` (`saveSession`, `listSessions` (usage
    summaries and the per-day map included, read from `sessions/index.json`
    unless a file stamp or id no longer matches), `addFact`, `audit`, `readAudit`,
@@ -1085,7 +1196,8 @@ rule separates them); `test/cli.test.js` covers that contract.
    `DANAVAM_BROWSER_PERMISSION_MODE` / `DANAVAM_BROWSER_WORKING_DIR`; the MCP
    server reads them in `parseArgs`. An explicit `--permission-mode` wins.
 4. `danavam launch claude` (`launchTool`) must add the same flags and env.
-5. Test with `test/claude-launcher.test.js` (PowerShell parse + block content),
+5. Test with `test/claude-launcher.test.js` (PowerShell parse, bash parse, and
+   the shell block run for real against a fake `claude` on PATH),
    `test/browser-mcp.test.js` (`parseArgs`) and `test/cli.test.js`
    (`browser-mcp.json` is written). Then run one live `claude -p` turn with the
    generated config and confirm a visible browser and no orphan MCP process.

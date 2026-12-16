@@ -524,6 +524,9 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .audit-state { font-size: 9.5px; letter-spacing: 0.6px; text-transform: uppercase; padding: 1px 7px; border-radius: 999px; border: 1px solid; }
 .audit-item.approved .audit-state { color: var(--green); border-color: rgba(67, 230, 160, 0.35); background: rgba(67, 230, 160, 0.1); }
 .audit-item.denied .audit-state { color: var(--red); border-color: rgba(255, 96, 112, 0.35); background: var(--red-soft); }
+.audit-item.timeout .audit-state, .audit-item.cancelled .audit-state { color: var(--amber); border-color: rgba(255, 179, 71, 0.35); background: rgba(255, 179, 71, 0.1); }
+.audit-item.cleared .audit-state { color: var(--cyan); border-color: rgba(53, 214, 255, 0.35); background: var(--cyan-soft); }
+.audit-item.changed .audit-state { color: var(--gold); border-color: rgba(242, 198, 109, 0.35); background: var(--gold-soft); }
 .audit-tool { font-family: var(--mono); font-size: 10.5px; color: var(--gold); overflow-wrap: anywhere; }
 .audit-when { margin-left: auto; color: var(--muted); font-size: 10px; white-space: nowrap; }
 .audit-summary { margin-top: 5px; color: var(--text-dim); font-size: 12.5px; overflow-wrap: anywhere; }
@@ -537,6 +540,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .filter-group label { display: flex; align-items: center; gap: 5px; cursor: pointer; color: var(--text-dim); }
 .filter-group input[type="radio"] { accent-color: var(--gold); }
 .audit-summary { margin-left: auto; color: var(--text-dim); }
+.audit-export-progress { margin: 0 0 10px; color: var(--gold); font-size: 12px; }
 .audit-count { color: var(--gold); font-weight: 600; }
 .audit-matched { color: var(--muted); }
 

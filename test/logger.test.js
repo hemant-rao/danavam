@@ -319,3 +319,43 @@ test('logger: a level given as a name is stored as a number', () => {
   resetLogger();
   cleanup();
 });
+
+test('logger: configureLogger reaches the live logger and its children', () => {
+  cleanup();
+  resetLogger();
+
+  // Every module logs through `getLogger().child({ module })`, created when
+  // the module is first required. The child used to copy the config, and
+  // configureLogger replaced the parent's config object instead of changing
+  // it, so turning the console sink off did nothing at all. That is why a
+  // self-test printed raw WARN/ERROR lines over its own report.
+  const parent = getLogger({ level: LogLevel.INFO, console: true, file: false, logDir: TEST_LOG_DIR });
+  const child = parent.child({ module: 'probe' });
+
+  const printed = [];
+  const realLog = console.log;
+  const realWarn = console.warn;
+  console.log = (...args) => printed.push(args.join(' '));
+  console.warn = (...args) => printed.push(args.join(' '));
+  try {
+    child.info('before');
+    configureLogger({ console: false });
+    child.info('after');
+    child.warn('after warn');
+    configureLogger({ console: true });
+    child.info('again');
+  } finally {
+    console.log = realLog;
+    console.warn = realWarn;
+  }
+
+  assert.strictEqual(printed.filter(l => l.includes('before')).length, 1);
+  assert.strictEqual(printed.filter(l => l.includes('after')).length, 0, 'the console sink stayed on for a child');
+  assert.strictEqual(printed.filter(l => l.includes('again')).length, 1, 'the console sink did not come back');
+
+  // The child still carries its bindings and writes to the parent's file.
+  assert.strictEqual(child.getLogFile(), parent.getLogFile());
+
+  resetLogger();
+  cleanup();
+});

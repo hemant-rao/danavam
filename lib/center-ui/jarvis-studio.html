@@ -185,6 +185,7 @@
       <div class="chat-scroll" id="messages" aria-live="polite"></div>
 
       <div class="sr-only" id="statusAnnouncer" aria-live="assertive" aria-atomic="true"></div>
+      <div class="sr-only" id="backgroundAnnouncer" aria-live="polite" aria-atomic="true"></div>
 
       <div class="live-bar" id="liveBar" hidden>
         <span class="live-wave"><i></i><i></i><i></i><i></i><i></i></span>
@@ -364,6 +365,7 @@
             <label><input type="radio" name="auditFilter" value="all" checked> All</label>
             <label><input type="radio" name="auditFilter" value="approved"> Approved</label>
             <label><input type="radio" name="auditFilter" value="denied"> Denied</label>
+            <label><input type="radio" name="auditFilter" value="settings"> Settings</label>
           </div>
           <div class="filter-group">
             <label><input type="radio" name="auditAutoFilter" value="all" checked> All</label>
@@ -372,6 +374,7 @@
           </div>
           <span class="audit-summary" id="auditSummary">Showing <span class="audit-count" id="auditShown">0</span> of <span class="audit-matched" id="auditMatched">0</span> decisions</span>
         </div>
+        <p class="audit-export-progress" id="auditExportProgress" hidden></p>
         <div class="audit-list" id="auditList"></div>
         <button class="ghost-btn audit-more" id="auditMoreBtn" type="button" hidden>Load more</button>
       </div>

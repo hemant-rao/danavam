@@ -244,6 +244,35 @@ describe('jarvis store', () => {
     const { entries } = jarvisStore.readAudit(isolated, { limit: 1 });
     assert.strictEqual(entries[0].approvalId, `ap_${count - 1}`);
     assert.ok(!lines.some(line => JSON.parse(line).approvalId === 'ap_0'), 'the oldest line is gone');
+    const counted = jarvisStore.readAudit(isolated, { limit: 1, countOnly: true });
+    assert.strictEqual(counted.total, lines.length, 'the cached total matches the rotated file');
+    assert.deepStrictEqual(counted.entries, []);
+  });
+
+  it('counts the audit log without reading its rows', () => {
+    const isolated = { ...env, DANAVAM_HOME: path.join(root, `home-audit-count-${Date.now()}`) };
+    jarvisStore.audit(isolated, { approvalId: 'ap_count_1', approved: true, decidedBy: 'ui' });
+    jarvisStore.audit(isolated, { approvalId: 'ap_count_2', approved: false, decidedBy: 'ui' });
+    const first = jarvisStore.readAudit(isolated, { limit: 1, countOnly: true });
+    assert.deepStrictEqual(first.entries, [], 'a count-only request returns no rows');
+    assert.strictEqual(first.total, 2);
+    assert.strictEqual(first.matched, 2);
+    const filtered = jarvisStore.readAudit(isolated, {
+      limit: 1, countOnly: true, filter: { approved: true }
+    });
+    assert.strictEqual(filtered.total, 2, 'count-only is the whole-log badge count');
+
+    // This process's next append updates the cached count.
+    jarvisStore.audit(isolated, { approvalId: 'ap_count_3', approved: true, decidedBy: 'ui' });
+    assert.strictEqual(jarvisStore.readAudit(isolated, { limit: 1, countOnly: true }).total, 3);
+
+    // A write outside the store changes the file signature, so the count is
+    // rebuilt from the file instead of trusting the stale number.
+    fs.appendFileSync(
+      jarvisStore.auditFile(isolated),
+      JSON.stringify({ approvalId: 'ap_count_4', approved: true, decidedBy: 'ui' }) + '\n'
+    );
+    assert.strictEqual(jarvisStore.readAudit(isolated, { limit: 1, countOnly: true }).total, 4);
   });
 
   it('writes an audit line with the decision', () => {
@@ -273,6 +302,54 @@ describe('jarvis store', () => {
     assert.strictEqual(manual.matched, 1);
     assert.strictEqual(manual.entries.length, 1);
     assert.strictEqual(manual.entries[0].approvalId, 'ap_c');
+  });
+
+  it('keeps timeouts, cancellations and clears out of the denied outcome', () => {
+    const isolated = { ...env, DANAVAM_HOME: path.join(root, `home-audit-outcome-${Date.now()}`) };
+    jarvisStore.audit(isolated, { approvalId: 'ap_yes', approved: true, decidedBy: 'ui' });
+    jarvisStore.audit(isolated, { approvalId: 'ap_no', approved: false, decidedBy: 'ui' });
+    jarvisStore.audit(isolated, { approvalId: 'ap_timeout', approved: false, decidedBy: 'timeout' });
+    jarvisStore.audit(isolated, { approvalId: 'ap_cancelled', approved: false, decidedBy: 'cancelled' });
+    jarvisStore.audit(isolated, { approvalId: 'ap_cleared', approved: false, decidedBy: 'ui', outcome: 'cleared', label: 'Per-tool approvals cleared' });
+    jarvisStore.audit(isolated, { approvalId: 'ap_legacy_clear', approved: false, decidedBy: 'ui', label: 'Per-tool approvals cleared' });
+    jarvisStore.audit(isolated, { approvalId: 'ap_changed', approved: true, decidedBy: 'ui', outcome: 'changed', label: 'Workspace widened' });
+    jarvisStore.audit(isolated, { approvalId: 'ap_legacy_changed', approved: true, decidedBy: 'ui', label: 'Workspace widened' });
+
+    const denied = jarvisStore.readAudit(isolated, { limit: 10, filter: { outcome: 'denied' } });
+    assert.deepStrictEqual(denied.entries.map(entry => entry.approvalId), ['ap_no']);
+    assert.strictEqual(denied.matched, 1, 'only a person\'s refusal is a denial');
+    assert.strictEqual(denied.total, 8, 'the whole-log total ignores the filter');
+
+    const timeout = jarvisStore.readAudit(isolated, { limit: 10, filter: { outcome: 'timeout' } });
+    assert.deepStrictEqual(timeout.entries.map(entry => entry.approvalId), ['ap_timeout']);
+    const cancelled = jarvisStore.readAudit(isolated, { limit: 10, filter: { outcome: 'cancelled' } });
+    assert.deepStrictEqual(cancelled.entries.map(entry => entry.approvalId), ['ap_cancelled']);
+    const cleared = jarvisStore.readAudit(isolated, { limit: 10, filter: { outcome: 'cleared' } });
+    assert.deepStrictEqual(cleared.entries.map(entry => entry.approvalId), ['ap_legacy_clear', 'ap_cleared']);
+    const changed = jarvisStore.readAudit(isolated, { limit: 10, filter: { outcome: 'changed' } });
+    assert.deepStrictEqual(changed.entries.map(entry => entry.approvalId), ['ap_legacy_changed', 'ap_changed']);
+    const settings = jarvisStore.readAudit(isolated, { limit: 10, filter: { outcome: 'settings' } });
+    assert.deepStrictEqual(
+      settings.entries.map(entry => entry.approvalId),
+      ['ap_legacy_changed', 'ap_changed', 'ap_legacy_clear', 'ap_cleared'],
+      'the settings outcome collects clears and widenings'
+    );
+    assert.strictEqual(settings.matched, 4);
+    const approved = jarvisStore.readAudit(isolated, { limit: 10, filter: { outcome: 'approved' } });
+    assert.deepStrictEqual(approved.entries.map(entry => entry.approvalId), ['ap_yes'],
+      'a settings change is not an approved action');
+
+    // The legacy boolean filter agrees with the outcome labels: a widening is
+    // not an approval and a clear is not a denial.
+    const legacyApproved = jarvisStore.readAudit(isolated, { limit: 10, filter: { approved: true } });
+    assert.deepStrictEqual(legacyApproved.entries.map(entry => entry.approvalId), ['ap_yes'],
+      'approved=true leaves settings changes out');
+    const legacyDenied = jarvisStore.readAudit(isolated, { limit: 10, filter: { approved: false } });
+    assert.ok(
+      !legacyDenied.entries.some(entry => entry.approvalId === 'ap_cleared'
+        || entry.approvalId === 'ap_legacy_clear'),
+      'approved=false leaves clears out'
+    );
   });
 
   it('pages through the audit log with offset', () => {
@@ -442,6 +519,7 @@ describe('jarvis agent', () => {
       .filter(entry => entry.sessionId === wide.id && entry.tool === 'workspace');
     assert.strictEqual(entries.length, 1);
     assert.strictEqual(entries[0].approved, true);
+    assert.strictEqual(entries[0].outcome, 'changed', 'a widening is a settings change');
     assert.strictEqual(entries[0].decidedBy, 'ui');
     assert.match(entries[0].summary, /Workspace changed/);
 
@@ -783,6 +861,120 @@ describe('jarvis agent', () => {
     assert.ok(toolResults.some(m => m.tool_call_id === 'missing_call'));
     service._repairDanglingToolCalls(dangling);
     assert.strictEqual(dangling.messages.filter(m => m.role === 'tool').length, 2);
+  });
+
+  it('stops a running turn and cancels its approval when its conversation is deleted', async () => {
+    let service;
+    const events = [];
+    const executor = createExecutor(async (name, params, context) => {
+      const approved = await service.requestApproval(context.sessionId, {
+        kind: 'action', label: 'Deploy the site', risk: 'high', summary: 'deploy now', tool: name
+      });
+      if (!approved) throw new Error('Denied');
+      return { deployed: true };
+    });
+    const scripted = createRouter([
+      { message: { role: 'assistant', content: '', tool_calls: [toolCall('del_wait', 'system.exec', { command: 'deploy now' })] } },
+      { message: { role: 'assistant', content: 'This turn should have stopped.' } }
+    ]);
+    const router = {
+      ...scripted,
+      async chat(request) {
+        // A model call made after the delete sees the abort, like a real
+        // provider would; without the fix it returns a final answer and the
+        // deleted file is written again.
+        if (request.signal?.aborted) throw new ProviderError('cancelled', 'The request was cancelled');
+        return scripted.chat(request);
+      }
+    };
+    service = serviceWith({ router, executor, approvalTimeoutMs: 1000 });
+    const session = service.createSession({ workingDir: project });
+    const file = path.join(jarvisStore.sessionsDir(env), `${session.id}.json`);
+    assert.ok(fs.existsSync(file));
+
+    const turn = service.chat({ sessionId: session.id, text: 'Deploy it', onEvent: event => events.push(event) });
+    const pending = await waitFor(() => [...service.approvals.values()].find(item => item.sessionId === session.id));
+    assert.ok(pending);
+
+    assert.strictEqual(service.deleteSession(session.id), true);
+    const result = await turn;
+
+    assert.strictEqual(result.stopped, true, 'deleting a conversation stops its running turn');
+    assert.ok(events.some(event => event.type === 'approval_result' && event.id === pending.id && event.decidedBy === 'cancelled'));
+    assert.ok(!service.approvals.has(pending.id), 'no approval stays pending for a deleted conversation');
+    assert.ok(!fs.existsSync(file), 'the running turn does not recreate the deleted session file');
+    assert.strictEqual(service.getSession(session.id), null);
+    assert.ok(!service.listSessions().some(item => item.id === session.id));
+    const audit = jarvisStore.readAudit(env, { limit: 500 });
+    assert.ok(audit.entries.some(entry => entry.sessionId === session.id && entry.approvalId === pending.id && entry.decidedBy === 'cancelled'));
+  });
+
+  it('keeps stop control and the new title when a running conversation is renamed', async () => {
+    let service;
+    const executor = createExecutor(async (name, params, context) => {
+      const approved = await service.requestApproval(context.sessionId, {
+        kind: 'action', label: 'Deploy the site', risk: 'high', summary: 'deploy now', tool: name
+      });
+      if (!approved) throw new Error('Denied');
+      return { deployed: true };
+    });
+    const scripted = createRouter([
+      { message: { role: 'assistant', content: '', tool_calls: [toolCall('rename_wait', 'system.exec', { command: 'deploy now' })] } },
+      { message: { role: 'assistant', content: 'This turn should have stopped.' } }
+    ]);
+    const router = {
+      ...scripted,
+      async chat(request) {
+        if (request.signal?.aborted) throw new ProviderError('cancelled', 'The request was cancelled');
+        return scripted.chat(request);
+      }
+    };
+    service = serviceWith({ router, executor, approvalTimeoutMs: 1000 });
+    const session = service.createSession({ workingDir: project });
+    const turn = service.chat({ sessionId: session.id, text: 'Deploy it' });
+    await waitFor(() => [...service.approvals.values()].find(item => item.sessionId === session.id));
+
+    const renamed = service.renameSession(session.id, 'Renamed while running');
+    const live = service.getSession(session.id);
+    const stillLive = live === session;
+    const wasRunning = Boolean(live && live.running);
+    const stopAccepted = service.stop(session.id);
+    const result = await turn;
+
+    assert.strictEqual(renamed.title, 'Renamed while running');
+    assert.ok(stillLive, 'renaming keeps the live running session object');
+    assert.strictEqual(wasRunning, true, 'the conversation still reports its running turn');
+    assert.strictEqual(stopAccepted, true, 'Stop still reaches the running turn after a rename');
+    assert.strictEqual(result.stopped, true);
+    assert.strictEqual(jarvisStore.readSession(env, session.id).title, 'Renamed while running');
+    assert.strictEqual(session.title, 'Renamed while running');
+  });
+
+  it('notes a stop that lands while the last answer is being revealed', async () => {
+    const answer = Array.from({ length: 80 }, (_, i) => `word${i}`).join(' ');
+    const router = createRouter([{ message: { role: 'assistant', content: answer } }]);
+    const service = serviceWith({ router, executor: createExecutor() });
+    const session = service.createSession({ workingDir: project });
+    const events = [];
+
+    const turn = service.chat({ sessionId: session.id, text: 'Answer, then I will stop', onEvent: event => events.push(event) });
+    // The model has already returned; the answer is only being revealed. The
+    // turn therefore takes the normal path instead of the cancelled branch.
+    await waitFor(() => events.some(e => e.type === 'delta'), 2000);
+    assert.strictEqual(service.stop(session.id), true);
+    const result = await turn;
+
+    assert.strictEqual(result.ok, true, 'the turn still returns normally');
+    assert.ok(events.some(e => e.type === 'final'));
+    assert.ok(events.some(e => e.type === 'stopped'), 'the stop is emitted');
+    assert.ok(
+      events.findIndex(e => e.type === 'final') < events.findIndex(e => e.type === 'stopped'),
+      'the answer is saved before the stop note'
+    );
+    const notes = session.transcript.filter(entry => entry.type === 'note' && entry.text === 'Stopped by you.');
+    assert.strictEqual(notes.length, 1, 'the stop is in the saved transcript exactly once');
+    assert.strictEqual(session.transcript[session.transcript.length - 1].text, 'Stopped by you.');
+    assert.strictEqual(session.running, false);
   });
 
   it('turns provider failures into a friendly message', async () => {
@@ -1483,6 +1675,11 @@ describe('jarvis studio server', () => {
     assert.strictEqual(single.entries.length, 1);
     assert.strictEqual(single.entries[0].approvalId, denied.approvalId);
 
+    const counted = await (await call('/jarvis/audit?countOnly=1')).json();
+    assert.deepStrictEqual(counted.entries, [], 'a count-only request returns no rows');
+    assert.strictEqual(counted.total, total);
+    assert.strictEqual(counted.matched, total);
+
     const older = await (await call('/jarvis/audit?limit=1&offset=1')).json();
     assert.strictEqual(older.entries.length, 1);
     assert.strictEqual(older.entries[0].approvalId, automatic.approvalId, 'offset continues the newest-first list');
@@ -1521,6 +1718,87 @@ describe('jarvis studio server', () => {
     for (const entry of deniedData.entries) {
       assert.strictEqual(entry.approved, false);
     }
+
+    // The Denied panel filter uses `outcome`, which leaves timeouts and
+    // cancellations out although they are also approved=false.
+    jarvisStore.audit(env, { approvalId: 'ap_filter_timeout', approved: false, decidedBy: 'timeout' });
+    jarvisStore.audit(env, { approvalId: 'ap_filter_cancelled', approved: false, decidedBy: 'cancelled' });
+    jarvisStore.audit(env, { approvalId: 'ap_filter_cleared', approved: false, decidedBy: 'ui', outcome: 'cleared', label: 'Per-tool approvals cleared' });
+    jarvisStore.audit(env, { approvalId: 'ap_filter_changed', approved: true, decidedBy: 'ui', outcome: 'changed', label: 'Workspace widened' });
+    const outcomeResp = await call('/jarvis/audit?outcome=denied&limit=500');
+    assert.strictEqual(outcomeResp.status, 200);
+    const outcomeData = await outcomeResp.json();
+    assert.ok(outcomeData.matched >= 1);
+    assert.ok(!outcomeData.entries.some(entry => entry.approvalId === 'ap_filter_timeout'));
+    assert.ok(!outcomeData.entries.some(entry => entry.approvalId === 'ap_filter_cancelled'));
+    assert.ok(!outcomeData.entries.some(entry => entry.approvalId === 'ap_filter_cleared'));
+    assert.ok(!outcomeData.entries.some(entry => entry.approvalId === 'ap_filter_changed'));
+    for (const entry of outcomeData.entries) {
+      assert.strictEqual(entry.approved, false);
+      assert.notStrictEqual(entry.decidedBy, 'timeout');
+      assert.notStrictEqual(entry.decidedBy, 'cancelled');
+      assert.notStrictEqual(entry.outcome, 'cleared');
+    }
+
+    const timeoutResp = await call('/jarvis/audit?outcome=timeout&limit=500');
+    assert.strictEqual(timeoutResp.status, 200);
+    const timeoutData = await timeoutResp.json();
+    assert.ok(timeoutData.entries.some(entry => entry.approvalId === 'ap_filter_timeout'));
+    for (const entry of timeoutData.entries) assert.strictEqual(entry.decidedBy, 'timeout');
+
+    const cancelledResp = await call('/jarvis/audit?outcome=cancelled&limit=500');
+    assert.strictEqual(cancelledResp.status, 200);
+    const cancelledData = await cancelledResp.json();
+    assert.ok(cancelledData.entries.some(entry => entry.approvalId === 'ap_filter_cancelled'));
+    for (const entry of cancelledData.entries) assert.strictEqual(entry.decidedBy, 'cancelled');
+
+    const clearedResp = await call('/jarvis/audit?outcome=cleared&limit=500');
+    assert.strictEqual(clearedResp.status, 200);
+    const clearedData = await clearedResp.json();
+    assert.ok(clearedData.entries.some(entry => entry.approvalId === 'ap_filter_cleared'));
+    for (const entry of clearedData.entries) {
+      assert.ok(entry.outcome === 'cleared' || entry.label === 'Per-tool approvals cleared');
+    }
+
+    const changedResp = await call('/jarvis/audit?outcome=changed&limit=500');
+    assert.strictEqual(changedResp.status, 200);
+    const changedData = await changedResp.json();
+    assert.ok(changedData.entries.some(entry => entry.approvalId === 'ap_filter_changed'));
+    for (const entry of changedData.entries) {
+      assert.ok(entry.outcome === 'changed' || entry.label === 'Workspace widened');
+    }
+
+    const settingsResp = await call('/jarvis/audit?outcome=settings&limit=500');
+    assert.strictEqual(settingsResp.status, 200);
+    const settingsData = await settingsResp.json();
+    assert.ok(settingsData.entries.some(entry => entry.approvalId === 'ap_filter_cleared'));
+    assert.ok(settingsData.entries.some(entry => entry.approvalId === 'ap_filter_changed'));
+    for (const entry of settingsData.entries) {
+      assert.ok(
+        entry.outcome === 'cleared' || entry.outcome === 'changed'
+        || entry.label === 'Per-tool approvals cleared' || entry.label === 'Workspace widened'
+      );
+    }
+    assert.ok(!settingsData.entries.some(entry => entry.approvalId === 'ap_filter_timeout'));
+    assert.ok(!settingsData.entries.some(entry => entry.approvalId === 'ap_filter_cancelled'));
+
+    const approvedOutcomeResp = await call('/jarvis/audit?outcome=approved&limit=500');
+    assert.strictEqual(approvedOutcomeResp.status, 200);
+    const approvedOutcomeData = await approvedOutcomeResp.json();
+    assert.ok(!approvedOutcomeData.entries.some(entry => entry.approvalId === 'ap_filter_changed'));
+
+    // The legacy boolean parameters agree with the outcome labels: a widening
+    // is not an approval and a clear is not a denial.
+    const legacyApprovedResp = await call('/jarvis/audit?approved=true&limit=500');
+    assert.strictEqual(legacyApprovedResp.status, 200);
+    const legacyApprovedData = await legacyApprovedResp.json();
+    assert.ok(!legacyApprovedData.entries.some(entry => entry.approvalId === 'ap_filter_changed'));
+    assert.ok(!legacyApprovedData.entries.some(entry => entry.label === 'Workspace widened'));
+    const legacyDeniedResp = await call('/jarvis/audit?approved=false&limit=500');
+    assert.strictEqual(legacyDeniedResp.status, 200);
+    const legacyDeniedData = await legacyDeniedResp.json();
+    assert.ok(!legacyDeniedData.entries.some(entry => entry.approvalId === 'ap_filter_cleared'));
+    assert.ok(!legacyDeniedData.entries.some(entry => entry.label === 'Per-tool approvals cleared'));
 
     // Filter by autoApproved=true
     const autoResp = await call('/jarvis/audit?autoApproved=true');
@@ -1739,7 +2017,9 @@ describe('jarvis studio server', () => {
 
     const { entries } = jarvisStore.readAudit(env, { limit: 100 });
     assert.ok(entries.some(entry => entry.tool === 'browser.content' && entry.decidedBy === 'auto-approve'));
-    assert.ok(entries.some(entry => entry.label === 'Per-tool approvals cleared'));
+    const clearedLine = entries.find(entry => entry.label === 'Per-tool approvals cleared');
+    assert.ok(clearedLine);
+    assert.strictEqual(clearedLine.outcome, 'cleared');
   });
 
   it('accepts structured attachments and refuses a bad one', async () => {

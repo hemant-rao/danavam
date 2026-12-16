@@ -74,6 +74,21 @@ describe('CLI basics', () => {
     assert.strictEqual(out.trim(), pkg.version);
   });
 
+  it('keeps structured log lines out of its output unless asked', () => {
+    // A CLI command's output is what the user (or a script) reads. The
+    // logger's console sink used to be forced on, so raw INFO/WARN lines
+    // landed in stdout — `danavam --version` printed a log line before the
+    // version, and JSON output could not be parsed. It is opt-in now.
+    const quiet = danavam(['--version'], { DANAVAM_LOG_CONSOLE: '' });
+    assert.strictEqual(quiet.code, 0);
+    assert.strictEqual(quiet.out.trim(), pkg.version);
+    assert.ok(!/\[INFO\]|\[WARN\]|\[ERROR\]/.test(quiet.out), `log lines in output: ${quiet.out}`);
+
+    const loud = danavam(['--version'], { DANAVAM_LOG_CONSOLE: '1' });
+    assert.strictEqual(loud.code, 0);
+    assert.match(loud.out, /\[INFO\].*Danavam CLI started/, 'DANAVAM_LOG_CONSOLE=1 must bring the lines back');
+  });
+
   it('lists the main commands with examples in --help', () => {
     const { code, out } = danavam(['--help']);
     assert.strictEqual(code, 0);
@@ -344,6 +359,70 @@ describe('Claude auto-approve', () => {
       assert.match(result.out, /Normal \(Anthropic\):\s+ACTIVE/);
     } finally {
       try { fs.rmSync(cleanHome, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  it('tells you when Claude Code is installed but `claude danavam` is not', () => {
+    // The case a user hit: Danavam first, Claude Code afterwards. Danavam mode
+    // was configured, `claude danavam` did not exist, and nothing said so.
+    const h = fs.mkdtempSync(path.join(os.tmpdir(), 'danavam-claude-wrapper-'));
+    fs.mkdirSync(path.join(h, '.danavam'), { recursive: true });
+    fs.writeFileSync(path.join(h, '.danavam', 'claude-settings.json'), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:18591', ANTHROPIC_AUTH_TOKEN: 'token' }
+    }));
+    try {
+      const result = danavam(['claude', 'status'], { HOME: h, USERPROFILE: h });
+      assert.strictEqual(result.code, 0, result.out);
+      assert.match(result.out, /Claude Code CLI:/);
+      assert.match(result.out, /`claude danavam`:/);
+    } finally {
+      try { fs.rmSync(h, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  it('installs and removes `claude danavam` on macOS and Linux', { skip: process.platform === 'win32' }, () => {
+    const h = fs.mkdtempSync(path.join(os.tmpdir(), 'danavam-claude-install-'));
+    fs.mkdirSync(path.join(h, '.danavam'), { recursive: true });
+    fs.writeFileSync(path.join(h, '.danavam', 'claude-settings.json'), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:18591', ANTHROPIC_AUTH_TOKEN: 'token' }
+    }));
+    const zshrc = path.join(h, '.zshrc');
+    try {
+      const install = danavam(['claude', 'install'], { HOME: h, USERPROFILE: h, SHELL: '/bin/zsh', DANAVAM_SKIP_LAUNCHER: '' });
+      assert.strictEqual(install.code, 0, install.out);
+      assert.ok(fs.existsSync(zshrc), 'the wrapper file was not created');
+      const written = fs.readFileSync(zshrc, 'utf8');
+      assert.match(written, /danavam claude mode/);
+      assert.match(written, /claude\(\) \{/);
+
+      // A second run must not add a second copy.
+      danavam(['claude', 'install'], { HOME: h, USERPROFILE: h, SHELL: '/bin/zsh', DANAVAM_SKIP_LAUNCHER: '' });
+      const again = fs.readFileSync(zshrc, 'utf8');
+      assert.strictEqual(again.split('# >>> danavam claude mode >>>').length - 1, 1, 'the block was added twice');
+
+      // `danavam claude off` restores normal Claude; it keeps the wrapper,
+      // whose normal branch is what protects plain `claude`. Only
+      // `danavam uninstall` takes the wrapper away.
+      const off = danavam(['claude', 'off'], { HOME: h, USERPROFILE: h, SHELL: '/bin/zsh', DANAVAM_SKIP_LAUNCHER: '' });
+      assert.strictEqual(off.code, 0, off.out);
+      assert.match(fs.readFileSync(zshrc, 'utf8'), /danavam claude mode/, '`claude off` must keep the wrapper');
+
+      const removed = danavam(['uninstall', '--yes'], { HOME: h, USERPROFILE: h, SHELL: '/bin/zsh', DANAVAM_SKIP_LAUNCHER: '' });
+      assert.strictEqual(removed.code, 0, removed.out);
+      assert.doesNotMatch(fs.readFileSync(zshrc, 'utf8'), /danavam claude mode/, '`danavam uninstall` left the wrapper behind');
+    } finally {
+      try { fs.rmSync(h, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  it('refuses `claude install` before Danavam mode is configured', () => {
+    const h = fs.mkdtempSync(path.join(os.tmpdir(), 'danavam-claude-noconf-'));
+    try {
+      const result = danavam(['claude', 'install'], { HOME: h, USERPROFILE: h });
+      assert.notStrictEqual(result.code, 0);
+      assert.match(result.out, /danavam claude <provider>/);
+    } finally {
+      try { fs.rmSync(h, { recursive: true, force: true }); } catch {}
     }
   });
 
