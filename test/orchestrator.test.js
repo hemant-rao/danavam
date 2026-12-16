@@ -16,6 +16,7 @@ const { TaskStore, STATES } = require('../lib/task-store');
 const { TaskRunner } = require('../lib/orchestrator');
 const { ModelRouter } = require('../lib/llm');
 const processControl = require('../proxy/process-control');
+const { processStartTime } = require('../lib/process-utils');
 const { createMockFetch, makeCalcFixture } = require('./helpers/mock-llm');
 const scenarios = require('./helpers/scenarios');
 
@@ -40,13 +41,33 @@ const newTask = (objective, dir, options = {}) => tasks.create({ objective, work
 const waitFor = async (fn, timeoutMs = 60000, label = 'condition') => {
   const end = Date.now() + timeoutMs;
   for (;;) {
-    const v = fn();
+    const v = await fn();
     if (v) return v;
     if (Date.now() > end) throw new Error('Timed out waiting for ' + label);
     await new Promise(r => setTimeout(r, 100));
   }
 };
 const readPid = file => { try { return Number(fs.readFileSync(file, 'utf8')); } catch { return null; } };
+/**
+ * Has the process we started really gone? A bare pid is not proof. A full
+ * `npm test` spawns hundreds of processes in parallel and the OS hands the
+ * freed pid to one of them, so `isAlive(pid)` can be true again for a
+ * stranger - which failed "a killed run resumes from checkpoints" in a full
+ * run while it passed on its own. So these tests remember the start time of
+ * the process while it is certainly theirs (`ourProcess`) and compare it
+ * again later, the same proof lib/process-utils uses for the code under
+ * test. The task store cannot supply it: on Windows a background command
+ * runs through a wrapper, so the recorded pid is the wrapper, not the
+ * server the fixture writes into server.pid.
+ */
+const ourProcess = async (pid, label) => {
+  const startedAt = await processStartTime(pid);
+  assert.ok(startedAt, 'could not read the start time of the ' + label + ' (pid ' + pid + ')');
+  return { pid, startedAt };
+};
+const isStillOurs = async ({ pid, startedAt }) =>
+  processControl.isAlive(pid) && (await processStartTime(pid)) === startedAt;
+const waitForGone = (proc, label) => waitFor(async () => !(await isStillOurs(proc)), 30000, label);
 
 before(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'danavam-orch-'));
@@ -96,13 +117,17 @@ describe('Test D + E: crash recovery without duplicate execution, process cleanu
     // Wait until the slow foreground command is running, then kill Danavam hard.
     await waitFor(() => task.events({ type: 'tool_start' }).some(e => String(e.data.args?.command || '').includes('slow-step-marker')), 120000, 'slow step');
     const serverPid = await waitFor(() => readPid(path.join(dir, 'server.pid')), 30000, 'server pid');
+    const server = await ourProcess(serverPid, 'helper server');
     child.kill('SIGKILL');
     await new Promise(r => child.once('exit', r));
     // Windows: libuv keeps every child of Danavam in a kill-on-close job, so the
     // OS stops the server with the crashed process. POSIX: it survives and
     // recovery must stop it.
     await new Promise(r => setTimeout(r, 1000));
-    const survived = processControl.isAlive(serverPid);
+    // Identity again, not a bare pid: by now the freed pid can belong to
+    // another test's process, and `survived` decides which cleanup action the
+    // recovery must report.
+    const survived = await isStillOurs(server);
     if (process.platform !== 'win32') assert.ok(survived, 'the background server outlived the crash');
 
     const crashed = task.read();
@@ -123,7 +148,7 @@ describe('Test D + E: crash recovery without duplicate execution, process cleanu
     // E: the recorded background process was checked: stopped if it was
     // still running, otherwise reported as already ended.
     assert.ok(recovery.data.processes.some(p => p.action === (survived ? 'stopped' : 'already-ended')), JSON.stringify(recovery.data.processes));
-    await waitFor(() => !processControl.isAlive(serverPid), 10000, 'server to stop');
+    await waitForGone(server, 'server to stop');
     assert.ok(task.read().processes.every(p => p.endedAt), 'every recorded process is marked ended');
     assert.ok(final.stateHistory.some(s => s.state === 'RECOVERING'));
   });
@@ -160,10 +185,11 @@ describe('pause, resume and cancel', () => {
     const task = newTask('Slow task', dir);
     const run1 = new TaskRunner({ store: tasks, task, router: router(scenarios.slow(), { delayMs: 150 }), env }).run();
     const bgPid = await waitFor(() => readPid(path.join(dir, 'bg.pid')), 60000, 'background pid');
+    const background = await ourProcess(bgPid, 'background process');
     task.requestControl('pause', 'test');
     const paused = await run1;
     assert.strictEqual(paused.state, STATES.PAUSED);
-    await waitFor(() => !processControl.isAlive(bgPid), 10000, 'background process stopped on pause');
+    await waitForGone(background, 'background process stopped on pause');
     const final = await new TaskRunner({ store: tasks, task, router: router(scenarios.slow()), env }).run();
     assert.strictEqual(final.state, STATES.COMPLETED, JSON.stringify(final.result?.reasons || final.error));
     assert.ok(final.stateHistory.some(s => s.state === 'PAUSED') && final.stateHistory.some(s => s.state === 'RECOVERING'));
@@ -174,12 +200,13 @@ describe('pause, resume and cancel', () => {
     const task = newTask('Slow task to cancel', dir);
     const run = new TaskRunner({ store: tasks, task, router: router(scenarios.slow(), { delayMs: 300 }), env }).run();
     const bgPid = await waitFor(() => readPid(path.join(dir, 'bg.pid')), 60000, 'background pid');
+    const background = await ourProcess(bgPid, 'background process');
     const t0 = Date.now();
     task.requestControl('cancel', 'test');
     const final = await run;
     assert.strictEqual(final.state, STATES.CANCELLED);
     assert.ok(Date.now() - t0 < 15000);
-    await waitFor(() => !processControl.isAlive(bgPid), 10000, 'background process stopped on cancel');
+    await waitForGone(background, 'background process stopped on cancel');
     assert.ok(fs.existsSync(task.artifactPath('report.md')));
   });
 });
