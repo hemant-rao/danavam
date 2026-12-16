@@ -7,12 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Nothing yet.
-
-## [1.3.0] - 2026-12-16
-
 ### Fixed
 - **The crash-recovery and pause/cancel tests no longer fail in a full run because the operating system reused a pid.** `test/orchestrator.test.js` waited for `processControl.isAlive(pid)` to go false for the helper server and the background process it had started. A full `npm test` runs 99 suites in parallel and spawns hundreds of processes, so the freed pid is handed to a stranger within seconds and the wait never ends: "a killed run resumes from checkpoints" failed with `Timed out waiting for server to stop` in a full run while it passed on its own, which blocked `prepublishOnly` and so the release. The tests now remember the process's start time while it is certainly theirs (`ourProcess`) and compare it again later (`isStillOurs`, `waitForGone`), the same proof `lib/process-utils` uses for the code under test; the task store cannot supply it, because on Windows a background command runs through a wrapper and the recorded pid is the wrapper's. The same identity now decides whether the server outlived the crash, so the cleanup action the recovery must report is chosen on fact rather than on a pid. No product code changed. Files: `test/orchestrator.test.js`.
+
+## [1.3.0] - 2026-12-16
 
 ### Added
 - **`claude danavam` now works on macOS and Linux, not only Windows.** The wrapper was a PowerShell function, so on a Mac the command did not exist: Claude Code took `danavam` as a prompt. `lib/claude-launcher.js` gained `buildPosixLauncherBlock`, a shell function written into `~/.zshrc`, `~/.bashrc` and `~/.bash_profile` (the file for the user's own shell always, any other that already exists as well). It does the same as the PowerShell one: `--settings ~/.danavam/claude-settings.json`, the permission mode from `danavam claude auto`, the browser MCP tools, a proxy start when the proxy is down, and a clean environment for Claude Code — in a subshell, so the user's own shell is untouched. Plain `claude` still goes straight through, with the same clean-up of stale Danavam variables and the same care for a real key, a custom gateway or a real Claude model. A `claude` function or alias the user wrote themselves is never replaced. `danavam uninstall` removes it; `danavam claude off` keeps it. Files: `lib/claude-launcher.js`, `bin/cli.js`, `README.md`, `test/claude-launcher.test.js`, `test/cli.test.js`.
