@@ -357,6 +357,164 @@ describe('Claude Code process launch', { skip: process.platform !== 'win32' }, (
   });
 });
 
+describe('Claude Code permission bridge', () => {
+  function permissionShim() {
+    const dir = fs.mkdtempSync(path.join(root, 'permission bridge '));
+    const fake = path.join(dir, 'fake-claude.js');
+    fs.writeFileSync(fake, [
+      "const fs = require('fs');",
+      "const logFile = process.env.DANAVAM_TEST_LOG;",
+      "const log = line => fs.appendFileSync(logFile, line + '\\n');",
+      "log('args ' + process.argv.slice(2).join(' '));",
+      "const out = obj => process.stdout.write(JSON.stringify(obj) + '\\n');",
+      "let buf = '';",
+      "let started = false;",
+      "let answered = false;",
+      "process.stdin.setEncoding('utf8');",
+      "process.stdin.on('data', chunk => {",
+      "  buf += chunk;",
+      "  let index;",
+      "  while ((index = buf.indexOf('\\n')) !== -1) {",
+      "    const line = buf.slice(0, index).trim();",
+      "    buf = buf.slice(index + 1);",
+      "    if (!line) continue;",
+      "    let obj;",
+      "    try { obj = JSON.parse(line); } catch { log('bad ' + line); continue; }",
+      "    if (obj.type === 'user' && !started) {",
+      "      started = true;",
+      "      log('user ' + JSON.stringify(obj.message.content[0].text));",
+      "      out({ type: 'system', subtype: 'init', session_id: '44444444-4444-4444-4444-444444444444', model: 'sonnet', permissionMode: 'default' });",
+      "      out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'echo hi' } }] } });",
+      "      out({ type: 'control_request', request_id: 'req-1', request: { subtype: 'can_use_tool', tool_name: 'Bash', display_name: 'Bash', input: { command: 'echo hi' }, description: 'Run echo', tool_use_id: 'toolu_1', permission_suggestions: [] } });",
+      "      if (process.env.DANAVAM_TEST_UNKNOWN === '1') out({ type: 'control_request', request_id: 'req-unknown', request: { subtype: 'not_a_real_control', payload: {} } });",
+      "    } else if (obj.type === 'control_response') {",
+      "      log('control_response ' + JSON.stringify(obj.response));",
+      "      if (obj.response && obj.response.request_id === 'req-unknown') {",
+      "        log('unknown_answered');",
+      "      } else {",
+      "        answered = true;",
+      "        const behavior = obj.response && obj.response.response ? obj.response.response.behavior : null;",
+      "        const allow = behavior === 'allow';",
+      "        out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: allow ? 'hi' : 'denied', is_error: !allow }] } });",
+      "        out({ type: 'assistant', message: { content: [{ type: 'text', text: allow ? 'It ran.' : 'It was denied.' }] } });",
+      "        out({ type: 'result', result: allow ? 'It ran.' : 'It was denied.', is_error: false, num_turns: 2, session_id: '44444444-4444-4444-4444-444444444444', permission_denials: allow ? [] : [{ tool_name: 'Bash', tool_use_id: 'toolu_1' }] });",
+      "      }",
+      "    }",
+      "  }",
+      "});",
+      "process.stdin.on('end', () => log('stdin_end answered=' + answered));"
+    ].join('\n'));
+    if (process.platform === 'win32') {
+      const shim = path.join(dir, 'fake-claude.cmd');
+      fs.writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${fake}" %*\r\n`);
+      return shim;
+    }
+    const shim = path.join(dir, 'fake-claude');
+    fs.writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
+    fs.chmodSync(shim, 0o755);
+    return shim;
+  }
+
+  it('opens the stream-json control protocol only when asked', () => {
+    const plain = buildArgs({ permissionMode: 'default' });
+    assert.ok(!plain.includes('--input-format'));
+    assert.ok(!plain.includes('--permission-prompt-tool'));
+    const bridged = buildArgs({ permissionMode: 'default', permissionBridge: true });
+    assert.strictEqual(bridged[bridged.indexOf('--input-format') + 1], 'stream-json');
+    assert.strictEqual(bridged[bridged.indexOf('--permission-prompt-tool') + 1], 'stdio');
+    assert.ok(bridged.includes('--include-partial-messages'));
+  });
+
+  it('sends the prompt as stream-json and answers can_use_tool with allow', async () => {
+    const shim = permissionShim();
+    const logFile = path.join(root, 'bridge-allow.log');
+    const seen = [];
+    const events = [];
+    const result = await runClaudeTurn({
+      session: { profile: 'subscription', workingDir: project, claudeSessionId: null, permissionMode: 'default' },
+      prompt: 'Run the tests\nwith a newline',
+      env: { ...env, DANAVAM_TEST_LOG: logFile },
+      bin: shim,
+      timeoutMs: 8000,
+      onEvent: event => events.push(event.type),
+      onPermissionRequest: async request => { seen.push(request); return true; }
+    });
+    assert.strictEqual(result.ok, true, result.error);
+    assert.strictEqual(result.result.text, 'It ran.');
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].toolName, 'Bash');
+    assert.strictEqual(seen[0].displayName, 'Bash');
+    assert.strictEqual(seen[0].input.command, 'echo hi');
+    assert.strictEqual(seen[0].description, 'Run echo');
+    assert.strictEqual(seen[0].toolUseId, 'toolu_1');
+    assert.ok(events.includes('tool_start'));
+    const log = fs.readFileSync(logFile, 'utf8');
+    assert.match(log, /--input-format stream-json/);
+    assert.match(log, /--permission-prompt-tool stdio/);
+    assert.match(log, /user "Run the tests\\nwith a newline"/);
+    assert.match(log, /"behavior":"allow"/);
+    assert.match(log, /"updatedInput":\{"command":"echo hi"\}/);
+    assert.match(log, /"toolUseID":"toolu_1"/);
+    assert.match(log, /"request_id":"req-1"/);
+    assert.match(log, /stdin_end answered=true/);
+  });
+
+  it('turns a refusal or a callback failure into a deny, never an allow', async () => {
+    const shim = permissionShim();
+    const denyLog = path.join(root, 'bridge-deny.log');
+    const denied = await runClaudeTurn({
+      session: { profile: 'subscription', workingDir: project, claudeSessionId: null, permissionMode: 'default' },
+      prompt: 'Run the tests',
+      env: { ...env, DANAVAM_TEST_LOG: denyLog },
+      bin: shim,
+      timeoutMs: 8000,
+      onPermissionRequest: () => ({ allow: false, message: 'Not this command.' })
+    });
+    assert.strictEqual(denied.ok, true, denied.error);
+    assert.strictEqual(denied.result.text, 'It was denied.');
+    assert.strictEqual(denied.result.permissionDenials.length, 1);
+    let log = fs.readFileSync(denyLog, 'utf8');
+    assert.match(log, /"behavior":"deny"/);
+    assert.match(log, /"message":"Not this command\."/);
+    assert.match(log, /stdin_end answered=true/);
+
+    const throwLog = path.join(root, 'bridge-throw.log');
+    const failed = await runClaudeTurn({
+      session: { profile: 'subscription', workingDir: project, claudeSessionId: null, permissionMode: 'default' },
+      prompt: 'Run the tests',
+      env: { ...env, DANAVAM_TEST_LOG: throwLog },
+      bin: shim,
+      timeoutMs: 8000,
+      onPermissionRequest: () => { throw new Error('approval store down'); }
+    });
+    assert.strictEqual(failed.ok, true, failed.error);
+    assert.strictEqual(failed.result.permissionDenials.length, 1);
+    log = fs.readFileSync(throwLog, 'utf8');
+    assert.match(log, /"behavior":"deny"/);
+    assert.match(log, /permission prompt failed: approval store down/i);
+  });
+
+  it('answers an unknown control request with an error and still handles the permission prompt', async () => {
+    const shim = permissionShim();
+    const logFile = path.join(root, 'bridge-unknown.log');
+    const seen = [];
+    const result = await runClaudeTurn({
+      session: { profile: 'subscription', workingDir: project, claudeSessionId: null, permissionMode: 'default' },
+      prompt: 'Run the tests',
+      env: { ...env, DANAVAM_TEST_LOG: logFile, DANAVAM_TEST_UNKNOWN: '1' },
+      bin: shim,
+      timeoutMs: 8000,
+      onPermissionRequest: async request => { seen.push(request.toolName); return true; }
+    });
+    assert.strictEqual(result.ok, true, result.error);
+    assert.deepStrictEqual(seen, ['Bash']);
+    const log = fs.readFileSync(logFile, 'utf8');
+    assert.match(log, /"subtype":"error","request_id":"req-unknown","error":"Unsupported control request\."/);
+    assert.match(log, /unknown_answered/);
+    assert.match(log, /"behavior":"allow"/);
+  });
+});
+
 describe('chat service', () => {
   it('streams a turn, saves the transcript and counts usage', async () => {
     runnerImpl = defaultRunner;

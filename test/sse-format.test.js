@@ -141,6 +141,67 @@ describe('SSE chunk conversion', () => {
     assert.strictEqual(out.delta.stop_reason, 'max_tokens');
   });
 
+  // NVIDIA Nemotron ends a stream with one chunk that carries both the last
+  // text and finish_reason. Handling only the text lost the stop reason, and
+  // the end-of-stream fallback then reported end_turn for every answer.
+  it('keeps the stop reason when text and finish_reason share a chunk', () => {
+    const state = newState();
+    const out = asArray(convertStreamChunkToAnthropic(
+      { choices: [{ delta: { content: 'OK' }, finish_reason: 'stop' }] },
+      false, null, null, state
+    ));
+
+    assert.deepStrictEqual(out.map(e => e.type), [
+      'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta'
+    ]);
+    assert.strictEqual(out[1].delta.text, 'OK');
+    assert.strictEqual(out[3].delta.stop_reason, 'end_turn');
+    assert.strictEqual(state.finishSent, true);
+  });
+
+  it('reports max_tokens when a truncated answer and finish_reason share a chunk', () => {
+    const state = newState();
+    const out = asArray(convertStreamChunkToAnthropic(
+      { choices: [{ delta: { content: 'half' }, finish_reason: 'length' }], usage: { completion_tokens: 40 } },
+      false, null, null, state
+    ));
+    const finish = out.find(e => e.type === 'message_delta');
+
+    assert.strictEqual(finish.delta.stop_reason, 'max_tokens');
+    assert.strictEqual(finish.usage.output_tokens, 40);
+  });
+
+  it('reports tool_use when a tool call and finish_reason share a chunk', () => {
+    const state = newState();
+    const out = asArray(convertStreamChunkToAnthropic(
+      {
+        choices: [{
+          delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'Read', arguments: '{}' } }] },
+          finish_reason: 'tool_calls'
+        }]
+      },
+      false, null, null, state
+    ));
+    const finish = out.find(e => e.type === 'message_delta');
+
+    assert.ok(out.some(e => e.type === 'content_block_start' && e.content_block.type === 'tool_use'));
+    assert.strictEqual(finish.delta.stop_reason, 'tool_use');
+    assert.strictEqual(state.openBlocks.size, 0);
+  });
+
+  // Reasoning models stream their chain of thought in reasoning_content.
+  // It is not part of the answer, so nothing may reach the client.
+  it('drops reasoning_content deltas', () => {
+    const state = newState();
+    const out = convertStreamChunkToAnthropic(
+      { choices: [{ delta: { reasoning_content: 'thinking out loud' }, finish_reason: null }] },
+      false, null, null, state
+    );
+
+    assert.strictEqual(out, null);
+    assert.strictEqual(state.textBlockIndex, null);
+  });
+
   it('returns null for empty/role-only deltas', () => {
     const state = newState();
     const out = convertStreamChunkToAnthropic(

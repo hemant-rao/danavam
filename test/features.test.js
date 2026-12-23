@@ -131,6 +131,77 @@ describe('free models and the waterfall', () => {
     assert.ok(!freeModels.takeWarnings(e).some(w => w.provider === 'ollama'));
   });
 
+  // A model can be free on the provider's portal and still refuse a given
+  // key, or answer two minutes late. Danavam keeps such a model listed and
+  // warns instead, so a working account is never denied it.
+  it('keeps a known-awkward model listed and explains the catch', () => {
+    const ultra = 'nvidia/nemotron-3-ultra-550b-a55b';
+    assert.ok(
+      freeModels.FREE_MODELS.some(m => m.provider === 'nvidia' && m.model === ultra),
+      'a free portal model must stay in the list even when one key cannot use it'
+    );
+    const note = freeModels.modelNote('nvidia', ultra);
+    assert.strictEqual(note.kind, 'account');
+    // Checked live on 2026-12-22: the id and URL match NVIDIA's own API
+    // reference and the model is in GET /v1/models for the same key, so the
+    // note must blame the account entitlement, not the model or the id.
+    assert.match(note.fix, /Public API Endpoints/,
+      'the fix names the entitlement only NVIDIA can grant');
+    assert.ok(!/Get API Key/.test(note.fix),
+      'a key from the model\'s own page is not the fix: that was never the cause');
+  });
+
+  // The 404 is decided per account and hits a different subset of models for
+  // each one (one forum user: 54 of 84), so the explanation cannot live only
+  // in a per-model table.
+  it('explains an account 404 for a model it has no note about', () => {
+    const detail = "Function '8c5526a6-7ce6-4d65-b5d6-62c72144cf15': Not found for account 'abc'";
+    const hint = freeModels.accountErrorHint('nvidia', detail);
+    assert.ok(hint && hint.includes('Public API Endpoints'));
+    assert.strictEqual(freeModels.accountErrorHint('nvidia', 'rate limited'), null,
+      'only the provider\'s account wording triggers the account explanation');
+    assert.strictEqual(freeModels.accountErrorHint('groq', detail), null,
+      'this is NVIDIA\'s entitlement, not every provider\'s');
+    assert.strictEqual(freeModels.accountErrorHint('nvidia', null), null);
+  });
+
+  it('marks a retired model as retired and drops it from the list', () => {
+    const retired = 'mistralai/mistral-large-4-1t-a52b';
+    assert.ok(!freeModels.FREE_MODELS.some(m => m.model === retired), 'an end-of-life model must not be offered');
+    assert.strictEqual(freeModels.modelNote('nvidia', retired).kind, 'retired');
+  });
+
+  it('has no note for a model that works', () => {
+    assert.strictEqual(freeModels.modelNote('nvidia', 'nvidia/nemotron-3.5-lightning-30b-a3b'), null);
+  });
+
+  it('does not apply a provider-specific note to another provider', () => {
+    assert.strictEqual(freeModels.modelNote('groq', 'moonshotai/kimi-k3.1-pro'), null);
+    assert.ok(freeModels.modelNote('nvidia', 'moonshotai/kimi-k3.1-pro'));
+  });
+
+  it('puts a model Danavam has verified at the head of the NVIDIA list', () => {
+    const nvidia = freeModels.FREE_MODELS.filter(m => m.provider === 'nvidia');
+    assert.ok(nvidia.length >= 4);
+    assert.ok(nvidia[0].verified, 'the first NVIDIA model must be one that was checked live');
+    assert.strictEqual(freeModels.modelNote('nvidia', nvidia[0].model), null, 'the first model must have no known catch');
+  });
+
+  // FREE_MODELS is what the user is shown; lib/llm.js MODEL_TABLE is what the
+  // proxy plans the context with. When they disagree, a 1M-context model is
+  // compacted to 32K on every request and nobody sees why.
+  it('agrees with the capability table about every NVIDIA context window', () => {
+    const { CapabilityStore } = require('../lib/llm');
+    const caps = new CapabilityStore({ env: env() });
+    for (const entry of freeModels.FREE_MODELS.filter(m => m.provider === 'nvidia')) {
+      assert.strictEqual(
+        caps.get(entry.provider, entry.model).contextWindow,
+        entry.contextWindow,
+        `${entry.model}: FREE_MODELS and MODEL_TABLE disagree about the context window`
+      );
+    }
+  });
+
   it('keeps the remaining quota visible after 50% is used', () => {
     const e = env();
     freeModels.recordUsage({ provider: 'groq', requests: 600 }, e);

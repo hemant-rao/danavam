@@ -182,6 +182,10 @@
     </aside>
 
     <section class="chat-panel">
+      <div class="code-banner" id="codeBanner" role="status" hidden>
+        <span class="code-banner-text" id="codeBannerText"></span>
+        <button class="code-banner-btn" id="codeReloadBtn" type="button" hidden>Reload page</button>
+      </div>
       <div class="chat-scroll" id="messages" aria-live="polite"></div>
 
       <div class="sr-only" id="statusAnnouncer" aria-live="assertive" aria-atomic="true"></div>
@@ -206,6 +210,11 @@
             <button class="round-btn" id="stopSpeakBtn" title="Stop speaking" aria-label="Stop speaking" hidden>
               <svg viewBox="0 0 24 24" aria-hidden="true">
                 <rect x="6" y="6" width="12" height="12" rx="2"/>
+              </svg>
+            </button>
+            <button class="round-btn" id="soundUnlockBtn" title="Sound is blocked by the browser - click to hear Jarvis" aria-label="Enable sound" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 9.5h3.5L12 5.5v13L7.5 14.5H4zM16 9a4 4 0 0 1 0 6M18.5 6.5a7.5 7.5 0 0 1 0 11"/>
               </svg>
             </button>
             <button class="round-btn" id="attachBtn" title="Attach a text file (up to 24,000 characters; ask Jarvis to read larger files from disk)" aria-label="Attach a text file">
@@ -271,17 +280,77 @@
           <h3>Voice</h3>
           <div class="grid-2">
             <label class="field">
+              <span>What Jarvis calls you</span>
+              <input id="preferredNameInput" type="text" maxlength="40" placeholder="Sir" autocomplete="off">
+              <small>Asked once on the first start and kept on this machine only (<code>~/.danavam/jarvis/profile.json</code>). Leave it empty for &ldquo;Sir&rdquo;.</small>
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field">
               <span>Recognition language</span>
               <select id="langSelect">
                 <option value="en-IN">English (India) · Hinglish</option>
                 <option value="en-US">English (US)</option>
                 <option value="en-GB">English (UK)</option>
                 <option value="hi-IN">हिन्दी (India)</option>
+                <option value="mr-IN">मराठी (India)</option>
+                <option value="bn-IN">বাংলা (India)</option>
+                <option value="gu-IN">ગુજરાતી (India)</option>
+                <option value="ta-IN">தமிழ் (India)</option>
+                <option value="te-IN">తెలుగు (India)</option>
+                <option value="kn-IN">ಕನ್ನಡ (India)</option>
+                <option value="ml-IN">മലയാളം (India)</option>
+                <option value="pa-IN">ਪੰਜਾਬੀ (India)</option>
+                <option value="ur-IN">اردو (India)</option>
+                <option value="ar-SA">العربية</option>
+                <option value="es-ES">Español</option>
+                <option value="fr-FR">Français</option>
+                <option value="de-DE">Deutsch</option>
+                <option value="pt-BR">Português (Brasil)</option>
+                <option value="ru-RU">Русский</option>
+                <option value="ja-JP">日本語</option>
+                <option value="ko-KR">한국어</option>
+                <option value="zh-CN">中文 (简体)</option>
               </select>
+              <small>The language you speak in. Jarvis understands mixed Hindi and English on <code>en-IN</code>.</small>
+            </label>
+            <label class="field">
+              <span>Voice engine</span>
+              <select id="ttsEngineSelect">
+                <option value="edge">Edge neural voices · natural</option>
+                <option value="browser">Browser voices · offline</option>
+              </select>
+              <small>Edge voices are Microsoft's read-aloud voices: far more natural, and ~100 languages. The answer text is sent to Microsoft to be spoken, exactly as Edge's own Read aloud does. Without a network Jarvis falls back to the browser voice by itself.</small>
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span>Spoken language</span>
+              <select id="speakLangSelect">
+                <option value="auto">Match the answer (recommended)</option>
+              </select>
+              <small>“Match the answer” reads a Hindi reply in a Hindi voice and an English one in English, with no switching.</small>
             </label>
             <label class="field">
               <span>Jarvis voice</span>
+              <select id="edgeVoiceSelect"></select>
+              <small id="edgeVoiceNote">Used when the answer is in this voice's language; otherwise Jarvis picks a voice that matches the answer.</small>
+              <small id="voiceStatusNote">Edge voice in use.</small>
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span>Voice to prefer</span>
+              <select id="voiceGenderSelect">
+                <option value="Male">Male</option>
+                <option value="Female">Female</option>
+              </select>
+              <small>Used when Jarvis picks a voice for another language.</small>
+            </label>
+            <label class="field">
+              <span>Browser voice</span>
               <select id="voiceSelect"></select>
+              <small>Used when the voice engine is set to Browser, and whenever the Edge voices cannot be reached.</small>
             </label>
           </div>
           <label class="field">
@@ -305,13 +374,18 @@
               <span class="switch-text"><strong>Wake word</strong><small>Only send speech that starts with “Jarvis …” or “Danavam …”.</small></span>
             </label>
             <label class="switch">
+              <input type="checkbox" id="voiceApprovalInput">
+              <span class="switch-track"></span>
+              <span class="switch-text"><strong>Answer approvals by voice</strong><small>Say “yes” twice to allow an action once, or “no” to deny it. Only “Allow once” can be spoken: “Allow everything”, “Always allow” and deletes still need a button.</small></span>
+            </label>
+            <label class="switch">
               <input type="checkbox" id="announceInput">
               <span class="switch-track"></span>
               <span class="switch-text"><strong>Announce actions</strong><small>Say “Running a command” before each tool call.</small></span>
             </label>
           </div>
         </section>
-        <p class="modal-note">Voice input uses your browser's speech recognition (Chrome or Edge). Speech never leaves the browser except as text in your message.</p>
+        <p class="modal-note">Voice input uses your browser's speech recognition (Chrome or Edge). Speech never leaves the browser except as text in your message. The microphone stays open while Jarvis thinks and talks: say “stop” to cut an answer short, and anything you say during a turn is sent as your next message.</p>
       </div>
       <div class="modal-foot">
         <button class="ghost-btn" data-close="settingsModal">Close</button>

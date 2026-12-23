@@ -209,6 +209,51 @@ describe('OpenAI → Anthropic response conversion', () => {
     });
   });
 
+  // Nemotron, Qwen 4 and GLM answer with reasoning_content plus content. If
+  // the output budget runs out while the model is still thinking, content is
+  // null and the client used to render an empty, silent message.
+  it('explains an answer that was all reasoning and no content', () => {
+    const out = convertResponseToAnthropic({
+      choices: [{
+        message: { role: 'assistant', content: null, reasoning_content: 'Step 1. Step 2.' },
+        finish_reason: 'length'
+      }]
+    });
+
+    assert.strictEqual(out.stop_reason, 'max_tokens');
+    assert.strictEqual(out.content.length, 1);
+    assert.match(out.content[0].text, /reasoning/i);
+    assert.match(out.content[0].text, /max_tokens/);
+  });
+
+  it('keeps reasoning_content out of an answer that has content', () => {
+    const out = convertResponseToAnthropic({
+      choices: [{
+        message: { role: 'assistant', content: 'The answer is 4.', reasoning_content: 'two plus two' },
+        finish_reason: 'stop'
+      }]
+    });
+
+    assert.deepStrictEqual(out.content, [{ type: 'text', text: 'The answer is 4.' }]);
+  });
+
+  it('does not add the reasoning notice to a tool call', () => {
+    const out = convertResponseToAnthropic({
+      choices: [{
+        message: {
+          role: 'assistant',
+          content: null,
+          reasoning_content: 'I should read the file',
+          tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }]
+        },
+        finish_reason: 'tool_calls'
+      }]
+    });
+
+    assert.strictEqual(out.content.length, 1);
+    assert.strictEqual(out.content[0].type, 'tool_use');
+  });
+
   it('maps sanitized provider names back to internal names', () => {
     const map = new Map([['browser_navigate', 'browser.navigate']]);
     const out = convertResponseToAnthropic({

@@ -34,6 +34,20 @@ const { getLogger } = require('../lib/logger');
 
 const log = getLogger().child({ module: 'smart-executor' });
 
+// Optional Freefall desktop automation (lib/desktop). The adapter is
+// Danavam's own code; the Freefall checkout it drives is a dependency found
+// by DANAVAM_FREEFALL_HOME, a sibling freefall/ folder or ~/.danavam/freefall.
+// Without that checkout (or with DANAVAM_FREEFALL_DISABLED=1) the 26 built-in
+// tools stay exactly as they were.
+function loadDesktopAdapter() {
+  try {
+    const adapter = require('../lib/desktop');
+    if (adapter && typeof adapter.isAvailable === 'function' && adapter.isAvailable()) return adapter;
+  } catch { /* the optional folder is not installed */ }
+  return null;
+}
+const defaultDesktopAdapter = loadDesktopAdapter();
+
 // Console messages and network events kept per browser session (ring buffers).
 const BROWSER_LOG_CAP = 300;
 // Environment variables an embedding program (not the model) may set for a command.
@@ -42,6 +56,11 @@ const COMMAND_ENV_ALLOWED = /^(?:CI|NODE_ENV|FORCE_COLOR|NO_COLOR|BROWSER|PORT|H
 const MAX_OUTPUT_CHARS = 50000;
 const DEFAULT_READ_BYTES = 256 * 1024;
 const SESSION_IDLE_MS = 10 * 60 * 1000;
+// How long a "Playwright is not ready" answer is trusted before the scan is
+// run again. A studio process lives for hours; a browser installed (or an
+// `npm install` that restored one) after its startup scan must not leave every
+// browser tool routed away from Playwright for the rest of the day.
+const CAPABILITY_REFRESH_MS = 30 * 1000;
 const USER_BROWSER_LINGER_MS = 5 * 60 * 1000;
 // Browser tabs are expensive for the user: each one is a visible piece of
 // clutter. A session gets a small working set and reuses tabs instead of
@@ -392,6 +411,12 @@ function probeVersion(bin, timeoutMs = 10000) {
   });
 }
 
+/** One readable line, for an error message about a multi-line answer. */
+function oneLineText(text, limit = 200) {
+  const str = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return str.length <= limit ? str : str.slice(0, limit - 1) + '…';
+}
+
 function truncate(text, limit = MAX_OUTPUT_CHARS) {
   const str = typeof text === 'string' ? text : String(text ?? '');
   if (str.length <= limit) return { text: str, truncated: false };
@@ -529,6 +554,9 @@ class SmartExecutor {
       }
     };
 
+    this._desktopAdapter = userConfig.desktopAdapter !== undefined ? userConfig.desktopAdapter : SmartExecutor.DESKTOP_ADAPTER;
+    // Provider/decider shown on a desktop.task approval, reused by mid-task confirmations for the same call.
+    this._desktopApprovalMeta = new WeakMap();
     this.capabilities = null;
     this._capabilityPromise = null;
     // A Playwright-only scan (the Studio tools panel) is reused on its own so
@@ -663,6 +691,80 @@ class SmartExecutor {
   }
 
   /**
+   * Scan again and replace the cached answer. Availability is detected once,
+   * at startup, and then reused for the life of the process. That was wrong in
+   * one way that cost a whole conversation: Jarvis Studio started while
+   * Playwright had no browser binary, the browser was installed a few minutes
+   * later, and every `browser.*` call for the rest of the day still behaved as
+   * if there were no browser at all.
+   *
+   * Only called when the cached answer says a tool cannot run, and at most
+   * once every `CAPABILITY_REFRESH_MS`, so a genuinely missing browser is not
+   * re-probed on every call.
+   *
+   * Node caches `require('playwright')`, so a version replaced on disk would
+   * still answer with the old `executablePath()`. The cache entries are
+   * dropped first. That is safe here: this path only runs when Playwright was
+   * unavailable, so no browser of ours can be open through the old copy.
+   */
+  async refreshCapabilities({ minIntervalMs = CAPABILITY_REFRESH_MS } = {}) {
+    const now = Date.now();
+    if (this._lastCapabilityRefreshAt && now - this._lastCapabilityRefreshAt < minIntervalMs) {
+      return this.capabilities || await this.detectCapabilities();
+    }
+    this._lastCapabilityRefreshAt = now;
+    try {
+      for (const key of Object.keys(require.cache)) {
+        if (/[\\/]node_modules[\\/]playwright(?:-core)?[\\/]/.test(key)) delete require.cache[key];
+      }
+    } catch { /* an unflushable cache is not a reason to skip the scan */ }
+    this.capabilities = null;
+    this._browserCapabilities = null;
+    this._capabilityPromise = null;
+    this._browserCapabilityPromise = null;
+    const caps = await this.detectCapabilities();
+    // `_detectCapabilities` normally stores the full scan. Keep the cache in
+    // step even if it did not, so the throttle above has something to return
+    // and the next call does not scan again.
+    if (!this.capabilities && caps) this.capabilities = caps;
+    return caps;
+  }
+
+  /**
+   * One short, true line per tool family: what can actually run right now.
+   * `lib/jarvis-agent.js` puts it in the system prompt so the model is told
+   * the truth every turn instead of inferring it from an old tool result.
+   */
+  capabilityReport(caps = this.capabilities) {
+    const c = caps || {};
+    const desktop = c.desktop && typeof c.desktop === 'object' ? c.desktop : { available: Boolean(c.desktop) };
+    return {
+      browser: {
+        available: Boolean(c.playwright),
+        detail: c.playwright
+          ? `Playwright ${c.playwrightVersion || ''} (${(c.browsers || []).join(', ') || 'a browser'})`.trim()
+          : this._browserGapReason(c)
+      },
+      desktop: {
+        available: desktop.available === true,
+        detail: desktop.available === true
+          ? `Freefall ${desktop.version || ''}`.trim()
+          : (desktop.reason || 'Freefall desktop automation is not installed')
+      },
+      shell: { available: true, detail: c.shell || 'shell' },
+      files: { available: true, detail: 'read, write, edit, list' }
+    };
+  }
+
+  /** Why no browser tool can run, said so the user can fix it. */
+  _browserGapReason(caps = {}) {
+    if (caps.playwrightVersion) {
+      return `Playwright ${caps.playwrightVersion} is installed but no browser binary was found - run: npx playwright install chromium`;
+    }
+    return 'Playwright is not installed - run: danavam setup';
+  }
+
+  /**
    * Playwright-only capabilities for a caller that only needs browser
    * availability, such as the Studio tools panel. The Claude Code probe can
    * hang for up to its 10 s timeout, and the panel does not use it. The
@@ -697,8 +799,34 @@ class SmartExecutor {
       nodeVersion: process.version,
       platform: process.platform,
       shell: process.platform === 'win32' ? 'powershell' : (process.env.SHELL || 'sh'),
-      hasDisplay: !!process.env.DISPLAY || process.platform === 'win32' || process.platform === 'darwin'
+      hasDisplay: !!process.env.DISPLAY || process.platform === 'win32' || process.platform === 'darwin',
+      desktop: null
     };
+
+    // Optional Freefall desktop automation. Kept in both the full and the
+    // browser-only scan so the Jarvis tools panel marks desktop.* correctly.
+    try {
+      const adapter = this._desktopAdapter;
+      if (!adapter) {
+        caps.desktop = { available: false, reason: 'Freefall desktop automation is not installed. Run: danavam freefall install' };
+      } else {
+        const info = typeof adapter.probe === 'function'
+          ? adapter.probe()
+          : { available: typeof adapter.isAvailable === 'function' ? adapter.isAvailable() : true };
+        if (info && info.available) {
+          caps.desktop = {
+            available: true,
+            version: info.version || null,
+            platform: info.platform || process.platform
+          };
+          this._info('Freefall desktop automation detected', { version: caps.desktop.version });
+        } else {
+          caps.desktop = { available: false, reason: (info && info.reason) || 'Freefall desktop automation is not available.' };
+        }
+      }
+    } catch (error) {
+      caps.desktop = { available: false, reason: String(error && error.message || error) };
+    }
 
     // Check Playwright
     try {
@@ -821,7 +949,7 @@ class SmartExecutor {
     if (toolMap[name]) return toolMap[name];
 
     // Provider-sanitized names: browser_navigate → browser.navigate
-    const underscored = name.match(/^(browser|system|composite)_(.+)$/);
+    const underscored = name.match(/^(browser|system|composite|desktop)_(.+)$/);
     if (underscored) {
       const dotted = `${underscored[1]}.${underscored[2]}`;
       if (this._getToolDefinition(dotted).category !== 'unknown') return dotted;
@@ -844,6 +972,9 @@ class SmartExecutor {
 
     // System tools only make sense through the shell.
     if (toolCategory === 'system') return 'shell';
+
+    // Desktop automation always runs through the Freefall adapter.
+    if (toolCategory === 'desktop') return 'desktop';
 
     // Explicit user override
     if (this.userConfig.preferredStrategy !== 'auto') {
@@ -896,6 +1027,7 @@ class SmartExecutor {
       case 'playwright': return Boolean(caps.playwright);
       case 'claude': return Boolean(caps.claudeCode);
       case 'shell': return true;
+      case 'desktop': return Boolean(this._desktopAdapter && typeof this._desktopAdapter.execute === 'function');
       default: return false;
     }
   }
@@ -921,13 +1053,20 @@ class SmartExecutor {
       if (safeParams._strategy !== 'auto') requestedStrategy = safeParams._strategy;
       delete safeParams._strategy;
     }
-    if (requestedStrategy && !['playwright', 'claude', 'shell'].includes(requestedStrategy)) {
+    if (requestedStrategy && !['playwright', 'claude', 'shell', 'desktop'].includes(requestedStrategy)) {
       requestedStrategy = undefined;
     }
 
-    const caps = await this.detectCapabilities();
+    let caps = await this.detectCapabilities();
     const toolDef = this._getToolDefinition(mappedToolName);
     const category = toolDef.category;
+    const needsBrowser = category === 'browser' || category === 'composite';
+
+    // The cached answer may be stale (see refreshCapabilities). Before telling
+    // the model its browser is gone, look again.
+    if (needsBrowser && !caps.playwright) {
+      caps = await this.refreshCapabilities();
+    }
 
     if (category === 'unknown') {
       const error = new Error(`Unknown tool: ${toolName}. Run \`danavam executor tools\` to list available tools.`);
@@ -961,7 +1100,12 @@ class SmartExecutor {
       const risk = approvals.classifyToolCall(mappedToolName, checked);
       if (risk) {
         try {
-          await this._requireApproval(risk, { tool: mappedToolName, cwd: workingDir, context });
+          let extra = null;
+          if (mappedToolName === 'desktop.task') {
+            extra = await this._desktopApprovalDetails(checked);
+            if (checked && typeof checked === 'object') this._desktopApprovalMeta.set(checked, extra);
+          }
+          await this._requireApproval(risk, { tool: mappedToolName, cwd: workingDir, context, extra });
         } catch (error) {
           this._recordFailure(mappedToolName, safeParams, error, context);
           throw error;
@@ -969,10 +1113,32 @@ class SmartExecutor {
       }
     }
 
-    // System tools always use the shell, whatever the override says.
+    // A browser tool with no browser fails here, with the reason and the fix.
+    // It used to fall through to Claude Code, which has no browser of its own
+    // and answered in prose; that prose was stored as a successful result and
+    // Jarvis spent the rest of the conversation telling the user it had no
+    // browser. A clear failure the model can read is worth far more.
+    if (needsBrowser && !caps.playwright && requestedStrategy !== 'claude') {
+      const desktopReady = Boolean(caps.desktop && caps.desktop.available === true);
+      const error = new Error(
+        `${mappedToolName} needs a real browser. ${this._browserGapReason(caps)}.` +
+        (desktopReady
+          ? ' Until then, the desktop tools (desktop.observe, desktop.task) can drive a browser window on the real screen.'
+          : '')
+      );
+      error.capabilityGap = 'browser';
+      this._error('Browser tool asked for with no browser installed', { tool: mappedToolName, reason: error.message });
+      this._recordFailure(mappedToolName, safeParams, error, context);
+      throw error;
+    }
+
+    // System tools always use the shell and desktop tools always use Freefall,
+    // whatever the override says.
     const primaryStrategy = category === 'system'
       ? 'shell'
-      : (requestedStrategy || this.determineStrategy(mappedToolName, category, context));
+      : category === 'desktop'
+        ? 'desktop'
+        : (requestedStrategy || this.determineStrategy(mappedToolName, category, context));
 
     const strategies = this._buildFallbackChain(primaryStrategy, caps, mappedToolName, category);
 
@@ -983,8 +1149,14 @@ class SmartExecutor {
       const strategy = strategies[i];
 
       try {
-        // C016: Per-tool timeout with clear error shape
-        const toolTimeout = this.userConfig.timeout || 60000;
+        // C016: Per-tool timeout with clear error shape. A desktop task runs
+        // Freefall's own agent loop (up to 10 minutes); the outer limit leaves
+        // a little room for the adapter's inner timeout to report cleanly.
+        const toolTimeout = mappedToolName === 'desktop.task'
+          ? 615000
+          : mappedToolName.startsWith('desktop.')
+            ? 90000
+            : (this.userConfig.timeout || 60000);
         // The timer must be cleared once the call settles. It was left
         // running, so every tool call held an open 60 s timer: a short CLI
         // command (and the self-test's child processes) sat idle for a
@@ -1099,15 +1271,20 @@ class SmartExecutor {
     // System tools are only meaningful through the shell. Falling back to
     // Playwright/Claude here wastes time and can hang on CLI startup.
     if (category === 'system') return ['shell'];
+    // Desktop tools only run through Freefall; never fall back to a browser
+    // or shell engine for them.
+    if (category === 'desktop') return ['desktop'];
 
     const chain = [primary];
 
-    // Browser and composite tools work through Playwright or Claude Code.
+    // Browser and composite tools run in a real browser, or not at all.
+    // Claude Code was once the second string here. It has no browser of its
+    // own, so asked to "navigate" it replies in prose - and that reply was
+    // kept as a successful tool result, after which the model believed, for
+    // the whole conversation, that it had no browser. It is still used when a
+    // caller asks for it on purpose.
     if (category === 'browser' || category === 'composite') {
-      for (const s of ['playwright', 'claude']) {
-        if (s !== primary && this._strategyAvailable(s, caps)) chain.push(s);
-      }
-      return chain.filter(s => s !== 'shell' || chain.length === 1);
+      return primary === 'claude' ? ['claude'] : ['playwright'];
     }
 
     for (const s of ['playwright', 'claude', 'shell']) {
@@ -1130,6 +1307,8 @@ class SmartExecutor {
         return await this._executeClaudeCode(toolName, params, context);
       case 'shell':
         return await this._executeShell(toolName, params, context);
+      case 'desktop':
+        return await this._executeDesktop(toolName, params, context);
       default:
         throw new Error(`Unknown strategy: ${strategy}`);
     }
@@ -2454,7 +2633,12 @@ class SmartExecutor {
       child.on('close', (code) => {
         if (code === 0) {
           const out = stdout.trim();
-          try { finish(resolve, JSON.parse(out)); } catch { finish(resolve, { output: truncate(out).text }); }
+          let parsed = null;
+          try { parsed = JSON.parse(out); } catch { parsed = null; }
+          const value = parsed && typeof parsed === 'object' ? parsed : { output: truncate(out).text };
+          const refusal = this._claudeRefusal(toolName, value);
+          if (refusal) finish(reject, new Error(refusal));
+          else finish(resolve, value);
         } else {
           finish(reject, new Error(`Claude Code exited ${code}: ${stderr.trim().slice(0, 2000)}`));
         }
@@ -2463,6 +2647,30 @@ class SmartExecutor {
       child.stdin.on('error', () => {});
       child.stdin.end(prompt);
     });
+  }
+
+  /**
+   * Did Claude Code answer this tool with prose instead of doing the work?
+   *
+   * `claude -p` always exits 0, even when it says it cannot do the thing. For
+   * a browser tool that text used to be stored as a successful tool result:
+   * Jarvis read "there is no browser.navigate tool in this session" back out
+   * of its own transcript and refused every later browser request in that
+   * conversation, long after the browser was working again. A tool result has
+   * to be a result; prose is a failure, and it is reported as one.
+   *
+   * Returns the error message to fail with, or null when the result is real.
+   */
+  _claudeRefusal(toolName, value) {
+    const category = SmartExecutor.TOOL_CATEGORIES[toolName] || String(toolName).split('.')[0];
+    if (category !== 'browser' && category !== 'composite') return null;
+    const keys = Object.keys(value || {});
+    // A real browser result carries the fields the tool documents.
+    const real = ['url', 'status', 'title', 'text', 'success', 'data', 'path', 'result', 'messages', 'requests', 'tabs'];
+    if (keys.some(k => real.includes(k))) return null;
+    const text = typeof value.output === 'string' ? value.output : JSON.stringify(value || {});
+    return `Claude Code cannot run ${toolName}: it has no browser of its own. It answered in prose instead of acting: ` +
+      `${oneLineText(text, 200)}. Use the Playwright browser tools, or the desktop tools, instead.`;
   }
 
   _buildClaudePrompt(toolName, params, context) {
@@ -2498,6 +2706,118 @@ Execute and return the result as JSON.`;
   // ─────────────────────────────────────────────────────────────────
   // SHELL EXECUTION (system tools)
   // ─────────────────────────────────────────────────────────────────
+
+  /**
+   * The provider/decider a desktop.task will really use, for its approval
+   * card: an explicit tool parameter wins, otherwise the configured Freefall
+   * values are read from the adapter. A lookup failure leaves the card
+   * without that line instead of blocking the approval.
+   */
+  async _desktopApprovalDetails(params = {}) {
+    const clean = value => {
+      if (typeof value !== 'string') return null;
+      const text = value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+      return text || null;
+    };
+    let provider = clean(params.provider);
+    let decider = clean(params.decider);
+    if (!provider || !decider) {
+      const adapter = this._desktopAdapter || SmartExecutor.DESKTOP_ADAPTER;
+      if (adapter && typeof adapter.providerInfo === 'function') {
+        try {
+          const configured = await adapter.providerInfo();
+          if (configured && typeof configured === 'object') {
+            if (!provider) provider = clean(configured.provider);
+            if (!decider) decider = clean(configured.decider);
+          }
+        } catch { /* show the card without provider detail */ }
+      }
+    }
+    const extra = {};
+    if (provider) extra.desktopProvider = provider;
+    if (decider) extra.desktopDecider = decider;
+    return extra;
+  }
+
+  async _executeDesktop(toolName, params, context = {}) {
+    const adapter = this._desktopAdapter || SmartExecutor.DESKTOP_ADAPTER;
+    if (!adapter || typeof adapter.execute !== 'function') {
+      throw new Error('Freefall desktop automation is not available on this machine.');
+    }
+    const sessionId = context.sessionId || 'default';
+    const extras = {};
+    if (toolName === 'desktop.observe' && params.path) {
+      extras.savePath = this._resolveSafePath(params.path, { root: context.workingDir });
+    }
+    if (toolName === 'desktop.task') {
+      // A v1 desktop session asks again, mid-task, before anything Freefall's
+      // safety gate calls risky (send, delete, pay, credentials). That question
+      // used to be swallowed by an unattached terminal; route it to the same
+      // approval handler every other risky action uses, so the user actually
+      // sees it and a refusal is a real refusal.
+      const cachedMeta = params && typeof params === 'object' ? this._desktopApprovalMeta.get(params) : null;
+      if (cachedMeta) this._desktopApprovalMeta.delete(params);
+      const approvalMeta = cachedMeta || await this._desktopApprovalDetails(params);
+      extras.confirmHandler = info => this._requestDesktopConfirm(info, context, approvalMeta);
+      if (typeof context.onDesktopEvent === 'function') extras.onDesktopEvent = context.onDesktopEvent;
+    }
+    try {
+      return await adapter.execute(toolName, params, {
+        ...context,
+        ...extras,
+        sessionId,
+        workingDir: context.workingDir
+      });
+    } catch (error) {
+      if (error && error.securityBlock) {
+        const blocked = this._securityError(error.message);
+        if (error.denied) blocked.denied = true;
+        if (error.results) blocked.results = error.results;
+        throw blocked;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * One mid-task desktop confirmation. Queued behind any other approval so two
+   * questions never race for the same terminal, and refused when no approval
+   * handler is configured at all.
+   */
+  async _requestDesktopConfirm(info = {}, context = {}, approvalMeta = null) {
+    if (typeof this.approvalHandler !== 'function') {
+      return { approved: false, reason: 'No approval handler is configured, so desktop confirmations are refused.' };
+    }
+    const payload = {
+      category: 'desktop-control',
+      categories: ['desktop-control'],
+      label: 'Control the mouse and keyboard on the real desktop',
+      risk: 'high',
+      summary: String(info.summary || 'a desktop action'),
+      command: String(info.summary || 'a desktop action'),
+      tool: info.tool || 'desktop.task',
+      cwd: context.workingDir || this.workingDir,
+      agent: context.agent || null,
+      taskId: context.taskId || null,
+      sessionId: info.sessionId || context.sessionId || 'default',
+      ...(approvalMeta && typeof approvalMeta === 'object' && !Array.isArray(approvalMeta) ? approvalMeta : {}),
+      // Freefall's own countdown for this question. The card must expire with
+      // it: once it passes, Freefall has answered for itself and a late click
+      // would tell the user something happened when nothing did.
+      ...(Number(info.timeoutMs) > 0 ? { timeoutMs: Number(info.timeoutMs) } : {}),
+      midTask: true
+    };
+    const run = async () => {
+      let answer;
+      try { answer = await this.approvalHandler({ ...payload }); } catch { answer = false; }
+      const approved = answer === true || (answer && typeof answer === 'object' && answer.approved === true);
+      const reason = answer && typeof answer === 'object' && answer.reason ? answer.reason : null;
+      return { approved, reason: reason || (approved ? 'approved' : 'refused') };
+    };
+    const pending = this._confirmQueue.then(run, run);
+    this._confirmQueue = pending.catch(() => ({ approved: false, reason: 'the approval queue failed' }));
+    return pending;
+  }
 
   async _executeShell(toolName, params, context = {}) {
     const root = context.workingDir;
@@ -3191,7 +3511,7 @@ Execute and return the result as JSON.`;
    * security error unless it is granted. Dialogs share the delete queue, so
    * only one question is ever on screen.
    */
-  async _requireApproval(risk, { tool, cwd, context = {}, command = null }) {
+  async _requireApproval(risk, { tool, cwd, context = {}, command = null, extra = null }) {
     const info = {
       category: risk.category,
       categories: risk.categories,
@@ -3203,7 +3523,8 @@ Execute and return the result as JSON.`;
       cwd,
       agent: context.agent || null,
       taskId: context.taskId || null,
-      sessionId: context.sessionId || 'default'
+      sessionId: context.sessionId || 'default',
+      ...(extra && typeof extra === 'object' && !Array.isArray(extra) ? extra : {})
     };
     const run = async () => {
       if (!this.quiet) {
@@ -4463,7 +4784,12 @@ Provide a concise summary (max 500 tokens):`;
   async stopSessionCommands(sessionId) {
     const running = [...(this.foregroundProcesses.get(sessionId) || [])];
     await Promise.all(running.map(handle => handle.kill()));
-    return running.length;
+    let desktop = 0;
+    const adapter = this._desktopAdapter || SmartExecutor.DESKTOP_ADAPTER;
+    if (adapter && typeof adapter.stopTasks === 'function') {
+      try { desktop = adapter.stopTasks(sessionId) || 0; } catch { /* best effort */ }
+    }
+    return running.length + desktop;
   }
 
   /**
@@ -4497,6 +4823,10 @@ Provide a concise summary (max 500 tokens):`;
     await this.stopBackgroundProcesses();
     const running = [...this.foregroundProcesses.values()].flatMap(set => [...set]);
     await Promise.all(running.map(handle => handle.kill()));
+    const adapter = this._desktopAdapter || SmartExecutor.DESKTOP_ADAPTER;
+    if (adapter && typeof adapter.stopAllTasks === 'function') {
+      try { adapter.stopAllTasks(); } catch { /* best effort */ }
+    }
   }
 }
 
@@ -4748,6 +5078,20 @@ SmartExecutor.TOOL_DEFINITIONS = [
     }, required: ['url', 'username', 'password'] }
   }
 ];
+
+// Append the optional Freefall desktop tools only when the adapter is ready.
+// Without them SmartExecutor.TOOL_DEFINITIONS keeps exactly its 26 tools.
+let activeDesktopAdapter = null;
+if (defaultDesktopAdapter) {
+  try {
+    const desktopDefinitions = defaultDesktopAdapter.getToolDefinitions();
+    if (Array.isArray(desktopDefinitions) && desktopDefinitions.length) {
+      SmartExecutor.TOOL_DEFINITIONS = SmartExecutor.TOOL_DEFINITIONS.concat(desktopDefinitions);
+      activeDesktopAdapter = defaultDesktopAdapter;
+    }
+  } catch { /* keep the 26 built-in tools */ }
+}
+SmartExecutor.DESKTOP_ADAPTER = activeDesktopAdapter;
 
 SmartExecutor.TOOL_CATEGORIES = Object.fromEntries(
   SmartExecutor.TOOL_DEFINITIONS.map(def => [def.name, def.name.split('.')[0]])

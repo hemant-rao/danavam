@@ -40,6 +40,9 @@ describe('claude danavam launcher', () => {
     assert.match(block, /DANAVAM_BROWSER_WORKING_DIR/);
     assert.match(block, /finally/);
     assert.match(block, /Remove-Item|previousBrowserMode/);
+    // `/health` answers `{}` with `status: "ok"`, so a healthy proxy must not
+    // look stopped and print "Starting Danavam proxy..." on every launch.
+    assert.match(block, /proxyHealth\.status -ne 'ok'/);
   });
 
   it('keeps normal claude clean and makes Danavam mode authoritative', () => {

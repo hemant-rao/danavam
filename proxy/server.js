@@ -338,6 +338,15 @@ const MAX_TOOL_TURNS_LIMIT = 25;
 const MAX_TOOL_RESULT_CHARS = 30000;
 const PROGRESS_HEARTBEAT_MS = Math.max(parseInt(process.env.DANAVAM_PROGRESS_HEARTBEAT_MS || '15000', 10) || 15000, 200);
 const UPSTREAM_TIMEOUT_MS = Math.max(parseInt(process.env.DANAVAM_UPSTREAM_TIMEOUT_MS || '600000', 10) || 600000, 5000);
+// How long a provider may take to send its response headers before Danavam
+// gives up on that model and tries the next one. A free NIM that is queued
+// behind other users can accept the request and then say nothing for minutes;
+// without this cap the only limit is UPSTREAM_TIMEOUT_MS, so Claude Code sits
+// in silence for ten minutes instead of falling back in two.
+const UPSTREAM_FIRST_BYTE_MS = Math.min(
+  Math.max(parseInt(process.env.DANAVAM_UPSTREAM_FIRST_BYTE_MS || '180000', 10) || 180000, 5000),
+  UPSTREAM_TIMEOUT_MS
+);
 
 // Initialize Smart Executor
 const executor = new SmartExecutor({
@@ -526,6 +535,23 @@ function fallbackReason(status) {
   return 'model not usable';
 }
 
+// A fallback keeps the answer coming, so the user never sees the reason. When
+// Danavam already knows why that exact model failed, say it once per run:
+// silently answering from a different model for weeks is worse than one line.
+const explainedFallbacks = new Set();
+
+function explainFallback(requestId, from, error) {
+  if (!from || (error?.status !== 404 && error?.status !== 410)) return;
+  const note = freeModels.modelNote(from.id, from.model);
+  const accountHint = note ? null : freeModels.accountErrorHint(from.id, JSON.stringify(error?.errorData || {}));
+  if (!note && !accountHint) return;
+  const key = `${from.id}:${from.model}`;
+  if (explainedFallbacks.has(key)) return;
+  explainedFallbacks.add(key);
+  console.log(`[${requestId}] ${from.model}: ${note ? note.note : 'the provider says this account cannot call it'}`);
+  console.log(`[${requestId}] fix: ${note ? note.fix : accountHint}`);
+}
+
 function isContextError(status, errorData) {
   if (status === 413) return true;
   const text = JSON.stringify(errorData || {}).toLowerCase();
@@ -586,12 +612,11 @@ async function tryProviderCandidates({ providerId, model, messages, stream, payl
           stream,
           max_tokens: Math.min(payload.max_tokens, capabilities.get(candidate.id, candidate.model).maxOutput || payload.max_tokens)
         };
-        response = await fetch(candidate.provider.apiUrl, {
+        response = await fetchUpstream(candidate.provider.apiUrl, {
           method: 'POST',
           headers: providerHeaders(candidate.id, candidate.key, stream),
-          body: JSON.stringify(body),
-          signal: upstreamSignal(signal)
-        });
+          body: JSON.stringify(body)
+        }, signal);
       } catch (error) {
         lastError = { status: 0, errorData: { error: { message: error.message } }, network: true };
         response = null;
@@ -799,6 +824,21 @@ function convertResponseToAnthropic(data, toolNameMap = null) {
   }
 
   const truncated = choice.finish_reason === 'length';
+
+  // Reasoning models (NVIDIA Nemotron, Qwen 4, GLM) put their chain of
+  // thought in `reasoning_content` and the answer in `content`. When the
+  // output budget runs out during the thinking, `content` is null and the
+  // reply is an empty message that clients render as silence. Say what
+  // happened instead, so the user knows to raise max_tokens.
+  if (!message.content && !message.tool_calls?.length && message.reasoning_content) {
+    content.push({
+      type: 'text',
+      text: truncated
+        ? 'The model used its whole output budget on internal reasoning and never started the answer. ' +
+          'Ask again with a larger max_tokens (Claude Code: /config → output tokens), or choose a model that thinks less.'
+        : 'The model returned reasoning but no answer.'
+    });
+  }
   if (message.tool_calls?.length) {
     // A reply cut off by max_tokens keeps stop_reason "max_tokens" (as the
     // Anthropic API does), so clients never run a half-written tool call.
@@ -877,29 +917,41 @@ function convertStreamChunkToAnthropic(data, isFirstChunk = false, messageId = n
     };
   }
 
+  // Some providers (NVIDIA Nemotron among them) put the last text or tool
+  // delta and finish_reason in the SAME chunk. Collect the content events
+  // first and append the finish events, so the real stop_reason is never
+  // lost to the "provider sent no finish chunk" fallback at the end of the
+  // stream, which would report end_turn for a max_tokens or tool_use stop.
+  const out = [];
+  let handled = false;
+
   if (delta.content) {
+    handled = true;
     if (!streamState) {
-      return {
+      out.push({
         type: 'content_block_delta',
         index: 0,
         delta: { type: 'text_delta', text: delta.content }
-      };
+      });
+    } else {
+      if (streamState.textBlockIndex === null || streamState.textBlockIndex === undefined) {
+        streamState.textBlockIndex = startStreamBlock(streamState, out, { type: 'text', text: '' });
+      }
+      out.push({
+        type: 'content_block_delta',
+        index: streamState.textBlockIndex,
+        delta: { type: 'text_delta', text: delta.content }
+      });
     }
-
-    const events = [];
-    if (streamState.textBlockIndex === null || streamState.textBlockIndex === undefined) {
-      streamState.textBlockIndex = startStreamBlock(streamState, events, { type: 'text', text: '' });
-    }
-    events.push({
-      type: 'content_block_delta',
-      index: streamState.textBlockIndex,
-      delta: { type: 'text_delta', text: delta.content }
-    });
-    return events;
   }
 
-  if (delta.tool_calls) {
-    const events = [];
+  // Without stream state there is no block bookkeeping, so text and a tool
+  // call would both land on index 0. Callers that pass no state get the old
+  // single-delta shape: text wins, exactly as before. The proxy always
+  // passes state, so a real stream still gets both.
+  if (delta.tool_calls && (streamState || !delta.content)) {
+    handled = true;
+    const events = out;
     const state = streamState || { toolBlocks: new Map(), nextBlockIndex: 0, openBlocks: new Set(), textBlockIndex: null };
     state.toolBlocks = state.toolBlocks || new Map();
     state.openBlocks = state.openBlocks || new Set();
@@ -938,42 +990,40 @@ function convertStreamChunkToAnthropic(data, isFirstChunk = false, messageId = n
         });
       }
     }
-    if (events.length === 0) return null;
-    return events.length === 1 ? events[0] : events;
   }
 
   if (finishReason) {
+    handled = true;
     const stopReason = finishReason === 'tool_calls'
       ? 'tool_use'
       : finishReason === 'length'
         ? 'max_tokens'
         : 'end_turn';
     if (!streamState) {
-      return {
+      out.push({
         type: 'message_delta',
         delta: { stop_reason: stopReason, stop_sequence: null },
         usage: { output_tokens: data.usage?.completion_tokens || 0 }
-      };
+      });
+    } else {
+      if (streamState.textBlockIndex !== null && streamState.textBlockIndex !== undefined) {
+        closeStreamBlock(streamState, out, streamState.textBlockIndex);
+        streamState.textBlockIndex = null;
+      }
+      for (const index of [...streamState.openBlocks].sort((a, b) => a - b)) {
+        closeStreamBlock(streamState, out, index);
+      }
+      streamState.finishSent = true;
+      out.push({
+        type: 'message_delta',
+        delta: { stop_reason: stopReason, stop_sequence: null },
+        usage: { output_tokens: data.usage?.completion_tokens || 0 }
+      });
     }
-
-    const events = [];
-    if (streamState.textBlockIndex !== null && streamState.textBlockIndex !== undefined) {
-      closeStreamBlock(streamState, events, streamState.textBlockIndex);
-      streamState.textBlockIndex = null;
-    }
-    for (const index of [...streamState.openBlocks].sort((a, b) => a - b)) {
-      closeStreamBlock(streamState, events, index);
-    }
-    streamState.finishSent = true;
-    events.push({
-      type: 'message_delta',
-      delta: { stop_reason: stopReason, stop_sequence: null },
-      usage: { output_tokens: data.usage?.completion_tokens || 0 }
-    });
-    return events;
   }
 
-  return null;
+  if (!handled || out.length === 0) return null;
+  return out.length === 1 ? out[0] : out;
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -1056,6 +1106,15 @@ function progressInput(args) {
   return out;
 }
 
+// Screenshots are for vision models. For text-only models and logs keep the
+// metadata and drop the huge data URI instead of sending it as JSON text.
+function stripImageData(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+  if (typeof result.base64 !== 'string' || !result.base64.startsWith('data:')) return result;
+  const { base64, ...rest } = result;
+  return { ...rest, imageOmitted: true, note: 'Image data omitted because this model does not accept images. Use the path field if the image was saved.' };
+}
+
 // One line describing a tool result, like Claude Code's "⎿ …" line.
 function summarizeToolResult(toolName, result) {
   const oneLine = (text, max = 160) => {
@@ -1101,6 +1160,29 @@ function summarizeToolResult(toolName, result) {
       return value(result.data);
     case 'browser.screenshot':
       return result.path ? `saved ${base(result.path)} (${result.size} bytes)` : `captured (${result.size} bytes)`;
+    case 'desktop.observe': {
+      const dims = result.width && result.height ? `${result.width}x${result.height}, ` : '';
+      return result.path
+        ? `saved ${base(result.path)} (${dims}${result.size} bytes)`
+        : `desktop captured (${dims}${result.size} bytes)`;
+    }
+    case 'desktop.act': {
+      const count = Array.isArray(result.results) ? result.results.length : 0;
+      return `${count} desktop action(s)` + (result.backend ? ` via ${result.backend}` : '');
+    }
+    case 'desktop.task': {
+      const parts = [result.dryRun ? 'dry run' : (result.status || (result.ok ? 'done' : 'failed'))];
+      if (result.summary) parts.push(oneLine(result.summary, 120));
+      if (result.turns) parts.push(`${result.turns} turn(s)`);
+      return parts.join(' - ').slice(0, 200);
+    }
+    case 'desktop.stop':
+      return `stopped ${result.stopped ?? 0} desktop task(s)`;
+    case 'desktop.status': {
+      if (!result.available) return `unavailable: ${oneLine(result.reason || 'Freefall is not ready', 140)}`;
+      const running = Array.isArray(result.running) ? result.running.length : 0;
+      return `Freefall ${result.version || ''} ready` + (running ? `, ${running} running` : '');
+    }
     default:
       break;
   }
@@ -1175,7 +1257,7 @@ async function executeToolCalls(toolCalls, requestContext = {}) {
         // C013-C014: Tool result truncation with offset/limit hints
         // For structured results (system.read, system.exec), include metadata
         // so the model knows how to get the rest.
-        const jsonResult = JSON.stringify(result ?? null);
+        const jsonResult = JSON.stringify(stripImageData(result) ?? null);
         if (jsonResult.length > MAX_TOOL_RESULT_CHARS) {
           // For specific tools, return a structured truncated response with hints
           if (toolName === 'system.read' && result?.truncated && result?.nextOffset !== undefined) {
@@ -1247,6 +1329,16 @@ async function executeToolCalls(toolCalls, requestContext = {}) {
   return results;
 }
 
+// True when the optional Freefall desktop tools are registered and ready.
+function desktopToolsReady() {
+  const adapter = executor && executor._desktopAdapter;
+  if (!adapter) return false;
+  if (typeof adapter.isAvailable === 'function') {
+    try { return Boolean(adapter.isAvailable()); } catch { return false; }
+  }
+  return true;
+}
+
 // Tells the model what its built-in tools can reach and how to work. Only
 // added when Danavam supplies the tools (never for Claude Code or other
 // tool-owning clients).
@@ -1263,6 +1355,12 @@ function builtInToolsSystemPrompt(workingDir) {
     '  need two pages open at the same time, and close it when you are done. Never open a tab for every page you visit.',
     '- system.* tools run shell commands and read/write files. system.exec closes everything a command started when it',
     '  finishes; use background=true for servers or watchers, and system.process to read or stop them.',
+    ...(desktopToolsReady() ? [
+      '- desktop.* tools control the user\'s real desktop screen and apps with Freefall (not just the browser).',
+      '  desktop.observe takes a screenshot, desktop.act sends mouse/keyboard command lines, desktop.task runs a whole',
+      '  goal with Freefall\'s vision agent, desktop.stop stops running tasks, desktop.status checks readiness.',
+      '  desktop.act and desktop.task need the user\'s approval first; never claim they ran without a result.'
+    ] : []),
     `Working directory for files and commands: ${workingDir}`,
     `Shell: ${shell}. OS: ${process.platform}.`,
     '',
@@ -1321,17 +1419,58 @@ function withClientBrowserHint(system, tools) {
   return [typeof system === 'string' ? system : '', hint].filter(Boolean).join('\n\n');
 }
 
-function upstreamSignal(clientSignal) {
-  const timeout = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
-  return clientSignal ? AbortSignal.any([timeout, clientSignal]) : timeout;
+/**
+ * fetch() with two deadlines: UPSTREAM_FIRST_BYTE_MS until the response
+ * headers arrive, then UPSTREAM_TIMEOUT_MS for the rest of the body. The
+ * first-byte controller is what aborts, so a model that never starts
+ * answering becomes a fast, retryable failure instead of a ten-minute hang.
+ * Streaming is unaffected once the headers are in: a long answer still has
+ * the full upstream budget.
+ */
+async function fetchUpstream(url, init, clientSignal) {
+  const firstByte = new AbortController();
+  const timer = setTimeout(() => firstByte.abort(new Error('firstByteTimeout')), UPSTREAM_FIRST_BYTE_MS);
+  if (timer.unref) timer.unref();
+  const signals = [firstByte.signal, AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)];
+  if (clientSignal) signals.push(clientSignal);
+  try {
+    return await fetch(url, { ...init, signal: AbortSignal.any(signals) });
+  } catch (error) {
+    if (firstByte.signal.aborted && !(clientSignal && clientSignal.aborted)) {
+      const seconds = Math.round(UPSTREAM_FIRST_BYTE_MS / 1000);
+      const timeout = new Error(`the model sent no answer within ${seconds}s (the free tier may be queued); trying the next model`);
+      timeout.name = 'FirstByteTimeoutError';
+      throw timeout;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-function providerErrorResponse(provider, status, errorData) {
+function providerErrorResponse(provider, status, errorData, { providerId = null, model = null } = {}) {
   let httpStatus = 500;
   let message = errorData?.error?.message || errorData?.detail || `${provider.name} API error`;
 
+  // Danavam may already know why this exact model fails, and what to do about
+  // it. A 404 from NVIDIA for a model that build.nvidia.com shows as free
+  // means the key's account has no deployment of it, which no amount of
+  // re-reading `danavam models` explains on its own.
+  const note = model ? freeModels.modelNote(providerId, model) : null;
+  // Which models a key can call is decided per NVIDIA account, so a model
+  // Danavam has no note about can fail for exactly the same reason. Read the
+  // provider's own words rather than guess from the model id.
+  const accountHint = freeModels.accountErrorHint(providerId, JSON.stringify(errorData || {}));
+  const advice = note ? ` ${note.note} — ${note.fix}`
+    : accountHint ? ` ${accountHint}`
+    : '';
+
   if (status === 401 || status === 403) { httpStatus = 401; message = `Invalid ${provider.name} API key. Run \`danavam setup\` to update it.`; }
-  else if (status === 404) { httpStatus = 404; message = `${provider.name}: model not found or not available for this key (${message}). Run \`danavam models\` to list models.`; }
+  else if (status === 404 || status === 410) {
+    httpStatus = 404;
+    const discover = providerId && providerId !== 'ollama' ? ' Run `danavam models --check` to see which models this key can really use.' : '';
+    message = `${provider.name}: ${model || 'the model'} is not available for this key (${message}).${advice || ' Run `danavam models` to list models.'}${discover}`;
+  }
   else if (status === 429) { httpStatus = 429; message = `Rate limited by ${provider.name} API. Wait a moment and retry.`; }
   else if (status === 400) { httpStatus = 400; }
   else if (status >= 500) { httpStatus = 502; message = `${provider.name} API unavailable (${status})`; }
@@ -1399,6 +1538,7 @@ async function runToolLoop({ providerId, model, plan, payload, autoTools, toolNa
       onFallback: (candidate, from, error) => {
         const reason = fallbackReason(error?.status);
         console.log(`[${requestId}] ${from.id}:${from.model} → ${candidate.id}:${candidate.model} (${reason})`);
+        explainFallback(requestId, from, error);
         progress({ type: 'fallback', from: `${from.id}:${from.model}`, to: `${candidate.id}:${candidate.model}`, reason });
         fallbacks.push({ from: `${from.id}:${from.model}`, to: `${candidate.id}:${candidate.model}`, reason });
       },
@@ -1430,7 +1570,8 @@ async function runToolLoop({ providerId, model, plan, payload, autoTools, toolNa
       const mapped = providerErrorResponse(
         attempt.candidate?.provider || { name: activeProviderId },
         attempt.error?.status || 502,
-        attempt.error?.errorData || {}
+        attempt.error?.errorData || {},
+        { providerId: attempt.candidate?.id || activeProviderId, model: attempt.candidate?.model || activeModel }
       );
       return { ok: false, ...mapped, provider: activeProviderId, model: activeModel };
     }
@@ -2229,6 +2370,7 @@ app.post('/v1/messages', async (req, res) => {
           onFallback: (candidate, from, error) => {
             const reason = fallbackReason(error?.status);
             console.log(`[${requestId}] ${from.id}:${from.model} → ${candidate.id}:${candidate.model} (${reason})`);
+            explainFallback(requestId, from, error);
             fallbacks.push({ from: `${from.id}:${from.model}`, to: `${candidate.id}:${candidate.model}`, reason });
           },
           onContext: (candidate) => {
@@ -2265,7 +2407,8 @@ app.post('/v1/messages', async (req, res) => {
       const mapped = providerErrorResponse(
         streamAttempt.candidate?.provider || provider,
         streamAttempt.error?.status || 502,
-        streamAttempt.error?.errorData || {}
+        streamAttempt.error?.errorData || {},
+        { providerId: streamAttempt.candidate?.id || providerId, model: streamAttempt.candidate?.model || resolved.model }
       );
       return res.status(mapped.httpStatus || 502).json(mapped.body);
     }
@@ -2420,7 +2563,10 @@ app.post('/v1/messages', async (req, res) => {
         writeSSE(res, {
           type: 'message_delta',
           delta: { stop_reason: 'end_turn', stop_sequence: null },
-          usage: { output_tokens: 0 }
+          // The provider sent no finish chunk, but it may still have sent
+          // usage. Reporting 0 here made Claude Code show an empty cost for
+          // every NVIDIA answer.
+          usage: { output_tokens: streamUsage?.completion_tokens || freeModels.estimateTokens(streamText) || 0 }
         });
       }
 
@@ -2705,7 +2851,8 @@ app.get('/health', async (req, res) => {
       claude_code: finalCaps?.claudeCode || false,
       claude_version: finalCaps?.claudeCodeVersion || null,
       platform: finalCaps?.platform || process.platform,
-      node_version: finalCaps?.nodeVersion || process.version
+      node_version: finalCaps?.nodeVersion || process.version,
+      desktop: finalCaps?.desktop || { available: false, reason: 'not detected yet' }
     },
     providers: providersStatus
   });
@@ -2954,6 +3101,7 @@ module.exports = {
   clientBrowserHint,
   withClientBrowserHint,
   stringifyToolResult,
+  stripImageData,
   convertResponseToAnthropic,
   convertStreamChunkToAnthropic,
   summarizeToolResult,

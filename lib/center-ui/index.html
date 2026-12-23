@@ -13,6 +13,7 @@
     <nav class="tabs" role="tablist" aria-label="Main navigation">
       <button class="tab active" data-view="tasks" role="tab" aria-selected="true" aria-controls="view-tasks" id="tab-tasks">Tasks</button>
       <button class="tab" data-view="chat" role="tab" aria-selected="false" aria-controls="view-chat" id="tab-chat">Chat</button>
+      <button class="tab" data-view="desktop" role="tab" aria-selected="false" aria-controls="view-desktop" id="tab-desktop">Desktop <span id="desktopApprovalCount" class="pill hidden" aria-live="polite" aria-atomic="true">0</span></button>
       <button class="tab" data-view="approvals" role="tab" aria-selected="false" aria-controls="view-approvals" id="tab-approvals">Approvals <span id="approvalCount" class="pill hidden" aria-live="polite" aria-atomic="true">0</span></button>
       <button class="tab" data-view="usage" role="tab" aria-selected="false" aria-controls="view-usage" id="tab-usage">Usage</button>
       <button class="tab" data-view="schedules" role="tab" aria-selected="false" aria-controls="view-schedules" id="tab-schedules">Schedules</button>
@@ -106,6 +107,70 @@
           </div>
 
           <div id="chatEmpty" class="empty">Start a chat to work with Claude Code in a folder on this machine.</div>
+        </article>
+      </div>
+    </section>
+
+    <section id="view-desktop" class="view hidden" role="tabpanel" aria-labelledby="tab-desktop">
+      <div class="desktop-layout">
+        <aside class="desktop-side">
+          <form id="desktopForm" class="form desktop-form">
+            <h2>Desktop task</h2>
+            <p id="desktopInfo" class="muted" aria-live="polite">Checking Freefall desktop automation…</p>
+            <label for="desktopTask">Goal
+              <textarea id="desktopTask" rows="3" required placeholder="e.g. Open Notepad and type hello"></textarea>
+            </label>
+            <label for="desktopMode">Mode
+              <select id="desktopMode">
+                <option value="dry-run" selected>dry-run (plan only)</option>
+                <option value="guide">guide (show, do not act)</option>
+                <option value="drive">drive (real mouse and keyboard)</option>
+              </select>
+            </label>
+            <label class="check" for="desktopConfirmDrive">
+              <input id="desktopConfirmDrive" type="checkbox"> I understand drive mode takes over the real mouse and keyboard
+            </label>
+            <div class="row">
+              <label for="desktopProvider">Provider (optional)
+                <input id="desktopProvider" placeholder="openai:gpt-4o-mini">
+              </label>
+              <label for="desktopDecider">Decider (optional)
+                <input id="desktopDecider" placeholder="local">
+              </label>
+            </div>
+            <button id="desktopStart" type="submit" class="primary">Start desktop task</button>
+            <p id="desktopResult" class="muted" aria-live="polite"></p>
+          </form>
+          <div class="desktop-list-head">
+            <h3 class="desktop-list-title">Running &amp; recent</h3>
+            <div id="desktopHistoryActions" class="desktop-history-actions"></div>
+          </div>
+          <ul id="desktopList" class="desktop-list" role="listbox" aria-label="Desktop sessions"></ul>
+        </aside>
+        <article class="desktop-main">
+          <div id="desktopEmpty" class="empty">Start a desktop task or select one to see its live frame, steps and approvals.</div>
+          <div id="desktopPanel" class="desktop-panel hidden">
+            <header class="desktop-head">
+              <div class="desktop-head-text">
+                <h2 id="desktopTitle"></h2>
+                <div id="desktopMeta" class="muted mono"></div>
+              </div>
+              <div class="desktop-head-actions">
+                <button id="desktopStop" class="btn danger hidden" type="button">⏹ Stop</button>
+              </div>
+            </header>
+            <div class="desktop-grid">
+              <figure class="desktop-frame">
+                <img id="desktopFrame" class="hidden" alt="Live view of the desktop">
+                <figcaption id="desktopFrameNote" class="muted">No live frame yet.</figcaption>
+              </figure>
+              <div class="desktop-feed-col">
+                <div id="desktopApprovals" class="desktop-approvals" aria-label="Pending desktop approvals"></div>
+                <div id="desktopSteps" class="desktop-steps" aria-live="polite"></div>
+                <div id="desktopSummary" class="panel desktop-summary hidden"></div>
+              </div>
+            </div>
+          </div>
         </article>
       </div>
     </section>

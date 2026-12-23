@@ -180,3 +180,57 @@ pre.diff, pre.report { background: var(--panel2); border: 1px solid var(--line);
   .chat-main { min-height: 60vh; }
   .chat-msg .bubble { max-width: 94%; }
 }
+
+/* ── desktop ── */
+#view-desktop { padding: 0; height: 100%; }
+.desktop-layout { display: grid; grid-template-columns: minmax(280px, 360px) 1fr; height: 100%; }
+.desktop-side { border-right: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; overflow: hidden; }
+.desktop-form { padding: 12px; max-width: none; gap: 10px; border-bottom: 1px solid var(--line); overflow: auto; }
+.desktop-form h2 { margin: 0; font-size: 16px; }
+.desktop-form .row { display: flex; gap: 8px; flex-wrap: wrap; }
+.desktop-form .row label { flex: 1 1 120px; min-width: 0; }
+.desktop-list-title { margin: 0; padding: 10px 12px 6px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .3px; }
+.desktop-list-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px 6px; }
+.desktop-list-head .desktop-list-title { padding: 0; }
+.desktop-history-actions { display: flex; flex: none; }
+.desktop-history-actions .btn { padding: 3px 7px; font-size: 11px; }
+.desktop-list { list-style: none; margin: 0; padding: 0; overflow: auto; flex: 1; }
+.desktop-list li { padding: 10px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.desktop-list li:hover, .desktop-list li.active { background: var(--panel2); }
+.desktop-list .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.desktop-list .meta { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); margin-top: 3px; flex-wrap: wrap; }
+.desktop-list .meta.desktop-pair { display: block; overflow-wrap: anywhere; }
+#desktopMeta { overflow-wrap: anywhere; }
+.desktop-main { overflow: auto; padding: 16px 18px 40px; min-width: 0; }
+.desktop-panel { display: flex; flex-direction: column; gap: 12px; }
+.desktop-head { display: flex; align-items: flex-start; gap: 12px; justify-content: space-between; flex-wrap: wrap; }
+.desktop-head-text { min-width: 0; }
+.desktop-head-text h2 { margin: 0 0 3px; font-size: 18px; overflow-wrap: anywhere; }
+.desktop-head-actions { display: flex; gap: 8px; align-items: center; }
+.desktop-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(280px, 1fr); gap: 14px; align-items: start; }
+.desktop-frame { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px; }
+.desktop-frame img { width: 100%; border-radius: 6px; display: block; background: #000; }
+.desktop-frame figcaption { margin-top: 6px; font-size: 12px; }
+.desktop-feed-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.desktop-approvals { display: grid; gap: 10px; }
+.desktop-approvals .card h3 { margin: 0 0 6px; font-size: 14px; }
+.desktop-steps { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 10px; max-height: 340px; overflow: auto; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.desktop-steps:empty::before { content: "No steps yet."; color: var(--muted); }
+.desktop-step { display: flex; gap: 8px; align-items: baseline; }
+.desktop-step .ts { color: var(--muted); font-family: var(--mono); font-size: 11px; flex: none; }
+.desktop-step .meta { margin-left: auto; display: flex; gap: 8px; align-items: baseline; justify-content: flex-end; color: var(--muted); font-size: 11px; }
+.desktop-step .by { white-space: nowrap; }
+.desktop-step .pair { text-align: right; }
+.desktop-step.step-error .msg { color: var(--bad); }
+.desktop-step.step-approval_request .msg { color: var(--violet); }
+.desktop-step.step-approval_decision .msg { color: var(--ok); }
+.desktop-summary h3 { margin: 0 0 6px; font-size: 14px; }
+.d-running, .d-stopping { color: var(--accent); }
+.d-completed { color: var(--ok); } .d-failed { color: var(--bad); } .d-stopped { color: var(--muted); }
+@media (max-width: 900px) {
+  #view-desktop { height: auto; }
+  .desktop-layout { grid-template-columns: 1fr; height: auto; }
+  .desktop-side { border-right: 0; border-bottom: 1px solid var(--line); max-height: 48vh; }
+  .desktop-grid { grid-template-columns: 1fr; }
+  .desktop-main { padding: 12px; }
+}

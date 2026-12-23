@@ -35,3 +35,14 @@ test_client.py
 test_client2.py
 test_discovery.py
 test_env*.js
+
+# Freefall writes a session journal into the current folder, and a child
+# PowerShell started with no APPDATA writes its module cache there too.
+runs/
+Microsoft/
+
+# The Freefall checkout is a dependency, not our code: a plain clone of
+# walidboulanouar/freefall with its own .git, installed editable into
+# freefall/.venv by `danavam freefall install`. Danavam's own integration lives
+# in lib/desktop/, which IS committed. See docs/AI-READING-MAP.md.
+freefall/

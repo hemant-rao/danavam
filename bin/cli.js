@@ -16,9 +16,24 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn, execSync, execFileSync } = require('child_process');
 const { program } = require('commander');
-const inquirer = require('inquirer').default;
 const chalk = require('chalk').default;
-const ora = require('ora').default;
+// `inquirer` and `ora` cost about 1.8 s of the 2.5 s this CLI took to start,
+// and almost no command uses them: they are only for interactive prompts and
+// spinners. Load them on first use instead, so `danavam --version`,
+// `danavam status` and every non-interactive command start in well under a
+// second. The call sites are unchanged (`inquirer.prompt(...)`, `ora(...)`).
+let inquirerModule = null;
+const inquirer = {
+  prompt: (...args) => {
+    if (!inquirerModule) inquirerModule = require('inquirer').default;
+    return inquirerModule.prompt(...args);
+  }
+};
+let oraModule = null;
+const ora = (...args) => {
+  if (!oraModule) oraModule = require('ora').default;
+  return oraModule(...args);
+};
 
 const pkg = require('../package.json');
 const freeModels = require('../lib/free-models');
@@ -30,6 +45,7 @@ const { isClaudeModel } = require('../lib/claude-chat');
 const teamRuns = require('../lib/team-runs');
 const teams = require('../lib/teams');
 const { getLogger, configureLogger } = require('../lib/logger');
+const { redactText } = require('../lib/redact');
 
 // Initialize logger early.
 // The console sink is opt-in for the CLI. The commands print their own
@@ -107,13 +123,18 @@ const PROVIDERS = {
     keyPrefix: 'nvapi-',
     keyUrl: 'https://build.nvidia.com/settings/api-keys',
     apiUrl: 'https://integrate.api.nvidia.com/v1/chat/completions',
+    // Ordered by how fast the free trial endpoint answers. Models with a
+    // known catch still appear, with a warning from MODEL_NOTES
+    // (lib/free-models.js); only models the provider has retired are gone.
     models: [
       'nvidia/nemotron-3.5-lightning-30b-a3b',
+      'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      'qwen/qwen4-35b-a3b',
+      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
       'nvidia/nemotron-3-ultra-550b-a55b',
-      'minimaxai/minimax-m3.1-flash',
       'moonshotai/kimi-k3.1-pro',
-      'z-ai/glm-5.3-flash',
-      'mistralai/mistral-large-4-1t-a52b'
+      'minimaxai/minimax-m3.1-flash',
+      'z-ai/glm-5.3-flash'
     ],
     defaultModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
     envVars: { BASE_URL: 'ANTHROPIC_BASE_URL', AUTH_TOKEN: 'ANTHROPIC_AUTH_TOKEN', MODEL: 'ANTHROPIC_MODEL' },
@@ -222,6 +243,10 @@ function openUrl(url) {
       : ['xdg-open', [url]];
   try {
     const child = spawn(opener[0], opener[1], { detached: true, stdio: 'ignore', windowsHide: true });
+    // A missing opener (a Linux box without xdg-open) arrives as an async
+    // 'error' event, which an EventEmitter with no listener throws — it would
+    // end the CLI instead of just not opening a page.
+    child.on('error', () => {});
     child.unref();
     return true;
   } catch {
@@ -1645,10 +1670,27 @@ async function launchTool(toolId, danavamMode = false) {
   });
 }
 
+// Short, pickable wording for a MODEL_NOTES kind. The full note and its fix
+// come from lib/free-models.js; these are what fits beside a model id.
+const MODEL_NOTE_HINTS = {
+  account: '(not on every account - run `danavam models --check`)',
+  slow: '(answers very slowly on the free tier)',
+  retired: '(retired by the provider)'
+};
+
 async function chooseModel(providerId, currentModel) {
   const provider = PROVIDERS[providerId];
   const OTHER = '__other__';
-  const choices = provider.models.map(m => ({ name: m + (m === provider.defaultModel ? chalk.gray('  (recommended)') : ''), value: m }));
+  // A model with a known catch stays on the list - it is free on the
+  // provider's portal and may work for this account - but the user is told
+  // before they pick it, not after their first broken answer.
+  const choices = provider.models.map(m => {
+    const marks = [];
+    if (m === provider.defaultModel) marks.push(chalk.gray('(recommended)'));
+    const note = freeModels.modelNote(providerId, m);
+    if (note) marks.push(chalk.yellow(MODEL_NOTE_HINTS[note.kind] || '(see `danavam models --check`)'));
+    return { name: m + (marks.length ? '  ' + marks.join(' ') : ''), value: m };
+  });
   if (PROXY_PROVIDERS.includes(providerId) || providerId === 'anthropic') {
     choices.push({ name: 'Other… (type a model id; see `danavam models`)', value: OTHER });
   }
@@ -3180,15 +3222,127 @@ program
     console.log(getProxyToken());
   });
 
+/**
+ * Ask one model for one token, with this machine's own key, and report what
+ * came back. A free model that the provider lists can still be missing from a
+ * particular account, or be queued for minutes: only a real call knows. The
+ * provider's error text is redacted before it is shown.
+ */
+async function probeModel(providerId, model, apiKey, timeoutMs) {
+  const provider = PROVIDERS[providerId];
+  // Same override the proxy honours (NVIDIA_API_URL and friends), so a test
+  // can point the probe at a mock provider.
+  const apiUrl = process.env[providerId.toUpperCase() + '_API_URL'] || provider.apiUrl;
+  const started = Date.now();
+  let res;
+  try {
+    res = await fetch(apiUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }], max_tokens: 1, stream: false }),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (err) {
+    const ms = Date.now() - started;
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') return { state: 'timeout', ms };
+    return { state: 'network', ms, detail: redactText(err.cause?.code || err.message) };
+  }
+  const ms = Date.now() - started;
+  if (res.ok) return { state: 'ok', ms };
+  let detail = '';
+  try {
+    const body = await res.json();
+    detail = redactText(String(body?.error?.message || body?.detail || '')).slice(0, 200);
+  } catch { /* an error body that is not JSON tells us nothing extra */ }
+  if (res.status === 401 || res.status === 403) return { state: 'auth', ms, detail };
+  if (res.status === 404 || res.status === 410) return { state: 'missing', ms, status: res.status, detail };
+  if (res.status === 429) return { state: 'limited', ms };
+  return { state: 'error', ms, detail: 'HTTP ' + res.status + (detail ? ': ' + detail : '') };
+}
+
+/**
+ * Try every model `danavam setup` offers for a provider and print one line
+ * each. This is the answer to "the portal says it is free, so why does my key
+ * get a 404": the only account that matters is the one holding the key.
+ */
+async function checkProviderModels(providerId, { timeoutMs = 30000, search = null } = {}) {
+  const provider = PROVIDERS[providerId];
+  if (!provider?.apiUrl) throw new DanavamError('`--check` needs a provider with an HTTP API: ' + PROXY_PROVIDERS.filter(id => PROVIDERS[id].apiUrl).join(', '));
+  const apiKey = getAnyApiKey(providerId);
+  if (!apiKey) throw new DanavamError('No ' + provider.name + ' key is saved. Add one with `danavam claude ' + providerId + '`.');
+
+  const mode = readDanavamClaudeMode();
+  const list = provider.models.slice();
+  if (mode?.provider === providerId && mode.model && !list.includes(mode.model)) list.unshift(mode.model);
+  const models = search ? list.filter(id => id.toLowerCase().includes(String(search).toLowerCase())) : list;
+  if (!models.length) throw new DanavamError('No model matches "' + search + '" for ' + provider.name + '.');
+
+  console.log(chalk.bold('Checking ' + models.length + ' ' + provider.name + ' model(s) with your own key'));
+  console.log(chalk.gray('One token each, up to ' + Math.round(timeoutMs / 1000) + 's per model. This is what YOUR key can do, not what the portal lists.\n'));
+
+  const working = [];
+  const broken = [];
+  for (const model of models) {
+    const result = await probeModel(providerId, model, apiKey, timeoutMs);
+    const star = mode?.provider === providerId && mode.model === model ? chalk.green('*') : ' ';
+    const time = chalk.gray('(' + (result.ms >= 1000 ? (result.ms / 1000).toFixed(1) + 's' : result.ms + 'ms') + ')');
+    if (result.state === 'ok' || result.state === 'limited') {
+      working.push(model);
+      const extra = result.state === 'limited' ? chalk.yellow(' rate-limited right now, but your key has it') : '';
+      console.log(star + ' ' + chalk.green('OK  ') + model + ' ' + time + extra);
+    } else {
+      broken.push({ model, result });
+      const label = {
+        missing: 'not on your account',
+        timeout: 'no answer in time',
+        network: 'could not reach the provider',
+        auth: 'your key was refused',
+        error: 'failed'
+      }[result.state] || 'failed';
+      console.log(star + ' ' + chalk.red('NO  ') + model + ' ' + time + chalk.gray('  ' + label));
+      if (result.detail && result.state !== 'missing') console.log('       ' + chalk.gray(result.detail));
+      const note = freeModels.modelNote(providerId, model);
+      if (result.state === 'missing') {
+        // Which models an account may call is the provider's decision, and it
+        // covers models Danavam has no note about. Prefer the provider's own
+        // words over a guess from the model id.
+        const hint = note ? note.fix : freeModels.accountErrorHint(providerId, result.detail);
+        console.log('       ' + chalk.gray(hint || 'The provider lists this model but will not run it for this key. Use one that passed above.'));
+      } else if (result.state === 'timeout' && note?.kind === 'slow') {
+        console.log('       ' + chalk.gray(note.note));
+      }
+    }
+  }
+
+  console.log('');
+  console.log(chalk.bold(working.length + ' of ' + models.length + ' usable with this key.'));
+  if (!working.length) {
+    console.log(chalk.yellow('None answered. Check the key itself with `danavam doctor --online`.'));
+  } else {
+    console.log(chalk.gray('Switch to one with: danavam claude ' + providerId + ' -m ' + working[0]));
+  }
+  if (mode?.provider === providerId && broken.some(item => item.model === mode.model)) {
+    console.log(chalk.yellow('Your current model (' + mode.model + ') is one of the failures above.'));
+  }
+  return { working, broken };
+}
+
 program
   .command('models')
   .description('List the models your API key can use')
   .option('-p, --provider <id>', 'nvidia | groq | openai | openrouter')
   .option('-s, --search <text>', 'Only show models containing this text')
-  .addHelpText('after', examples(['danavam models', 'danavam models --search kimi', 'danavam models --provider openrouter --search llama']))
+  .option('--check', 'Ask each model for one token with your own key and report which really work')
+  .option('--timeout <seconds>', 'With --check: how long to wait for each model (default 30)', '30')
+  .addHelpText('after', examples(['danavam models', 'danavam models --check', 'danavam models --search kimi', 'danavam models --provider openrouter --search llama']))
   .action(async (options) => {
     const providerId = options.provider || currentProxyProvider();
     if (!PROXY_PROVIDERS.includes(providerId)) throw new DanavamError('Model listing supports: ' + PROXY_PROVIDERS.join(', '));
+    if (options.check) {
+      const seconds = Math.min(Math.max(parseInt(options.timeout, 10) || 30, 5), 300);
+      await checkProviderModels(providerId, { timeoutMs: seconds * 1000, search: options.search });
+      return;
+    }
     const started = await startProxy(PROXY_PORT, currentProxyProvider());
     if (!started.success) throw new DanavamError(started.message);
     const res = await fetch(PROXY_URL + '/v1/models', {
@@ -3372,6 +3526,27 @@ program
     const claudeInstalled = claudeCodeInstalled();
     if (claudeInstalled) ok('Claude Code', 'found');
     else warn('Claude Code', 'not installed (optional)', claudeCodeInstallHint());
+    // Desktop automation is optional, so a missing Freefall is a note, never a
+    // failure. When it is there, say what `desktop.task` would actually do.
+    const desktopAdapter = loadDesktopAdapter();
+    const desktopInfo = desktopAdapter ? desktopAdapter.probe() : null;
+    if (!desktopInfo) {
+      warn('Desktop (Freefall)', 'adapter not loadable (optional)', 'danavam freefall install');
+    } else if (desktopInfo.disabled) {
+      warn('Desktop (Freefall)', 'disabled by DANAVAM_FREEFALL_DISABLED', 'Unset DANAVAM_FREEFALL_DISABLED to use the desktop tools');
+    } else if (!desktopInfo.available) {
+      // Cut at a word, not in the middle of one: a hard slice turned
+      // "...\\freefall\\.venv or freefall on PATH" into "...or freefal", which
+      // reads like a typo in the path the user is being told to check.
+      const why = String(desktopInfo.reason || 'not available');
+      const shortWhy = why.length <= 90 ? why : why.slice(0, 90).replace(/\s+\S*$/, '') + '...';
+      warn('Desktop (Freefall)', shortWhy + ' (optional)', 'danavam freefall install');
+    } else {
+      const path = desktopAdapter._internal && desktopAdapter._internal.sessionPathEnabled
+        ? (desktopAdapter._internal.sessionPathEnabled() ? 'v1 session' : 'one-shot CLI')
+        : 'unknown path';
+      ok('Desktop (Freefall)', `${desktopInfo.version || 'ready'} · ${path} · ${desktopInfo.source}`);
+    }
 
     // Claude Code installed after `danavam setup` left Danavam mode
     // configured with no `claude danavam` command and nothing to say so.
@@ -3439,11 +3614,14 @@ program
 
     // C029: Disk space check
     try {
-      const { execSync } = require('child_process');
+      // fs.statfsSync works the same on Windows, macOS and Linux and starts no
+      // child process. `wmic` was the old Windows path and is removed from
+      // Windows 11 24H2 and later; `df -k <home>` also broke on a home folder
+      // with a space in its name. It reports the volume the home folder is on,
+      // which is where ~/.danavam, the venv and the browsers go.
       const homeDir = process.env.HOME || process.env.USERPROFILE || os.homedir();
-      const freeBytes = process.platform === 'win32'
-        ? Number(execSync('wmic logicaldisk get freespace,caption').toString().match(/C:\s+(\d+)/)?.[1] || '0')
-        : Number(execSync('df -k ' + homeDir).toString().split('\n')[1].split(/\s+/)[3]) * 1024;
+      const stat = fs.statfsSync(homeDir);
+      const freeBytes = Number(stat.bavail) * Number(stat.bsize);
       const freeGB = (freeBytes / 1024 / 1024 / 1024).toFixed(1);
       if (freeBytes > 2 * 1024 * 1024 * 1024) ok('Disk space', freeGB + ' GB free');
       else warn('Disk space', freeGB + ' GB free (low)', 'Free up disk space');
@@ -3513,7 +3691,11 @@ program
     }
 
     console.log(chalk.bold('\nLocal proxy'));
-    const health = await fetchProxyHealth(PROXY_PORT, 3000);
+    // A loaded machine can take longer than 3 s to answer /health, and the old
+    // single try then reported a running proxy as "stopped" and told the user
+    // to start it again. Give it a second, longer chance before saying that.
+    let health = await fetchProxyHealth(PROXY_PORT, 3000);
+    if (!health) health = await fetchProxyHealth(PROXY_PORT, 10000);
     const mode = readDanavamClaudeMode();
     const needsProxy = mode && PROXY_PROVIDERS.includes(mode.provider);
     if (health) {
@@ -3536,6 +3718,32 @@ program
         warn('Claude profile token', 'out of date', 'danavam proxy restart   (re-syncs the token)');
       } else {
         ok('Claude Danavam mode', mode.provider + (mode.model ? ' · ' + mode.model : ''));
+      }
+
+      // A valid key and an unusable model look identical until something is
+      // asked of the model: the key check above passes, every request 404s,
+      // and the proxy quietly answers from a fallback model instead. Check
+      // the model the user actually chose.
+      if (mode.model) {
+        const note = freeModels.modelNote(mode.provider, mode.model);
+        if (note && note.kind === 'retired') {
+          bad('Chosen model', mode.model + ' — ' + note.note, note.fix);
+        } else if (note) {
+          warn('Chosen model', mode.model + ' — ' + note.note, note.fix);
+        }
+        if (online) {
+          const modelKey = getAllStoredKeys().find(entry => entry.providerId === mode.provider);
+          if (modelKey) {
+            const probe = await validateKeyWithAPI(mode.provider, modelKey.keyFull, mode.model);
+            if (probe.ok && !probe.note) ok('Chosen model answers', mode.model);
+            // When the static note above already said what is wrong, repeat
+            // only the confirmation, not the whole explanation again.
+            else if (probe.ok) warn('Chosen model answers', note ? 'no — confirmed live just now' : mode.model + ' — ' + probe.note, note ? note.fix : 'danavam models --check   (see which models this key can really use)');
+            else bad('Chosen model answers', mode.model + ' — ' + (probe.message || 'no answer'), note ? note.fix : 'danavam models --check   (see which models this key can really use)');
+          }
+        } else if (!note) {
+          ok('Chosen model', mode.model + ' (--online to test it)');
+        }
       }
     }
 
@@ -4182,7 +4390,8 @@ async function listExecutorTools(category) {
   const categories = {
     browser: { tools: tools.filter(t => t.name.startsWith('browser')), emoji: '🌐', name: 'Browser Automation' },
     system: { tools: tools.filter(t => t.name.startsWith('system')), emoji: '💻', name: 'System Control' },
-    composite: { tools: tools.filter(t => t.name.startsWith('composite')), emoji: '🔧', name: 'High-Level Composites' }
+    composite: { tools: tools.filter(t => t.name.startsWith('composite')), emoji: '🔧', name: 'High-Level Composites' },
+    desktop: { tools: tools.filter(t => t.name.startsWith('desktop')), emoji: '🖥️', name: 'Desktop Automation (Freefall)' }
   };
   
   for (const [cat, info] of Object.entries(categories)) {
@@ -4496,7 +4705,16 @@ async function showExecutorCapabilities() {
   if (caps.claudeCode) {
     console.log('  Version: ' + caps.claudeCodeVersion);
   }
-  
+
+  console.log(chalk.bold('\n🖥️  Freefall Desktop Automation:'));
+  const desktop = caps.desktop || { available: false, reason: 'not detected' };
+  console.log('  Available: ' + (desktop.available ? chalk.green('YES ✅') : chalk.red('NO ❌')));
+  if (desktop.available) {
+    console.log('  Version: ' + (desktop.version || 'unknown'));
+  } else if (desktop.reason) {
+    console.log('  Reason: ' + desktop.reason);
+  }
+
   console.log(chalk.bold('\n💻 System:'));
   console.log('  Platform: ' + caps.platform);
   console.log('  Node.js: ' + caps.nodeVersion);
@@ -4616,6 +4834,317 @@ async function connectUserBrowser({ wait = 120 } = {}) {
   }
 }
 
+function loadDesktopAdapter() {
+  try {
+    return require('../lib/desktop');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `danavam freefall install`: put the Freefall checkout Danavam drives on this
+ * machine (or update it). Danavam's own desktop code already ships in
+ * lib/desktop; this only fetches the dependency and builds its virtualenv.
+ */
+async function runFreefallInstall(options) {
+  const installer = require('../lib/desktop/install');
+  const adapter = loadDesktopAdapter();
+  const dryRun = Boolean(options.dryRun);
+  const home = options.home || undefined;
+  const chosen = installer.plan({ home, update: Boolean(options.update), python: options.python || null });
+
+  if (!dryRun && adapter && adapter.isAvailable() && !options.update && !options.home) {
+    const info = adapter.probe();
+    console.log(chalk.green('\nFreefall is already installed.'));
+    console.log(chalk.gray('  Checkout: ' + info.source));
+    if (info.version) console.log(chalk.gray('  Version:  ' + info.version));
+    console.log(chalk.gray('  Run `danavam freefall install --update` to pull a newer Freefall.'));
+    return;
+  }
+
+  console.log(chalk.bold('\n🖥️  Installing Freefall desktop automation\n'));
+  console.log('  Checkout: ' + chalk.cyan(chosen.home));
+  console.log('  Source:   ' + chalk.cyan(chosen.repo));
+  console.log(chalk.gray('  Freefall is a separate open-source project. Danavam only drives it.\n'));
+
+  const result = await installer.install({
+    home,
+    update: Boolean(options.update),
+    python: options.python || null,
+    dryRun,
+    onLine: line => console.log(chalk.gray('  ' + line))
+  });
+
+  if (dryRun) {
+    console.log(chalk.gray('\n  Dry run: nothing was downloaded or installed.'));
+    return;
+  }
+  if (!result.ok) {
+    console.log(chalk.red('\n  Install failed: ') + result.reason);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(chalk.green('\n  Freefall ' + (result.version || '') + ' is ready.'));
+  if (result.home !== chosen.home || !process.env.DANAVAM_FREEFALL_HOME) {
+    console.log(chalk.gray('  Danavam finds it at ' + result.home + '.'));
+  }
+  console.log(chalk.gray('  Next: danavam freefall status, then danavam freefall doctor.'));
+}
+
+async function showFreefallStatus() {
+  const adapter = loadDesktopAdapter();
+  if (!adapter) {
+    console.log(chalk.yellow('\nFreefall desktop automation is not installed.'));
+    console.log(chalk.gray('  Run: danavam freefall install  (or set DANAVAM_FREEFALL_HOME, DANAVAM_FREEFALL_BIN and DANAVAM_FREEFALL_PYTHON).'));
+    return;
+  }
+  const spinner = ora('Checking Freefall...').start();
+  const info = await adapter.status();
+  spinner.stop();
+  console.log(chalk.bold('\n🖥️  Danavam + Freefall desktop automation\n'));
+  console.log('  Available: ' + (info.available ? chalk.green('YES') : chalk.red('NO')));
+  if (!info.available) console.log('  Reason: ' + info.reason);
+  if (info.version) console.log('  Version: ' + info.version);
+  if (info.inputSupported === false) {
+    console.log('  Mouse and keyboard: ' + chalk.yellow('not supported on ' + info.platform) +
+      chalk.gray(' (looking works; drive mode and desktop.act are refused)'));
+  }
+  if (info.python) console.log('  Python: ' + info.python);
+  if (info.bin) console.log('  Freefall: ' + info.bin);
+  if (info.provider) console.log('  Provider: ' + info.provider);
+  if (info.decider) console.log('  Decider: ' + info.decider);
+  if (Array.isArray(info.displays) && info.displays.length) {
+    for (const d of info.displays) {
+      console.log('  Display ' + d.display_id + ': ' + d.width_pt + 'x' + d.height_pt + '@' + d.scale + 'x' + (d.is_main ? ' (main)' : ''));
+    }
+  }
+  if (info.displaysError) console.log('  Displays: ' + chalk.yellow('unavailable') + ' (' + info.displaysError + ')');
+  if (info.cursor) console.log('  Cursor: ' + info.cursor.x + ',' + info.cursor.y);
+  if (info.taskPath) {
+    console.log('  Task path: ' + (info.taskPath === 'session'
+      ? chalk.green('v1 session') + chalk.gray(' (safety questions come back to you, live progress)')
+      : chalk.yellow('one-shot CLI') + chalk.gray(' (cannot ask you about a risky step)')));
+  }
+  if (Array.isArray(info.modes) && info.modes.length) console.log('  Modes: ' + info.modes.join(', '));
+  if (info.error) console.log('  Error: ' + chalk.red(info.error));
+  const running = Array.isArray(info.running) ? info.running : [];
+  console.log('  Running tasks: ' + (running.length ? running.map(t => t.taskId + ' (' + t.task + ')').join(', ') : 'none'));
+  console.log('');
+}
+
+async function runFreefallDoctor() {
+  const adapter = loadDesktopAdapter();
+  if (!adapter) throw new DanavamError('Freefall desktop automation is not installed. Run: danavam freefall install');
+  const spinner = ora('Running freefall doctor...').start();
+  const res = await adapter.doctor();
+  spinner.stop();
+  if (res.output) console.log(res.output);
+  if (!res.ok) process.exitCode = 1;
+}
+
+async function runFreefallObserve(options) {
+  const adapter = loadDesktopAdapter();
+  if (!adapter) throw new DanavamError('Freefall desktop automation is not installed. Run: danavam freefall install');
+  const params = { base64: false };
+  if (options.save) params.path = options.save;
+  const spinner = ora('Capturing the screen...').start();
+  const result = await adapter.execute('desktop.observe', params, { workingDir: process.cwd(), sessionId: 'cli' });
+  spinner.stop();
+  console.log(chalk.green('Captured ') + (result.width ? result.width + 'x' + result.height + ' ' : '') +
+    '(' + result.size + ' bytes' + (result.backend ? ' via ' + result.backend : '') + ')');
+  if (result.path) console.log('Saved to ' + result.path);
+  else console.log(chalk.gray('Pass --save <path> to write the JPEG to a file.'));
+}
+
+async function runFreefallAct(lines) {
+  const adapter = loadDesktopAdapter();
+  if (!adapter) throw new DanavamError('Freefall desktop automation is not installed. Run: danavam freefall install');
+  if (!Array.isArray(lines) || !lines.length) throw new DanavamError('Give at least one Freefall command line, e.g. danavam freefall act "click 400 300"');
+  try {
+    const result = await adapter.execute('desktop.act', { lines }, { workingDir: process.cwd(), sessionId: 'cli' });
+    for (const item of result.results || []) {
+      console.log(chalk.green('ok ') + item.line + (item.injected === false ? chalk.gray(' (not injected)') : ''));
+    }
+  } catch (error) {
+    if (error && error.denied) {
+      console.error(chalk.red('Refused: ') + error.message);
+      process.exitCode = 1;
+      return;
+    }
+    throw error;
+  }
+}
+
+/**
+ * `danavam freefall task`. On the v1 session path the agent's progress arrives
+ * as events, so each turn is printed as it happens instead of leaving a
+ * spinner up for ten minutes, and a safety confirmation is asked here at the
+ * terminal instead of being refused where nobody can see it.
+ */
+async function runFreefallTask(goal, options) {
+  const adapter = loadDesktopAdapter();
+  if (!adapter) throw new DanavamError('Freefall desktop automation is not installed. Run: danavam freefall install');
+  if (!goal) throw new DanavamError('Give a goal, e.g. danavam freefall task "open Notepad and type hello"');
+  const params = { task: goal, dryRun: Boolean(options.dryRun) };
+  if (options.mode) {
+    const mode = String(options.mode).trim();
+    if (!['dry-run', 'drive', 'guide'].includes(mode)) {
+      throw new DanavamError('Mode must be dry-run, drive or guide. Background mode needs a session bound to one app, which Danavam cannot do yet.');
+    }
+    params.mode = mode;
+  } else if (options.guide) {
+    params.mode = 'guide';
+  }
+  if (options.provider) params.provider = options.provider;
+  if (options.decider) params.decider = options.decider;
+  if (options.maxTurns) params.maxTurns = Number(options.maxTurns);
+  if (options.timeout) params.timeoutMs = Number(options.timeout) * 1000;
+
+  const mode = params.mode || (params.dryRun ? 'dry-run' : 'drive');
+  if (mode === 'dry-run') console.log(chalk.gray('\nDry run: the agent looks and plans, and nothing is sent to your apps.'));
+  else if (mode === 'guide') console.log(chalk.gray('\nGuide: the agent explains and points, and never acts.'));
+  else console.log(chalk.yellow('\nLive run: the agent uses the real mouse and keyboard on the whole screen. Leave the screen alone, and press Ctrl+C to stop.'));
+
+  const follow = options.quiet !== true;
+  const onDesktopEvent = event => {
+    if (!follow) return;
+    switch (event.type) {
+      case 'ready':
+        console.log(chalk.gray('  session ready' + (event.provider ? ' · ' + event.provider : '')));
+        return;
+      case 'label':
+        if (event.label) console.log(chalk.gray('  ' + event.label + '...'));
+        return;
+      case 'say':
+        if (event.text) console.log(chalk.cyan('  “' + event.text + '”'));
+        return;
+      case 'commands':
+        for (const line of event.lines || []) console.log(chalk.green('  → ') + line);
+        return;
+      case 'approval':
+        console.log((event.approved ? chalk.green('  ✔ approved: ') : chalk.yellow('  ✖ refused: ')) + event.summary);
+        return;
+      case 'error':
+        console.log(chalk.red('  ! ') + (event.message || 'error'));
+        return;
+      default:
+        return;
+    }
+  };
+
+  // A confirmation Freefall raises mid-task. The CLI has a terminal, so it
+  // asks the person running the command; Danavam never answers for them.
+  const confirmHandler = async info => {
+    const { approved } = await inquirer.prompt([{
+      type: 'confirm',
+      name: 'approved',
+      message: chalk.yellow('Freefall asks first: ') + (info.summary || 'a desktop action'),
+      default: false
+    }]);
+    return { approved, reason: approved ? 'approved at the terminal' : 'refused at the terminal' };
+  };
+
+  const stopOnce = () => {
+    console.log(chalk.yellow('\nStopping the desktop task...'));
+    try { adapter.stop({ all: false }, { sessionId: 'cli' }); } catch { /* best effort */ }
+  };
+  process.once('SIGINT', stopOnce);
+
+  let result;
+  try {
+    result = await adapter.execute('desktop.task', params, {
+      workingDir: process.cwd(),
+      sessionId: 'cli',
+      confirmHandler,
+      onDesktopEvent
+    });
+  } finally {
+    process.removeListener('SIGINT', stopOnce);
+  }
+
+  console.log('');
+  console.log(chalk.bold('Status: ') + (result.status || (result.ok ? 'done' : 'failed')));
+  if (result.summary) console.log(result.summary);
+  const counts = [
+    result.turns ? result.turns + ' turn(s)' : null,
+    result.commands ? result.commands + ' command(s)' : null,
+    result.frames ? result.frames + ' frame(s)' : null
+  ].filter(Boolean);
+  if (counts.length) console.log(chalk.gray(counts.join(', ')));
+  if (result.path === 'cli' && result.fellBackFrom) {
+    console.log(chalk.yellow('Ran the old one-shot path: ') + result.fellBackFrom);
+    console.log(chalk.gray('That path cannot ask you about a risky step, so Freefall refuses those steps on its own.'));
+  }
+  if (process.env.DANAVAM_FREEFALL_VERBOSE && result.output) console.log(chalk.gray('\n' + result.output));
+  if (!result.ok) process.exitCode = 1;
+}
+
+function runFreefallStop(options) {
+  const adapter = loadDesktopAdapter();
+  if (!adapter) throw new DanavamError('Freefall desktop automation is not installed. Run: danavam freefall install');
+  const result = adapter.stop({ all: true, taskId: options.task || undefined }, { sessionId: 'cli' });
+  console.log(chalk.green('Stopped ' + (result.stopped || 0) + ' desktop task(s).'));
+}
+
+program
+  .command('freefall')
+  .description('🖥️  Desktop automation with Freefall: screenshot, mouse/keyboard commands, or a whole task')
+  .argument('[action]', 'install | status | doctor | observe | act | task | stop', 'status')
+  .argument('[args...]', 'Command lines for act, or the goal for task')
+  .option('--home <dir>', 'For install: where to put the Freefall checkout')
+  .option('--update', 'For install: pull a newer Freefall into an existing checkout')
+  .option('--python <path>', 'For install: the Python 3.11+ to build the virtualenv with')
+  .option('--save <path>', 'For observe: write the JPEG inside the working folder')
+  .option('--provider <spec>', 'For task: Freefall provider spec, e.g. openai:gpt-4o-mini')
+  .option('--decider <spec>', 'For task: Freefall decider spec, e.g. local or openai:gpt-4o-mini')
+  .option('--max-turns <n>', 'For task: maximum agent turns')
+  .option('--dry-run', 'For task: plan without touching the mouse or keyboard')
+  .option('--mode <mode>', 'For task: dry-run (plan only), drive (full control) or guide (explain and point)')
+  .option('--guide', 'For task: the agent explains and points, and never acts')
+  .option('--quiet', 'For task: do not print each step as it happens')
+  .option('--timeout <seconds>', 'For task: time limit (default 600)')
+  .option('--task <id>', 'For stop: one desktop.task id')
+  .option('--list', 'For stop: list running tasks instead of stopping them')
+  .addHelpText('after', examples([
+    'danavam freefall install                     # fetch Freefall and build its virtualenv',
+    'danavam freefall install --dry-run           # show the steps, download nothing',
+    'danavam freefall status                      # is Freefall ready? displays, cursor, provider',
+    'danavam freefall observe --save screen.jpg   # capture the desktop into the working folder',
+    'danavam freefall act "click 400 300" "type \\"hello\\""',
+    'danavam freefall task "open Notepad and type hello" --dry-run',
+    'danavam freefall task "open Notepad and type hello" --mode drive   # real mouse and keyboard',
+    'danavam freefall task "how do I change the wallpaper?" --guide     # explains, never acts',
+    'danavam freefall task "open Notepad and type hello" --provider openai:gpt-4o-mini',
+    'danavam freefall stop                        # stop running desktop tasks'
+  ]))
+  .action(async (action, args, options) => {
+    if (action === 'install') return runFreefallInstall(options);
+    if (action === 'status') return showFreefallStatus();
+    if (action === 'doctor') return runFreefallDoctor();
+    if (action === 'observe') return runFreefallObserve(options);
+    if (action === 'act') {
+      const lines = (args || []).map(line => String(line)).filter(Boolean);
+      return runFreefallAct(lines);
+    }
+    if (action === 'task') {
+      const goal = (args || []).join(' ').trim();
+      return runFreefallTask(goal, options);
+    }
+    if (action === 'stop') {
+      if (options.list) {
+        const adapter = loadDesktopAdapter();
+        if (!adapter) throw new DanavamError('Freefall desktop automation is not installed. Run: danavam freefall install');
+        const running = adapter.running();
+        if (!running.length) console.log('No running desktop tasks.');
+        for (const task of running) console.log(task.taskId + '  ' + task.pid + '  ' + task.startedAt + '  ' + task.task);
+        return;
+      }
+      return runFreefallStop(options);
+    }
+    throw new DanavamError('Unknown action: ' + action + ' (use install, status, doctor, observe, act, task or stop)');
+  });
+
 program
   .command('browser')
   .description('🌐 Work in a tab of your own open Chrome/Edge/Brave, or in Danavam\'s automatic window')
@@ -4656,11 +5185,11 @@ program
   .description('🧠 Smart Hybrid Executor - Configure auto-detection & routing')
   .argument('[action]', 'Action: config, capabilities, tools, test, run, context')
   .argument('[tool]', 'Tool name for test')
-  .option('-c, --category <cat>', 'Filter tools by category (browser, system, composite)')
+  .option('-c, --category <cat>', 'Filter tools by category (browser, system, composite, desktop)')
   .option('-p, --params <json>', 'Parameters as JSON for test')
   .option('--ctx-action <action>', 'Context action: status, config, compact, clear, test')
   .addHelpText('after', examples([
-    'danavam executor tools                       # list the 26 built-in tools',
+    'danavam executor tools                       # list the built-in tools (26, or 31 with Freefall)',
     'danavam executor tools -c browser            # only browser tools',
     'danavam executor capabilities                # what this machine can do',
     'danavam executor test system.info',
@@ -5562,7 +6091,11 @@ async function validateKeyWithAPI(providerId, apiKey, model) {
   if (res.ok) return { ok: true };
   if (res.status === 401 || res.status === 403) return { ok: false, reason: 'auth', message: 'HTTP ' + res.status };
   // The key was accepted but the request was not (unknown model, rate limit...).
-  if (res.status === 404) return { ok: true, note: 'key OK, but model "' + (model || provider.defaultModel) + '" was not found — see `danavam models`' };
+  if (res.status === 404 || res.status === 410) {
+    const chosen = model || provider.defaultModel;
+    const note = freeModels.modelNote(providerId, chosen);
+    return { ok: true, note: 'key OK, but "' + chosen + '" is not available for it' + (note ? ' — ' + note.note : ' — see `danavam models`') };
+  }
   if (res.status === 429) return { ok: true, note: 'key OK, currently rate-limited' };
   if (res.status === 400 || res.status === 422) return { ok: true, note: 'key OK' };
   return { ok: false, reason: 'http', message: 'HTTP ' + res.status };
@@ -5595,13 +6128,14 @@ program
   .option('--fresh', 'Generate fresh digest (for digest)')
   .option('--stream', 'Stream response (for ask)')
   .option('--timeout <ms>', 'Timeout in milliseconds')
-  .option('--port <n>', 'Port for GUI/server (Jarvis Studio defaults to 8084)')
+  .option('--port <n>', 'Port for GUI/server (Jarvis Studio defaults to 8084, and moves to the next free port when it is busy)')
   .option('--host <addr>', 'Host for server (Jarvis Studio is loopback only)')
   .option('--no-open', 'Do not open the browser automatically (Jarvis Studio)')
   .option('--foreground', 'Run in foreground (for start)')
   .option('--workdir <path>', 'Workspace folder for the studio (default: current folder)')
   .option('--turns <n>', 'Maximum tool steps per message (1-25)', '12')
   .option('--approval-timeout <ms>', 'Timeout for approval requests in milliseconds', '1800000')
+  .option('--listen', 'Jarvis Studio: open in its own always-listening window (hands-free starts by itself)')
   .option('--source <name>', 'Skill source (hermes, openclaw)')
   .option('--category <name>', 'Skill category')
   .option('--policy <name>', 'Optimization policy (dspy, gepa, ace)')
@@ -5650,7 +6184,7 @@ Run 'danavam jarvis <action> --help' for action-specific options.
   .action(async (action, args, options) => {
     // Jarvis Studio is Danavam's own assistant: it does not need OpenJarvis.
     if (action === 'studio') {
-      const { startJarvisServer } = require('../lib/jarvis-studio-server');
+      const { startJarvisServer, formatBuildLabel } = require('../lib/jarvis-studio-server');
       const { JarvisService } = require('../lib/jarvis-agent');
       const path = require('path');
       
@@ -5686,24 +6220,50 @@ Run 'danavam jarvis <action> --help' for action-specific options.
           open: options.open !== false,
           workdir: workdir,
           maxTurns: turns,
-          approvalTimeoutMs: approvalTimeoutMs
+          approvalTimeoutMs: approvalTimeoutMs,
+          listen: options.listen === true
         });
       } catch (error) {
         if (error.code === 'EADDRINUSE') {
-          throw new DanavamError(`Port ${port} is already in use. Use --port <n> to choose a free port.`);
+          // startJarvisServer already tried the next ports and any free port,
+          // so this only happens when every attempt was refused.
+          throw new DanavamError(`Port ${port} and the ports after it are all in use. Use --port <n> to choose another one.`);
         }
         throw new DanavamError('Could not start Jarvis Studio: ' + error.message);
       }
-      const { server, url, jarvis } = started;
+      const { server, url, jarvis, movedPort, port: actualPort, build } = started;
       console.log('');
       console.log(chalk.cyan.bold('  J.A.R.V.I.S.') + chalk.gray('  ·  Danavam Studio'));
       console.log(chalk.gray('  ─────────────────────────────────────────────'));
       console.log(chalk.gray('  UI:        ') + chalk.underline(url));
+      console.log(chalk.gray('  Build:     ') + formatBuildLabel(build));
+      // The asked-for port can be taken by another studio or any other
+      // program. Danavam moves to a free one instead of failing, and says so.
+      if (movedPort) console.log(chalk.gray('  Port:      ') + `${actualPort} (${port} was busy)`);
+      // Say what really works. The banner used to promise "browser" whatever
+      // the machine had: a studio with no browser binary looked healthy, and
+      // the first web question was the only sign that it was not.
+      const studioCaps = await jarvis.liveCapabilities();
+      const studioReport = studioCaps && jarvis.executor && typeof jarvis.executor.capabilityReport === 'function'
+        ? jarvis.executor.capabilityReport(studioCaps)
+        : null;
       console.log(chalk.gray('  Tools:     ') + `${jarvis.tools().length} (shell, files, browser, research)`);
+      if (studioReport) {
+        console.log(chalk.gray('  Browser:   ') + (studioReport.browser.available
+          ? chalk.green('ready') + chalk.gray(` · ${studioReport.browser.detail}`)
+          : chalk.yellow('not ready') + chalk.gray(` · ${studioReport.browser.detail}`)));
+        console.log(chalk.gray('  Desktop:   ') + (studioReport.desktop.available
+          ? chalk.green('ready') + chalk.gray(` · ${studioReport.desktop.detail}`)
+          : chalk.yellow('not ready') + chalk.gray(` · ${studioReport.desktop.detail}`)));
+      }
       console.log(chalk.gray('  Models:    ') + `${jarvis.listModels().length} configured · free models first`);
       console.log(chalk.gray('  Workspace: ') + jarvis.defaultWorkingDir);
       console.log(chalk.gray('  Max turns: ') + jarvis.maxTurns);
       console.log(chalk.gray('  Approval timeout: ') + `${jarvis.approvalTimeoutMs}ms`);
+      console.log('');
+      if (options.listen) {
+        console.log(chalk.gray('  Listening:  ') + 'hands-free starts by itself in its own window');
+      }
       console.log('');
       console.log(chalk.gray('  Say "Jarvis ..." or type. Ctrl+C stops the studio.'));
       await new Promise(resolve => {

@@ -104,6 +104,10 @@ const SKIP_MODULES = new Set([
 const modules = [
   ...listFiles('lib', name => name.endsWith('.js')).map(name => ({ file: name, dir: 'lib' })),
   ...listFiles('lib/center-ui', name => /\.(js|css|html)$/.test(name)).map(name => ({ file: name, dir: 'lib/center-ui' })),
+  // Danavam's own desktop code (the Freefall adapter, its Python bridge and
+  // the installer). The Freefall checkout it drives is a dependency and is
+  // deliberately not scanned here.
+  ...listFiles('lib/desktop', name => /\.(js|py)$/.test(name)).map(name => ({ file: name, dir: 'lib/desktop' })),
   ...listFiles('proxy', name => name.endsWith('.js')).map(name => ({ file: name, dir: 'proxy' })),
   ...listFiles('test', name => name.endsWith('.test.js')).map(name => ({ file: name, dir: 'test' }))
 ];
@@ -130,7 +134,7 @@ if (!dates.length) {
 } else {
   const newestNote = dates.slice().sort().pop();
   let newestCode = null;
-  for (const dir of ['lib', 'lib/center-ui', 'proxy', 'bin']) {
+  for (const dir of ['lib', 'lib/center-ui', 'lib/desktop', 'proxy', 'bin']) {
     for (const name of listFiles(dir, file => /\.(js|css|html)$/.test(file))) {
       try {
         const when = fs.statSync(path.join(ROOT, dir, name)).mtime.toISOString().slice(0, 10);

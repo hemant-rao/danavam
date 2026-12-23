@@ -35,6 +35,42 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 // several seconds on a busy machine. 5s was enough alone and flaked in the
 // full run; this only changes how long we wait, never what we assert.
 const UI_WAIT = 20000;
+// Playwright's default navigation budget is 30 s; see preparePage for why a
+// full parallel run needs more than that to load the first page.
+const NAV_WAIT = 60000;
+
+/**
+ * Wire one page for a studio test: a generous navigation budget and the
+ * console/page error collector every test asserts on.
+ *
+ * Two things here exist because of what a full parallel `npm test` does to a
+ * browser test, and both failed a run before this helper:
+ *
+ * - **Navigation budget.** Playwright's default is 30 s. Twenty suites loading
+ *   Chromium at once push the first `page.goto` past it on a modest machine,
+ *   which is a slow laptop, not a broken page, so the budget is `NAV_WAIT`.
+ * - **The Edge voice 503 is not an error.** `POST /jarvis/tts` answers 503 with
+ *   `code: "edge_unavailable"` whenever the Edge voice cannot be reached
+ *   (`lib/jarvis-studio-server.js`), and the page is built to fall back to the
+ *   browser's own voice - that fallback is tested on purpose in the cooldown
+ *   tests. Chromium logs every non-2xx fetch as a console error, so any test
+ *   whose answer happens to be spoken collected that 503 and failed its
+ *   "no console errors" assertion offline or under load. Only that route and
+ *   only 503 are dropped, matched on the request URL from
+ *   `message.location()`: a 503 from any other route, and every other console
+ *   error, still counts.
+ */
+function preparePage(page, errors) {
+  page.setDefaultNavigationTimeout(NAV_WAIT);
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('console', message => {
+    if (message.type() !== 'error') return;
+    const text = message.text();
+    const url = (message.location() || {}).url || '';
+    if (/status of 503/.test(text) && /\/jarvis\/tts(\?|$)/.test(url)) return;
+    errors.push(text);
+  });
+}
 
 function toolCall(id, name, args = {}) {
   return {
@@ -60,7 +96,7 @@ function modelResult(message) {
  * One server + service per test. The router and executor are scripted, but
  * they go through the real JarvisService, real HTTP server and real UI.
  */
-async function startTestServer(script, { approvalTimeoutMs = 10000 } = {}) {
+async function startTestServer(script, { approvalTimeoutMs = 10000, onExecute = null, sourceRoot = null } = {}) {
   // One fresh home per test so sessions, memory and audit logs cannot leak
   // from one browser test into the next.
   const testEnv = { ...env, DANAVAM_HOME: path.join(root, `home-${++serverCounter}`) };
@@ -86,13 +122,21 @@ async function startTestServer(script, { approvalTimeoutMs = 10000 } = {}) {
     async detectCapabilities() { return { playwright: false }; },
     async execute(name, params, context) {
       executor.calls.push({ name, params, context });
-      const approved = await service.requestApproval(context.sessionId, {
+      // A test can report desktop steps here, the way the desktop adapter does
+      // while a task is running.
+      if (onExecute) await onExecute(name, params, context);
+      const approvalInfo = {
         kind: 'action',
         label: 'Run a command',
         risk: 'high',
         summary: `${name}: ${JSON.stringify(params)}`,
         tool: name
-      });
+      };
+      if (name === 'desktop.task') {
+        approvalInfo.desktopProvider = params.provider || 'openrouter:test-vision';
+        approvalInfo.desktopDecider = params.decider || 'local';
+      }
+      const approved = await service.requestApproval(context.sessionId, approvalInfo);
       if (!approved) throw new Error('The user did not approve this action');
       return { ok: true, stdout: 'hello', exitCode: 0 };
     }
@@ -105,8 +149,13 @@ async function startTestServer(script, { approvalTimeoutMs = 10000 } = {}) {
     workingDir: project,
     approvalTimeoutMs
   });
+  // These tests exercise their own flows, not the one-time first-start name
+  // question; a saved name keeps the first test message from being consumed by it.
+  service.saveProfile({ name: 'Sir', asked: true });
 
-  const { server, port } = await startJarvisServer({ env: testEnv, port: 0, service, open: false });
+  const startOptions = { env: testEnv, port: 0, service, open: false };
+  if (sourceRoot) startOptions.sourceRoot = sourceRoot;
+  const { server, port } = await startJarvisServer(startOptions);
   return { server, base: `http://127.0.0.1:${port}`, service, router, executor };
 }
 
@@ -149,10 +198,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
 
       await page.addInitScript(() => {
         window.__copied = [];
@@ -224,9 +270,23 @@ describe('Jarvis Studio real-browser UI', () => {
         null,
         { timeout: UI_WAIT }
       );
-      assert.match(await page.textContent('#toast'), /Result copied/);
+      const copied = await page.waitForFunction(
+        () => {
+          const toastText = document.querySelector('#toast')?.textContent || '';
+          const polite = document.querySelector('#backgroundAnnouncer')?.textContent.trim() || '';
+          return /Result copied/.test(toastText) && polite === 'Result copied.'
+            ? { toast: toastText, polite }
+            : false;
+        },
+        null,
+        { timeout: UI_WAIT }
+      );
+      // The polite region clears itself after its dwell, so catch the text
+      // inside the wait instead of reading it once afterwards.
+      const copiedText = await copied.jsonValue();
+      assert.match(copiedText.toast, /Result copied/);
       assert.strictEqual(
-        (await page.locator('#backgroundAnnouncer').textContent()).trim(),
+        copiedText.polite,
         'Result copied.',
         'a toast is announced politely'
       );
@@ -289,10 +349,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
 
       await page.addInitScript(() => {
         window.__copied = [];
@@ -427,10 +484,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('#input', { timeout: 15000 });
       await page.fill('#input', 'Run the command, then I will stop it');
@@ -536,10 +590,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('#input', { timeout: 15000 });
       await page.fill('#input', 'Finish the answer, then I will press Stop');
@@ -619,10 +670,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('#input', { timeout: 15000 });
       await page.fill('#input', 'Wait until I press Stop');
@@ -695,10 +743,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('#input', { timeout: 15000 });
       await page.fill('#input', 'Wait until I press Stop');
@@ -775,10 +820,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       await page.addInitScript(() => {
         window.__announced = [];
         document.addEventListener('DOMContentLoaded', () => {
@@ -863,10 +905,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       await page.addInitScript(() => {
         window.__announced = [];
         document.addEventListener('DOMContentLoaded', () => {
@@ -966,10 +1005,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       page.on('response', response => {
         if (response.url().includes('/jarvis/session?id=') && response.request().method() === 'GET') sessionChecks++;
       });
@@ -1061,10 +1097,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       page.on('response', response => {
         if (response.url().includes('/jarvis/session?id=') && response.request().method() === 'GET') sessionChecks++;
       });
@@ -1162,10 +1195,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       page.on('response', response => {
         if (response.url().includes('/jarvis/session?id=') && response.request().method() === 'GET') sessionChecks++;
       });
@@ -1302,10 +1332,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       // The chat response is a stream this test controls. A failed stop then
       // leaves the fake stream readable, so a replayed `stopped` event can
       // arrive after the local "Stop not confirmed" note, exactly the race
@@ -1385,10 +1412,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       page.on('dialog', async dialog => {
         dialogs.push(dialog.message());
         await dialog.accept();
@@ -1487,10 +1511,7 @@ describe('Jarvis Studio real-browser UI', () => {
         const url = request.url();
         if (url.includes('/jarvis/audit?')) auditRequests.push(url);
       });
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('#input', { timeout: 15000 });
 
@@ -1764,10 +1785,7 @@ describe('Jarvis Studio real-browser UI', () => {
       const page = await context.newPage();
       await page.clock.install({ time: new Date('2026-12-14T23:30:00Z') });
       await page.clock.setFixedTime(new Date('2026-12-14T23:30:00Z'));
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       // Keep the exported Blob and download name so the CSV text and file name
       // can be read after the download.
       await page.addInitScript(() => {
@@ -2050,10 +2068,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('#input', { timeout: 15000 });
 
@@ -2106,17 +2121,23 @@ describe('Jarvis Studio real-browser UI', () => {
 
       const notesBefore = await page.locator('.message.note').count();
       await page.click('#contextMeter');
-      await page.waitForFunction(
-        count => document.querySelectorAll('.message.note').length > count,
+      // Read the note and the polite announcement inside one wait. The region
+      // clears itself after its 1.4 s dwell, so a later single read can race it
+      // under load even though both happened.
+      const compacted = await page.waitForFunction(
+        count => {
+          const notes = document.querySelectorAll('.message.note');
+          if (notes.length <= count) return false;
+          const note = notes[notes.length - 1].innerText.trim();
+          const polite = document.querySelector('#backgroundAnnouncer')?.textContent.trim() || '';
+          return /compacted/i.test(note) && polite === 'Context compacted' ? { note, polite } : false;
+        },
         notesBefore,
-        { timeout: 10000 }
+        { timeout: UI_WAIT }
       );
-      assert.match(await page.locator('.message.note').last().innerText(), /compacted/i);
-      assert.strictEqual(
-        (await page.locator('#backgroundAnnouncer').textContent()).trim(),
-        'Context compacted',
-        'the manual compact result is announced politely'
-      );
+      const seen = await compacted.jsonValue();
+      assert.match(seen.note, /compacted/i);
+      assert.strictEqual(seen.polite, 'Context compacted', 'the manual compact result is announced politely');
       assert.ok(session.messages.length < 81, 'the model history really shrank');
 
       assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
@@ -2147,10 +2168,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       // Record what each live region says, so the test can prove which one
       // received the informational event.
       await page.addInitScript(() => {
@@ -2229,10 +2247,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       // Timestamp every change to the polite region so the test can see that a
       // second message waited instead of replacing the first immediately.
       await page.addInitScript(() => {
@@ -2297,10 +2312,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       await page.addInitScript(() => {
         window.__polite = [];
         document.addEventListener('DOMContentLoaded', () => {
@@ -2361,10 +2373,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       await page.addInitScript(() => {
         window.__polite = [];
         document.addEventListener('DOMContentLoaded', () => {
@@ -2433,10 +2442,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       await page.addInitScript(() => {
         window.__polite = [];
         document.addEventListener('DOMContentLoaded', () => {
@@ -2499,10 +2505,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('#input', { timeout: 15000 });
 
@@ -2563,10 +2566,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
       await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('#input', { timeout: 15000 });
 
@@ -2630,10 +2630,7 @@ describe('Jarvis Studio real-browser UI', () => {
 
     try {
       const page = await browser.newPage();
-      page.on('pageerror', error => errors.push(error.message));
-      page.on('console', message => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
+      preparePage(page, errors);
 
       await page.addInitScript(() => {
         window.__copied = [];
@@ -2653,6 +2650,627 @@ describe('Jarvis Studio real-browser UI', () => {
     } finally {
       await browser.close();
       await closeTestServer(server, service);
+    }
+  });
+
+  it('shows desktop steps as they arrive and offers to answer the approval by voice', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const script = [
+      { message: { role: 'assistant', content: '', tool_calls: [toolCall('call_desk', 'desktop.task', { task: 'open the report', provider: 'openrouter:vision-test', decider: 'local' })] } },
+      { message: { role: 'assistant', content: 'The report is open, Sir.' } }
+    ];
+    // Report the steps a real desktop session reports, before the approval is
+    // answered: the point of the feed is that it arrives while work is going on.
+    const { server, base, service } = await startTestServer(script, {
+      onExecute: async (name, params, context) => {
+        context.onDesktopEvent({ type: 'ready', mode: 'dry-run', taskId: 'dt_ui' });
+        context.onDesktopEvent({ type: 'frame', seq: 1, bytes: 8000, taskId: 'dt_ui' });
+        context.onDesktopEvent({ type: 'commands', lines: ['move 400 300'], taskId: 'dt_ui' });
+      }
+    });
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      preparePage(page, errors);
+      // Hands-free on, so the card offers the spoken answer. The microphone
+      // itself is not available in a headless browser, which is why this test
+      // checks what the page offers, not what it hears.
+      await page.addInitScript(() => {
+        localStorage.setItem('jarvis.studio.settings.v1', JSON.stringify({
+          speak: false, handsFree: true, wakeWord: true, voiceApproval: true, announce: false
+        }));
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+
+      await page.fill('#input', 'Open the report on my screen');
+      await page.click('#sendBtn');
+
+      // The steps appear in one card while the approval is still waiting.
+      await page.waitForSelector('.desktop-feed', { timeout: 20000 });
+      await page.waitForFunction(
+        () => document.querySelectorAll('.desktop-feed .desktop-line').length >= 2,
+        null,
+        { timeout: UI_WAIT }
+      );
+      const lines = await page.$$eval('.desktop-feed .desktop-line', nodes => nodes.map(node => node.textContent));
+      assert.ok(lines.some(line => /ready/i.test(line)), `the session start is shown: ${JSON.stringify(lines)}`);
+      assert.ok(lines.some(line => line.includes('move 400 300')), 'the mouse line is shown');
+      assert.ok(!lines.some(line => /frame|bytes/i.test(line)), 'frames are not shown');
+      assert.strictEqual(await page.locator('.desktop-feed .desktop-stop').count(), 1, 'a long task can be stopped from the card');
+
+      // The waiting card says it can be answered out loud, and only allow-once
+      // is on offer by voice: the other two buttons are still buttons.
+      await page.waitForSelector('.approval-card', { timeout: 20000 });
+      const card = page.locator('.approval-card').first();
+      assert.match(await card.locator('.approval-voice').textContent(), /say "yes" twice/i);
+      assert.strictEqual(
+        (await card.locator('.approval-desktop').textContent()).trim(),
+        'Freefall: provider openrouter:vision-test; decider local',
+        'the card names the model that will see the screen before approval'
+      );
+      await card.locator('.yes').click();
+      await page.waitForFunction(() => !document.querySelector('.approval-countdown'), null, { timeout: UI_WAIT });
+      // Answering the card removes the spoken-answer hint with it.
+      assert.strictEqual(await card.locator('.approval-voice').count(), 0);
+
+      assert.deepStrictEqual(errors, [], `no console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('keeps inline code literal while formatting the rest of an answer', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const answer = [
+      'Run `a*b*c`, `**not bold**`, `[not a link](https://example.com)` and `https://example.org` as written.',
+      '',
+      'Outside **bold** and *italic* and [a link](https://example.com) and https://example.org render.',
+      '',
+      '## Heading `h*i`',
+      '',
+      '- item `m*n`'
+    ].join('\n');
+    const { server, base, service } = await startTestServer([
+      { message: { role: 'assistant', content: answer } }
+    ]);
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      preparePage(page, errors);
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.fill('#input', 'Show the formatting');
+      await page.click('#sendBtn');
+      await page.waitForFunction(
+        () => document.querySelector('.message.assistant .content code') !== null,
+        null,
+        { timeout: UI_WAIT }
+      );
+
+      const rendered = await page.evaluate(() => {
+        const content = document.querySelector('.message.assistant .content');
+        return {
+          code: Array.from(content.querySelectorAll('code')).map(node => ({
+            text: node.textContent,
+            children: node.children.length
+          })),
+          strong: Array.from(content.querySelectorAll('strong')).map(node => node.textContent),
+          em: Array.from(content.querySelectorAll('em')).map(node => node.textContent),
+          links: Array.from(content.querySelectorAll('a')).map(node => ({
+            text: node.textContent,
+            href: node.getAttribute('href')
+          })),
+          heading: content.querySelector('h3')?.textContent || '',
+          listItem: content.querySelector('li')?.textContent || ''
+        };
+      });
+
+      assert.deepStrictEqual(rendered.code, [
+        { text: 'a*b*c', children: 0 },
+        { text: '**not bold**', children: 0 },
+        { text: '[not a link](https://example.com)', children: 0 },
+        { text: 'https://example.org', children: 0 },
+        { text: 'h*i', children: 0 },
+        { text: 'm*n', children: 0 }
+      ]);
+      assert.deepStrictEqual(rendered.strong, ['bold']);
+      assert.deepStrictEqual(rendered.em, ['italic']);
+      assert.deepStrictEqual(rendered.links, [
+        { text: 'a link', href: 'https://example.com' },
+        { text: 'https://example.org', href: 'https://example.org' }
+      ]);
+      assert.strictEqual(rendered.heading, 'Heading h*i');
+      assert.strictEqual(rendered.listItem, 'item m*n');
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+  // ── listening while Jarvis thinks and talks ──────────────────
+  //
+  // The microphone used to close for the whole turn, so anything said while
+  // Jarvis was thinking or speaking was simply lost. These two tests drive the
+  // real page with a fake SpeechRecognition and check the two ways out of
+  // that: a question is held and sent when the turn ends, and a spoken "stop"
+  // stops the turn instead of becoming a message.
+
+  /**
+   * A fake `SpeechRecognition`, installed before the page's own script runs,
+   * plus the voice settings the test needs. Speech output stays off: this is
+   * about the microphone, and the Edge voices would need the network.
+   */
+  function installFakeMicrophone(page) {
+    return page.addInitScript(() => {
+      localStorage.setItem('jarvis.studio.settings.v1', JSON.stringify({
+        speak: false,
+        handsFree: true,
+        wakeWord: false,
+        announce: false,
+        ttsEngine: 'browser',
+        voiceApproval: false
+      }));
+      class FakeRecognition {
+        constructor() {
+          this.continuous = false;
+          this.interimResults = false;
+          this.lang = '';
+          this.maxAlternatives = 1;
+          window.__recognition = this;
+        }
+        start() {
+          if (this.running) throw new Error('already started');
+          this.running = true;
+          if (this.onstart) this.onstart();
+        }
+        stop() {
+          if (!this.running) return;
+          this.running = false;
+          if (this.onend) this.onend();
+        }
+        abort() { this.stop(); }
+      }
+      window.SpeechRecognition = FakeRecognition;
+      // One final result, the way Chrome delivers it.
+      window.__say = text => {
+        const recognition = window.__recognition;
+        if (!recognition || !recognition.onresult) throw new Error('nothing is listening');
+        const alternatives = [{ transcript: text, confidence: 0.9 }];
+        alternatives.isFinal = true;
+        alternatives.length = 1;
+        const results = [alternatives];
+        results.length = 1;
+        recognition.onresult({ resultIndex: 0, results });
+      };
+      window.__listening = () => Boolean(window.__recognition && window.__recognition.running);
+    });
+  }
+
+  it('holds what you say while it is thinking, then sends it as the next message', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    // The first turn hangs until the test lets it finish, so the page is busy
+    // ("thinking") while the second question is spoken.
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    const script = [
+      async () => {
+        await held;
+        return { role: 'assistant', content: 'The first answer, Sir.' };
+      },
+      { message: { role: 'assistant', content: 'The time is nine o\'clock, Sir.' } }
+    ];
+    const { server, base, service, router } = await startTestServer(script);
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      preparePage(page, errors);
+      await installFakeMicrophone(page);
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+
+      await page.click('#micBtn');
+      await page.waitForFunction(() => window.__listening(), null, { timeout: UI_WAIT });
+
+      await page.evaluate(() => window.__say('what did you do'));
+      await page.waitForFunction(
+        () => document.querySelectorAll('.message.user').length === 1,
+        null,
+        { timeout: UI_WAIT }
+      );
+      // The turn is running and the microphone is still open: that is the fix.
+      await page.waitForFunction(() => !document.getElementById('stopBtn').hidden, null, { timeout: UI_WAIT });
+      assert.strictEqual(await page.evaluate(() => window.__listening()), true, 'the microphone stays on while Jarvis thinks');
+      assert.strictEqual(await page.evaluate(() => document.getElementById('micBtn').disabled), false);
+
+      await page.evaluate(() => window.__say('what is the time'));
+      // It is held, not sent: there is still only one user message.
+      await page.waitForFunction(
+        () => /Heard: /.test(document.getElementById('liveText').textContent),
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.strictEqual(await page.$$eval('.message.user', nodes => nodes.length), 1);
+      assert.strictEqual(router.calls.length, 1, 'the held question did not start a second turn');
+
+      release();
+      // When the turn ends the held words go out as the next message.
+      await page.waitForFunction(
+        () => document.querySelectorAll('.message.user').length === 2,
+        null,
+        { timeout: UI_WAIT }
+      );
+      const spoken = await page.$$eval('.message.user .content', nodes => nodes.map(node => node.textContent.trim()));
+      assert.deepStrictEqual(spoken, ['what did you do', 'what is the time']);
+      await page.waitForFunction(
+        () => document.body.textContent.includes('The time is nine'),
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      release();
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('treats a spoken "stop" as a stop, not as a message', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    const script = [
+      async () => {
+        await held;
+        return { role: 'assistant', content: 'Finished, Sir.' };
+      }
+    ];
+    const { server, base, service, router } = await startTestServer(script);
+    const browser = await chromium.launch();
+
+    try {
+      const page = await browser.newPage();
+      await installFakeMicrophone(page);
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.click('#micBtn');
+      await page.waitForFunction(() => window.__listening(), null, { timeout: UI_WAIT });
+
+      await page.evaluate(() => window.__say('run the build'));
+      await page.waitForFunction(() => !document.getElementById('stopBtn').hidden, null, { timeout: UI_WAIT });
+
+      await page.evaluate(() => window.__say('stop'));
+      // The turn is stopped and nothing was queued or sent.
+      await page.waitForFunction(() => document.getElementById('stopBtn').hidden, null, { timeout: UI_WAIT });
+      assert.strictEqual(await page.$$eval('.message.user', nodes => nodes.length), 1, '"stop" is never a message');
+      assert.strictEqual(router.calls.length, 1);
+      // Hindi and Hinglish stops count too, and the microphone stays open.
+      assert.strictEqual(await page.evaluate(() => window.__listening()), true);
+    } finally {
+      release();
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('says when Edge voice falls back to the browser voice', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const script = [
+      { message: { role: 'assistant', content: 'First answer, Sir.' } },
+      { message: { role: 'assistant', content: 'Second answer, Sir.' } }
+    ];
+    const { server, base, service } = await startTestServer(script);
+    const browser = await chromium.launch();
+    const errors = [];
+    let ttsRequests = 0;
+
+    try {
+      // Skip the first-start name question so the only speech is the answer under test.
+      service.saveProfile({ name: 'Sir', asked: true });
+      const page = await browser.newPage();
+      preparePage(page, errors);
+      await page.addInitScript(() => {
+        localStorage.setItem('jarvis.studio.settings.v1', JSON.stringify({
+          speak: true,
+          ttsEngine: 'edge',
+          handsFree: false,
+          wakeWord: false,
+          announce: false
+        }));
+        const spoken = [];
+        window.__browserSpoken = spoken;
+        class FakeUtterance {
+          constructor(text) {
+            this.text = text;
+            this.onend = null;
+            this.onerror = null;
+          }
+        }
+        window.SpeechSynthesisUtterance = FakeUtterance;
+        const fakeSynthesis = {
+          getVoices() { return []; },
+          addEventListener() {},
+          cancel() {},
+          speak(utterance) {
+            spoken.push(utterance.text);
+            setTimeout(() => { if (utterance.onend) utterance.onend(); }, 0);
+          }
+        };
+        Object.defineProperty(window, 'speechSynthesis', { configurable: true, value: fakeSynthesis });
+      });
+      await page.route('**/jarvis/tts', async route => {
+        ttsRequests += 1;
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Edge voice is not available', code: 'edge_unavailable', retried: true, fallback: 'browser' })
+        });
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+
+      await page.fill('#input', 'Say the first thing');
+      await page.click('#sendBtn');
+      const seen = await page.waitForFunction(
+        () => {
+          const toastText = document.querySelector('#toast')?.textContent || '';
+          const polite = document.querySelector('#backgroundAnnouncer')?.textContent.trim() || '';
+          const spoken = window.__browserSpoken || [];
+          return toastText === 'Edge voice unavailable (Edge voice is not available). Using the browser voice.'
+            && polite === toastText
+            && spoken.some(text => text.includes('First answer'))
+            ? { toast: toastText, polite, spoken }
+            : false;
+        },
+        null,
+        { timeout: UI_WAIT }
+      );
+      const fallback = await seen.jsonValue();
+      assert.strictEqual(fallback.toast, 'Edge voice unavailable (Edge voice is not available). Using the browser voice.');
+      assert.strictEqual(fallback.polite, 'Edge voice unavailable (Edge voice is not available). Using the browser voice.');
+      assert.ok(fallback.spoken.some(text => text.includes('First answer')), 'the browser voice says the answer');
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Ready',
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.strictEqual(ttsRequests, 1);
+
+      // The cooldown keeps the next answer on the browser voice without another 503.
+      await page.fill('#input', 'Say the second thing');
+      await page.click('#sendBtn');
+      await page.waitForFunction(
+        () => (window.__browserSpoken || []).some(text => text.includes('Second answer')),
+        null,
+        { timeout: UI_WAIT }
+      );
+      assert.strictEqual(ttsRequests, 1, 'the failed Edge voice is not tried again during its cooldown');
+      await page.waitForFunction(
+        () => document.querySelector('#statusText')?.textContent === 'Ready',
+        null,
+        { timeout: UI_WAIT }
+      );
+      // preparePage already drops the `/jarvis/tts` 503 that this test provokes
+      // on purpose, so a plain assertion is enough here.
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('speaks an unfinished sentence when the model pauses mid-answer', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const { server, base, service } = await startTestServer([]);
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      preparePage(page, errors);
+      await page.addInitScript(() => {
+        localStorage.setItem('jarvis.studio.settings.v1', JSON.stringify({
+          speak: true,
+          ttsEngine: 'browser',
+          handsFree: false,
+          wakeWord: false,
+          announce: false
+        }));
+        const spoken = [];
+        window.__spokenAt = spoken;
+        window.__finalAt = 0;
+        class FakeUtterance {
+          constructor(text) {
+            this.text = text;
+            this.onend = null;
+            this.onerror = null;
+          }
+        }
+        window.SpeechSynthesisUtterance = FakeUtterance;
+        const fakeSynthesis = {
+          getVoices() { return [{ voiceURI: 'fake-voice', name: 'Fake Voice', lang: 'en-IN', default: true }]; },
+          addEventListener() {},
+          cancel() {},
+          speak(utterance) {
+            spoken.push({ text: utterance.text, at: Date.now() });
+            setTimeout(() => { if (utterance.onend) utterance.onend(); }, 0);
+          }
+        };
+        Object.defineProperty(window, 'speechSynthesis', { configurable: true, value: fakeSynthesis });
+        const realFetch = window.fetch.bind(window);
+        window.fetch = (url, options) => {
+          if (!String(url).includes('/jarvis/chat')) return realFetch(url, options);
+          const encoder = new TextEncoder();
+          const body = new ReadableStream({
+            start(controller) {
+              const send = event => controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+              send({ type: 'delta', text: 'I am still checking the files on this mach' });
+              setTimeout(() => {
+                window.__finalAt = Date.now();
+                send({ type: 'delta', text: 'ine and everything looks fine.' });
+                send({ type: 'final', text: 'I am still checking the files on this machine and everything looks fine.' });
+                send({ type: 'done' });
+                controller.close();
+              }, 4200);
+            }
+          });
+          return Promise.resolve(new Response(body, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          }));
+        };
+      });
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.fill('#input', 'Check the files');
+      await page.click('#sendBtn');
+      const seen = await page.waitForFunction(
+        () => {
+          const items = window.__spokenAt || [];
+          const first = items.find(item => item.text.includes('checking the files') && !item.text.includes('everything looks fine'));
+          const second = items.find(item => item.text.includes('everything looks fine'));
+          return first && second && window.__finalAt ? { items, finalAt: window.__finalAt } : false;
+        },
+        null,
+        { timeout: UI_WAIT }
+      );
+      const { items, finalAt } = await seen.jsonValue();
+      const first = items.find(item => item.text.includes('checking the files') && !item.text.includes('everything looks fine'));
+      const second = items.find(item => item.text.includes('everything looks fine'));
+      assert.ok(first, `the partial sentence is spoken: ${JSON.stringify(items)}`);
+      assert.ok(!/mach/.test(first.text), `the partial chunk does not end mid-word: ${JSON.stringify(items)}`);
+      assert.ok(/\bmachine\b/.test(second.text), `the paused word is spoken whole with the rest: ${JSON.stringify(items)}`);
+      assert.ok(first.at < finalAt, `the partial sentence starts before the final arrives: ${JSON.stringify({ items, finalAt })}`);
+      assert.ok(second.at >= finalAt, `the rest is spoken after the final arrives: ${JSON.stringify({ items, finalAt })}`);
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('ignores only the Edge voice 503, and still reports one from another route', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    // preparePage drops `POST /jarvis/tts` 503s because that is the page's
+    // designed fallback to the browser voice. It must not drop a 503 from
+    // anywhere else, or a broken route would pass every test in this file.
+    const { chromium } = require('playwright');
+    const { server, base, service } = await startTestServer([]);
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      preparePage(page, errors);
+      await page.route('**/jarvis/tts', route => route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Edge voice is not available', code: 'edge_unavailable', fallback: 'browser' })
+      }));
+      await page.route('**/jarvis/history*', route => route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'temporarily unavailable' })
+      }));
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+
+      await page.evaluate(() => Promise.all([
+        fetch('/jarvis/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"text":"hello"}' }).catch(() => {}),
+        fetch('/jarvis/history').catch(() => {})
+      ]));
+      // Wait for the route 503 to be reported, then settle: if the tts 503 were
+      // also collected it would be here by now.
+      for (let i = 0; i < 100 && !errors.length; i++) await delay(50);
+      await delay(500);
+
+      const refusals = errors.filter(text => /status of 503/.test(text));
+      assert.strictEqual(refusals.length, 1, `only the non-tts 503 is collected: ${JSON.stringify(errors)}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+    }
+  });
+
+  it('shows the build time and warns when Studio code changed on disk', async t => {
+    if (!playwrightAvailable) return t.skip('Playwright browser not installed');
+
+    const { chromium } = require('playwright');
+    const fixtureRoot = fs.mkdtempSync(path.join(root, 'studio-build-'));
+    fs.mkdirSync(path.join(fixtureRoot, 'lib', 'center-ui'), { recursive: true });
+    const moduleFile = path.join(fixtureRoot, 'lib', 'jarvis-agent.js');
+    const uiFile = path.join(fixtureRoot, 'lib', 'center-ui', 'jarvis-studio.js');
+    fs.writeFileSync(moduleFile, '// server\n');
+    fs.writeFileSync(uiFile, '// page\n');
+    const baseTime = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    fs.utimesSync(moduleFile, baseTime, baseTime);
+    fs.utimesSync(uiFile, baseTime, baseTime);
+    const { server, base, service } = await startTestServer([], { sourceRoot: fixtureRoot });
+    const browser = await chromium.launch();
+    const errors = [];
+
+    try {
+      const page = await browser.newPage();
+      preparePage(page, errors);
+      await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#input', { timeout: 15000 });
+
+      assert.match(await page.getAttribute('#sideVersion', 'title') || '', /^Build /);
+      assert.strictEqual(await page.locator('#codeBanner').isHidden(), true);
+
+      // Edit the page asset after this tab loaded, then focus the window.
+      await delay(40);
+      const uiEdit = new Date();
+      fs.utimesSync(uiFile, uiEdit, uiEdit);
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await page.waitForSelector('#codeBanner:not([hidden])', { timeout: UI_WAIT });
+      assert.match(await page.textContent('#codeBannerText'), /page code changed on disk/);
+      assert.match(await page.textContent('#codeBannerText'), /jarvis-studio\.js/);
+      assert.strictEqual(await page.locator('#codeReloadBtn').isVisible(), true);
+
+      // A reload picks up the fresh page, so the notice clears.
+      await delay(20);
+      await Promise.all([
+        page.waitForNavigation({ waitUntil: 'domcontentloaded' }),
+        page.click('#codeReloadBtn')
+      ]);
+      await page.waitForSelector('#input', { timeout: 15000 });
+      await page.waitForFunction(() => document.querySelector('#codeBanner')?.hidden === true, null, { timeout: UI_WAIT });
+
+      // Edit a server module after startup: the notice asks for a restart, not a reload.
+      const moduleEdit = new Date();
+      fs.utimesSync(moduleFile, moduleEdit, moduleEdit);
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await page.waitForSelector('#codeBanner:not([hidden])', { timeout: UI_WAIT });
+      const text = await page.textContent('#codeBannerText');
+      assert.match(text, /Restart Danavam Studio/);
+      assert.match(text, /jarvis-agent\.js/);
+      assert.strictEqual(await page.locator('#codeReloadBtn').isVisible(), false);
+      assert.deepStrictEqual(errors, [], `Console errors: ${errors.join(' | ')}`);
+    } finally {
+      await browser.close();
+      await closeTestServer(server, service);
+      fs.rmSync(fixtureRoot, { recursive: true, force: true });
     }
   });
 });

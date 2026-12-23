@@ -57,9 +57,24 @@ after(async () => {
 });
 
 describe('Tool contract', () => {
-  it('advertises exactly the 26 documented tools', () => {
+  it('advertises the 26 documented tools (plus desktop.* only when Freefall is installed)', () => {
+    const desktopTools = SmartExecutor.DESKTOP_ADAPTER
+      ? ['desktop.observe', 'desktop.act', 'desktop.task', 'desktop.stop', 'desktop.status']
+      : [];
     const names = executor.getFunctionDefinitions().map(tool => tool.name).sort();
-    assert.deepStrictEqual(names, [...EXPECTED_TOOLS].sort());
+    assert.deepStrictEqual(names, [...EXPECTED_TOOLS, ...desktopTools].sort());
+
+    // Disabling (or deleting) Freefall leaves exactly the 26 base tools.
+    const child = spawnSync(process.execPath, [
+      '-e',
+      "const SE=require('./proxy/smart-executor');process.stdout.write(JSON.stringify(SE.TOOL_DEFINITIONS.map(t=>t.name)))"
+    ], {
+      cwd: path.join(__dirname, '..'),
+      env: { ...process.env, DANAVAM_FREEFALL_DISABLED: '1' },
+      encoding: 'utf8'
+    });
+    assert.strictEqual(child.status, 0, child.stderr);
+    assert.deepStrictEqual(JSON.parse(child.stdout).sort(), [...EXPECTED_TOOLS].sort());
   });
 
   it('keeps composite tool names intact', () => {
@@ -343,5 +358,100 @@ describe('Capability detection', () => {
     probe._detectCapabilities = async () => { throw new Error('should not scan again'); };
 
     assert.strictEqual(await probe.detectBrowserCapabilities(), full);
+  });
+
+  it('scans again when the cached answer says there is no browser', async () => {
+    const probe = new SmartExecutor({ workingDir: sandboxDir, quiet: true });
+    let scans = 0;
+    probe._detectCapabilities = async () => {
+      scans++;
+      return { playwright: scans > 1, browsers: scans > 1 ? ['chromium'] : [], claudeCode: false };
+    };
+
+    const stale = await probe.detectCapabilities();
+    assert.strictEqual(stale.playwright, false);
+
+    // A browser installed after the startup scan must become visible.
+    const fresh = await probe.refreshCapabilities();
+    assert.strictEqual(fresh.playwright, true);
+    assert.strictEqual(scans, 2);
+
+    // …but not by re-probing on every single call.
+    await probe.refreshCapabilities();
+    assert.strictEqual(scans, 2, 'the re-probe is throttled');
+  });
+
+  it('reports what each tool family can really do', () => {
+    const probe = new SmartExecutor({ workingDir: sandboxDir, quiet: true });
+
+    const ready = probe.capabilityReport({
+      playwright: true, playwrightVersion: '1.65.1', browsers: ['chromium'],
+      desktop: { available: true, version: '0.3.0' }
+    });
+    assert.strictEqual(ready.browser.available, true);
+    assert.match(ready.browser.detail, /1\.65\.1/);
+    assert.strictEqual(ready.desktop.available, true);
+    assert.strictEqual(ready.shell.available, true);
+
+    // A gap has to name the fix, not just the fault.
+    const gap = probe.capabilityReport({ playwright: false, playwrightVersion: '1.66.1', browsers: [], desktop: null });
+    assert.strictEqual(gap.browser.available, false);
+    assert.match(gap.browser.detail, /playwright install chromium/);
+    assert.strictEqual(gap.desktop.available, false);
+  });
+});
+
+describe('A browser tool never answers without a browser', () => {
+  // Regression: `browser.navigate` used to fall back to the Claude Code CLI,
+  // which has no browser of its own. It replied in prose ("there's no
+  // browser.navigate tool in this session"), that prose was stored as a
+  // successful tool result, and Jarvis then told the user it had no browser
+  // for the rest of the conversation - hours after the browser was working.
+
+  it('fails with the reason and the fix instead of delegating', async () => {
+    const probe = new SmartExecutor({ workingDir: sandboxDir, quiet: true, requireApprovals: false });
+    probe.capabilities = {
+      playwright: false, playwrightVersion: '1.66.1', browsers: [], claudeCode: true,
+      desktop: { available: true, version: '0.3.0' }
+    };
+    probe._lastCapabilityRefreshAt = Date.now();
+    probe._detectCapabilities = async () => { throw new Error('should not scan again'); };
+    probe._executeClaudeCode = async () => { throw new Error('Claude Code must not be asked to browse'); };
+
+    await assert.rejects(
+      () => probe.execute('browser.navigate', { url: 'https://example.com' }),
+      error => {
+        assert.strictEqual(error.capabilityGap, 'browser');
+        assert.match(error.message, /needs a real browser/);
+        assert.match(error.message, /playwright install chromium/);
+        // The desktop tools are the way through while the browser is missing.
+        assert.match(error.message, /desktop\.task/);
+        return true;
+      }
+    );
+  });
+
+  it('keeps Claude Code out of the browser fallback chain', () => {
+    const probe = new SmartExecutor({ workingDir: sandboxDir, quiet: true });
+    const caps = { playwright: true, claudeCode: true };
+
+    assert.deepStrictEqual(probe._buildFallbackChain('playwright', caps, 'browser.navigate', 'browser'), ['playwright']);
+    assert.deepStrictEqual(probe._buildFallbackChain('playwright', caps, 'composite.scrape', 'composite'), ['playwright']);
+    // Still honoured when a caller asks for it on purpose.
+    assert.deepStrictEqual(probe._buildFallbackChain('claude', caps, 'browser.navigate', 'browser'), ['claude']);
+  });
+
+  it('treats prose from Claude Code as a failure, not a result', () => {
+    const probe = new SmartExecutor({ workingDir: sandboxDir, quiet: true });
+
+    const refusal = probe._claudeRefusal('browser.navigate', {
+      output: "There's no `browser.navigate` tool in this session - I have no browser-automation tooling at all."
+    });
+    assert.match(refusal, /cannot run browser\.navigate/);
+
+    // A real result passes through untouched…
+    assert.strictEqual(probe._claudeRefusal('browser.navigate', { url: 'https://example.com', status: 200 }), null);
+    // …and a non-browser tool is none of this check's business.
+    assert.strictEqual(probe._claudeRefusal('system.exec', { output: 'hello' }), null);
   });
 });
